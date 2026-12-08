@@ -138,6 +138,14 @@ ensure_local_bin_in_path() {
     esac
 }
 
+# --- GitHub releases --------------------------------------------------------
+# "tag_name" of the latest GitHub release of owner/repo (pre-releases are not
+# counted); empty when offline.
+latest_release_tag() {
+    curl -fsSL "https://api.github.com/repos/$1/releases/latest" 2>/dev/null |
+        sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p'
+}
+
 # --- Debian packages --------------------------------------------------------
 # Install pkg from the .deb at url with apt (which resolves dependencies).
 # With latest given, an installed pkg is upgraded when it is older than that;

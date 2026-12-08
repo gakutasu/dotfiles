@@ -42,12 +42,6 @@ select_ros_distro() {
     log_ok "$distro (LTS for Ubuntu $(ubuntu_codename))"
 }
 
-# "tag_name" of the latest GitHub release of owner/repo; empty when offline.
-latest_release_tag() {
-    curl -fsSL "https://api.github.com/repos/$1/releases/latest" 2>/dev/null |
-        sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p'
-}
-
 install_prerequisites() {
     section "Installing prerequisites"
     ensure_apt_packages locales software-properties-common curl

@@ -10,7 +10,7 @@ sh ~/dotfiles/setup.sh
 ```
 
 既存ファイルは `*.backup.<日時>` に退避してからシンボリックリンクする。再実行可。
-再実行すると apt 管理のパッケージと Chrome / Slack / GitKraken を最新版に更新する(sudo が必要)。apt のリスト更新は 10 分以内に行われていれば省略する。
+再実行すると apt 管理のパッケージと Chrome / Slack / GitKraken / SolidCraft を最新版に更新する(sudo が必要)。apt のリスト更新は 10 分以内に行われていれば省略する。
 
 モジュール名を渡すと、そのモジュールだけ実行する。各モジュールは単体でも実行できる。
 
@@ -26,7 +26,7 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 ```
 .
 ├── setup.sh                        # エントリポイント(ホームのリンク + モジュール実行、必要なら最後に再起動を案内)
-├── lib/common.sh                   # 共通関数(ログ、バックアップ付き link、apt 導入 / 更新、.deb 導入、snap 削除、PATH)
+├── lib/common.sh                   # 共通関数(ログ、バックアップ付き link、apt 導入 / 更新、GitHub リリースの版取得、.deb 導入、snap 削除、PATH)
 ├── lib/codex_sync.py               # Claude Code の設定を Codex に同期(codex.sh から実行)
 ├── lib/claude_migrate.py           # フォルダ別だった Claude Code の履歴とメモリを共通フォルダへ移行(claude.sh から実行)
 ├── modules/                        # 実行順に記載。すべて再実行可
@@ -47,13 +47,15 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 │   ├── systemd.sh                  # systemd ユーザーユニット(sshfs 自動マウント、Claude 設定リンク復元、vscode-pets パッチ)
 │   ├── nodejs.sh                   # Node.js LTS(NodeSource apt、sudo)
 │   ├── claude.sh                   # Claude Code CLI、設定リンク、履歴とメモリの移行、プラグイン導入
-│   └── codex.sh                    # Codex CLI、Claude Code 設定の同期
+│   ├── codex.sh                    # Codex CLI、Claude Code 設定の同期
+│   └── solidcraft.sh               # SolidCraft(公式 AppImage を ~/.local/bin に配置、設定プロファイルの配布、Claude Code と Codex に MCP 登録)
 ├── .bashrc
 ├── .gitconfig                      # git 設定(user、editor、lfs)
 ├── ros2_alias.sh                   # ROS 2 用シェル関数
 ├── cyclonedds.xml                  # CycloneDDS 設定
 ├── etc/NetworkManager/conf.d/wifi-powersave-off.conf
 ├── etc/sysctl.d/10-cyclone-max.conf
+├── etc/solidcraft/profile.json     # SolidCraft の設定プロファイル(アプリから書き出したもの)
 ├── .config/
 │   ├── environment.d/ime.conf      # IME 環境変数
 │   ├── environment.d/claude.conf   # Claude Code の履歴とメモリを全フォルダ共通にする環境変数
@@ -76,6 +78,15 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 - `chrome.sh`: 公式 .deb を導入する。.deb が `google-chrome.sources` と鍵を登録するので、以後はそのソースから最新版に更新する。
 - `vscode.sh`: Microsoft の apt ソースを deb822 形式(`vscode.sources`)で登録し、ubuntu_setup が書いた旧 `vscode.list` があれば削除する。
 - `slack.sh` / `gitkraken.sh`: 公式 .deb を導入する。Slack はダウンロードページ、GitKraken はダウンロードリンクのリダイレクト先から最新版の番号を読み、導入済みの版が古ければ更新する。Slack の apt ソース(packagecloud)はパッケージを配信しないため、`apt upgrade` では更新されない。
+- `solidcraft.sh`: 公式の AppImage を `~/.local/bin/solidcraft` に置く。apt ソースがなく、.deb も登録しないため AppImage を使う。sudo は、必要なパッケージが欠けているときと、ポリシーファイルを書くときだけ使う。
+  - 更新: 起動時に新しい版があるとタイトルバーに「Update to x.y.z」と出る。「Update now」を押すと、アプリが自分のファイルを差し替える。確認なしの自動更新はない。このモジュールを再実行しても最新の安定版になる。
+  - メニュー登録: アプリ自身が起動のたびに、メニュー項目とアイコンを `~/.local/share` に、`solidcraft-cli` を `~/.local/bin` に書き込む。モジュールは `solidcraft --version` を 1 回実行して、これを済ませる。
+  - 設定: 持ち運ぶ設定(言語、テーマ、ショートカット、ツールバー、マウス操作など)は、アプリが書き出す設定プロファイル `etc/solidcraft/profile.json` に置く。モジュールは `/etc/solidcraft/policy.json` を書き、このファイルの場所を SolidCraft に伝える。root 所有でないポリシーファイルは無視されるため、リンクではなく実ファイルを書く。設定が保存されていないアカウントで最初に画面を開いたとき、アプリがプロファイルを 1 回だけ適用する。それ以降は上書きしない。
+  - ポリシーがある間、アプリの上部に「Managed by <ユーザー名>」と表示される。名前はモジュールを実行したユーザーのもの。
+  - 設定を変えたら、Preferences › General › Settings profiles で Save し、Export… で `etc/solidcraft/profile.json` を上書きする。既に画面を開いたことのある PC には自動では反映されない。その PC では同じ画面の Import… で読み込み、Active profile で切り替える。
+  - ウィンドウ位置、最近開いたファイル、グラフィックス、単位、AI のページなど PC ごとの設定はプロファイルに入らず、`~/.local/share/solidcraft/app.ron` に残る。
+  - MCP: `solidcraft-cli mcp` を Claude Code と Codex に `solidcraft` という名前で登録する。Codex はアプリ付属の `solidcraft-cli mcp setup --client codex`、Claude Code は `claude mcp add --scope user` を使う。アプリは `~/.claude.json` に書くが、`claude.conf` を使うこの構成の Claude Code は `~/.claude/.claude.json` を読むため。両方の CLI が要るので、`claude.sh` と `codex.sh` の後に実行する。
+  - アプリは画面を開くたびに、見つけた AI クライアント(Codex、VS Code、Copilot CLI など)の設定へ同じ登録を自分で書き込む。止めるには、アプリの Settings › Assistant で「Make SolidCraft available to AI apps on this computer」を切る。
 
 ## ROS 2
 
