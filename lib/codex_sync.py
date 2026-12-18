@@ -5,6 +5,7 @@ Regenerated from the current Claude state on every run:
   skills  -> ~/.agents/skills/<name>   (symlinks; plugin commands become generated skills)
   hooks   -> ~/.codex/hooks.json       (settings.json hooks + enabled plugin hooks)
   rules   -> ~/.codex/rules/claude.rules (Bash(...) permissions as prefix_rule)
+  memory  -> ~/.codex/config.toml      (~/ai-memory as a writable root, once it is cloned)
   plugins -> native Codex plugins for the ones listed in NATIVE_PLUGINS
 
 Everything this script creates is recorded in a manifest, so entries whose
@@ -26,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 HOME = Path.home()
@@ -35,7 +37,9 @@ AGENTS_SKILLS = HOME / ".agents" / "skills"
 LEGACY_CODEX_SKILLS = CODEX_HOME / "skills"
 HOOKS_FILE = CODEX_HOME / "hooks.json"
 RULES_FILE = CODEX_HOME / "rules" / "claude.rules"
+CONFIG_FILE = CODEX_HOME / "config.toml"
 MANIFEST = CODEX_HOME / "claude-sync.json"
+MEMORY_REPO = Path(os.environ.get("AI_MEMORY_REPO") or HOME / "ai-memory")
 INSTALLED_PLUGINS = CLAUDE_HOME / "plugins" / "installed_plugins.json"
 
 # Claude plugin -> Codex plugin installed natively instead of being converted.
@@ -51,6 +55,18 @@ EXCLUDED_DOTFILES_SKILLS = {"synced", "codex-consult"}
 # Hooks under this directory work on Claude Code's own session files (titles,
 # history folders) and have nothing to do in a Codex session.
 CLAUDE_ONLY_HOOK_DIR = "~/.claude/hooks/"
+# The exception: hooks that serve every harness. Codex runs them with the
+# argument, and with the extra keys on the events named.
+SHARED_HOOKS = {
+    "~/.claude/hooks/memory_sync.py": {
+        "argument": "--harness=codex",
+        # The memory index is longer than the size Codex passes on in full.
+        "extra": {"SessionStart": {"additionalContextLimit": 0}},
+    },
+}
+# A handler with one of these keys relies on a Claude Code mechanism (waking an
+# idle session, filtering by permission rule) and would misbehave without it.
+CLAUDE_ONLY_HANDLER_KEYS = {"asyncRewake", "if"}
 
 CODEX_HOOK_EVENTS = {
     "SessionStart", "SessionEnd", "SubagentStart", "SubagentStop",
@@ -255,12 +271,17 @@ def plugin_hooks(plugin):
     return load_json(plugin.root / "hooks" / "hooks.json", {}).get("hooks", {})
 
 
-def convert_handler(handler, origin, plugin_root):
+def convert_handler(handler, origin, plugin_root, event=None):
     if handler.get("type", "command") != "command" or "command" not in handler:
         emit("warn", f"hook from {origin} skipped: type {handler.get('type')} is not supported by Codex")
         return None
-    if CLAUDE_ONLY_HOOK_DIR in handler["command"]:
+    shared = next((v for k, v in SHARED_HOOKS.items() if k in handler["command"]), None)
+    if shared is None and CLAUDE_ONLY_HOOK_DIR in handler["command"]:
         emit("skip", f"hook {handler['command']} (excluded: Claude Code only)")
+        return None
+    claude_only = sorted(set(handler) & CLAUDE_ONLY_HANDLER_KEYS)
+    if claude_only:
+        emit("skip", f"hook {handler['command']} (excluded: needs Claude Code's {', '.join(claude_only)})")
         return None
     unknown = set(handler) - CODEX_HANDLER_KEYS - DROPPED_HANDLER_KEYS
     if unknown:
@@ -272,6 +293,9 @@ def convert_handler(handler, origin, plugin_root):
         command = re.sub(r"\$\{CLAUDE_PLUGIN_ROOT\}|\$CLAUDE_PLUGIN_ROOT\b", str(plugin_root), command)
     if re.search(r"\$\{?CLAUDE_", command):
         emit("warn", f"hook from {origin} uses a Claude-only variable: {command}")
+    if shared is not None:
+        command = f"{command} {shared['argument']}"
+        out.update(shared["extra"].get(event, {}))
     out["command"] = command
     return out
 
@@ -282,7 +306,7 @@ def merge_hooks(target, hooks, origin, plugin_root=None):
             emit("warn", f"hook {event} from {origin} skipped: no such event in Codex")
             continue
         for group in groups:
-            handlers = [h for h in (convert_handler(h, origin, plugin_root)
+            handlers = [h for h in (convert_handler(h, origin, plugin_root, event)
                                     for h in group.get("hooks", [])) if h]
             if not handlers:
                 continue
@@ -326,6 +350,45 @@ def sync_hooks(settings, plugins, previous_digest):
     if new_digest != previous_digest:
         emit("warn", "Codex hooks changed: approve them once with /hooks inside Codex")
     return new_digest
+
+
+# --- Memory repository -------------------------------------------------------
+
+def sync_memory_root():
+    """Let Codex write notes into the shared memory repository.
+
+    Its sandbox only writes inside the working folder. A writable root keeps
+    .git read-only, which is what we want: the hooks do the git work.
+    """
+    if not (MEMORY_REPO / ".git").exists():
+        return
+    root = str(MEMORY_REPO)
+    try:
+        text = CONFIG_FILE.read_text() if CONFIG_FILE.exists() else ""
+        config = tomllib.loads(text)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        emit("warn", f"memory: cannot read {CONFIG_FILE}: {exc}")
+        return
+    table = config.get("sandbox_workspace_write")
+    if isinstance(table, dict) and root in (table.get("writable_roots") or []):
+        emit("ok", f"memory {root} is a writable root for workspace-write sessions (up to date)")
+        return
+    # Only a missing table is added: rewriting an existing one needs a TOML
+    # writer, and the permission profiles replace this setting altogether.
+    if table is not None or "default_permissions" in config or "permissions" in config:
+        emit("warn", f"memory: let Codex write to {root} by hand in {CONFIG_FILE} "
+             "(sandbox_workspace_write.writable_roots, or the permission profile in use)")
+        return
+    added = f"{text.rstrip()}\n\n[sandbox_workspace_write]\nwritable_roots = [{json.dumps(root)}]\n".lstrip()
+    try:
+        tomllib.loads(added)
+    except tomllib.TOMLDecodeError as exc:
+        emit("warn", f"memory: {CONFIG_FILE} not changed: {exc}")
+        return
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(added)
+    emit("ok", f"memory {root} added to writable_roots in {CONFIG_FILE} "
+         "(used by workspace-write sessions; a read-only session still cannot write)")
 
 
 # --- Rules -----------------------------------------------------------------
@@ -432,6 +495,7 @@ def main():
         "rules": sync_rules(settings, previous.get("rules")),
         "plugins": sync_native_plugins(settings, previous.get("plugins", [])),
     }
+    sync_memory_root()
     MANIFEST.write_text(json.dumps(manifest, indent=2) + "\n")
 
 

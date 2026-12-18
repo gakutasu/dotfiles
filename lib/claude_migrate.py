@@ -6,7 +6,9 @@
 ~/.claude/projects/<encoded cwd>, where it is no longer listed or loaded, so
 this script brings it over:
   config   ~/.claude.json -> ~/.claude/.claude.json (copied when missing)
-  memory   copied into <shared>/memory, indexed under a heading per folder
+  memory   copied into <shared>/memory, or into autoMemoryDirectory of
+           settings.json once the repo around it is cloned (memory_dest),
+           indexed under a heading per folder
   sessions moved into <shared>, title prefixed with the folder they came from
 
 claude.conf is read at login. Until then Claude Code keeps using the old
@@ -18,7 +20,7 @@ there are two modes:
              keeps its transcript in the shared folder
 
 Safe to re-run, also after a run that stopped halfway: a moved session is gone
-from its old folder, a memory that is already in the shared folder is only
+from its old folder, a memory that is already at the destination is only
 indexed if the index lacks it, and a merged memory folder is renamed to
 memory.merged. Sessions still in use are left for the next run.
 
@@ -312,11 +314,29 @@ def add_index_entries(index, heading, entries):
     write_atomic(index, "\n".join(lines) + "\n")
 
 
+def memory_dest():
+    """Folder the merged memories go to.
+
+    autoMemoryDirectory of settings.json points into the memory repo, which
+    modules/claude.sh clones. Without that clone the shared project folder
+    is used, as it was before the setting.
+    """
+    configured = read_json(DOTFILES_DIR / ".claude" / "settings.json").get("autoMemoryDirectory")
+    if isinstance(configured, str) and configured:
+        try:
+            path = Path(configured).expanduser()
+        except RuntimeError:
+            path = Path()
+        if path.is_absolute() and (path.parent / ".git").exists():
+            return path
+    return SHARED / "memory"
+
+
 def merge_memory(old_dir, heading, old_dirs):
     src = old_dir / "memory"
     if not src.is_dir():
         return
-    dest = SHARED / "memory"
+    dest = memory_dest()
     dest.mkdir(parents=True, exist_ok=True)
     index = dest / "MEMORY.md"
     names, left_out = copy_memories(old_dir, dest, old_dirs)

@@ -6,3 +6,6 @@
 # Claude Code: auto-synced skills cache
 .claude/skills/synced/
 .claude/skills/.trash/
+
+# Python bytecode
+__pycache__/
