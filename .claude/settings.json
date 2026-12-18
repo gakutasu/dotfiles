@@ -11,7 +11,17 @@
       "Bash(du *)",
       "Bash(file *)",
       "Bash(find *)",
-      "Bash(gh repo *)",
+      "Bash(gh issue list *)",
+      "Bash(gh issue view *)",
+      "Bash(gh pr checks *)",
+      "Bash(gh pr diff *)",
+      "Bash(gh pr list *)",
+      "Bash(gh pr view *)",
+      "Bash(gh repo list *)",
+      "Bash(gh repo view *)",
+      "Bash(gh run list *)",
+      "Bash(gh run view *)",
+      "Bash(gh search *)",
       "Bash(grep *)",
       "Bash(head *)",
       "Bash(ls *)",
@@ -46,6 +56,18 @@
   "model": "fable",
   "autoMemoryDirectory": "~/ai-memory/memory",
   "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Monitor|Edit|Write|NotebookEdit|EnterWorktree|Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f ~/.claude/hooks/bash_guard.py ] && python3 ~/.claude/hooks/bash_guard.py || true",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "SessionStart": [
       {
         "hooks": [
