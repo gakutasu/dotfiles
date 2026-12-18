@@ -1,6 +1,6 @@
 ---
 name: codex-consult
-description: Claude Code が調査結果の検証、方針・設計の判断、非自明なコード編集のレビュー、取り消しにくい操作の直前の確認、PR / issue の下書き確認、コードレビューで Codex のセカンドオピニオンを得るとき、またはユーザーが「codexにも聞いてみたら」など Codex への相談を求めたときに使う。Codex は read-only の相談役で、最終判断と編集は Claude Code が行う
+description: Claude Code が方針・設計の判断、取り消しにくい操作の直前の確認で Codex のセカンドオピニオンを得るとき、またはユーザーが「codexにも聞いてみたら」など Codex への相談を求めたときに使う。Codex は read-only の相談役で、最終判断と編集は Claude Code が行う
 ---
 
 # Codex 合議
@@ -8,6 +8,7 @@ description: Claude Code が調査結果の検証、方針・設計の判断、�
 - Codex は read-only の相談役。独立した意見を得るために呼ぶ
 - 主導権、最終判断、編集は Claude Code が持つ
 - 相談の結果は必ずユーザーに伝える
+- 相談する場面は `rules/codex-consult.md` が決める。下の手順にある PR / issue の下書き確認、コードレビュー、調査結果の検証は、ユーザーが求めた時だけ行う
 
 ## 待たせない
 
