@@ -1,3 +1,4 @@
+import os
 import threading
 import unittest
 
@@ -212,6 +213,15 @@ class SyncTest(PairCase):
         self.assertTrue(repo.unsent(self.a))
         repo.sync(self.a)
         self.assertFalse(repo.unsent(self.a))
+
+    def test_a_look_at_the_repo_does_not_lock_the_index(self):
+        # git status rewrites the index when a file's time changed, and a
+        # commit of a running sync that meets that lock fails.
+        index = self.a.repo / ".git" / "index"
+        os.utime(self.a.memory / "MEMORY.md", (1, 1))
+        before = index.read_bytes()
+        self.assertFalse(repo.unsent(self.a))
+        self.assertEqual(index.read_bytes(), before)
 
     def test_two_syncs_at_once_do_not_break_the_repo(self):
         write(self.a, "memory/n.md", "x\n")

@@ -67,8 +67,10 @@ def _run(cmd, env, timeout, text=True):
 def git(ctx, *args, timeout=10, check=True, text=True):
     env = {**os.environ, "GIT_SSH_COMMAND": ssh_command(ctx), "GIT_TERMINAL_PROMPT": "0"}
     # The user's global hooks (core.hooksPath) are for work repositories.
+    # No optional locks: a status that refreshes the index holds index.lock,
+    # and a commit of a sync running at that moment fails on it.
     cmd = [
-        "git", "-C", str(ctx.repo), "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+        "git", "--no-optional-locks", "-C", str(ctx.repo), "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
         "-c", "core.quotePath=false", *args,
     ]
     proc = _run(cmd, env, timeout, text)
