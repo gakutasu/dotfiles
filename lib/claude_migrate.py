@@ -8,7 +8,7 @@ this script brings it over:
   config   ~/.claude.json -> ~/.claude/.claude.json (copied when missing)
   memory   copied into <shared>/memory, or into autoMemoryDirectory of
            settings.json once the repo around it is cloned (memory_dest),
-           indexed under a heading per folder
+           indexed under the heading for unsorted entries
   sessions moved into <shared>, title prefixed with the folder they came from
 
 claude.conf is read at login. Until then Claude Code keeps using the old
@@ -60,7 +60,10 @@ IN_USE_SECONDS = 600
 ENCODED_NAME_LIMIT = 200
 LINK = re.compile(r"\(([^()]+)\)")
 RELOGIN_REASON = "Claude Code の履歴とメモリの共通化（過去の履歴とメモリは、再起動後に Claude Code を開くと自動で共通フォルダへ移ります）"
-MEMORY_NOTE = "見出しは、そのメモリを保存したときの作業フォルダ。別のフォルダで作業中は、該当する内容だけ使う。"
+MEMORY_NOTE = "見出しはプロジェクト。今の作業のプロジェクトと「共通」「環境」の行を使う。新しい行は該当する見出しの下に足し、合う見出しが無ければ新しく作る。見出しは溜まってきたら組み直してよい。"
+# The index is grouped by project, which a folder does not tell: where a
+# project is checked out differs from machine to machine.
+UNSORTED_HEADING = "未分類（合う見出しへ移す）"
 
 
 def log(level, msg):
@@ -224,15 +227,6 @@ def project_path(old_dir):
     return configured.pop() if len(configured) == 1 else None
 
 
-def memory_heading(path, old_dir):
-    if not path:
-        return old_dir.name
-    label = title.folder_label(path)
-    if label == "~":
-        return "~（ホーム）"
-    return label if os.path.isabs(label) else "~/" + label
-
-
 def merged_copy(memory, target):
     """Return the copy of memory already in the shared folder, if any."""
     variant = re.compile(re.escape(target.stem) + r"-\d+" + re.escape(target.suffix))
@@ -332,7 +326,7 @@ def memory_dest():
     return SHARED / "memory"
 
 
-def merge_memory(old_dir, heading, old_dirs):
+def merge_memory(old_dir, old_dirs):
     src = old_dir / "memory"
     if not src.is_dir():
         return
@@ -342,8 +336,8 @@ def merge_memory(old_dir, heading, old_dirs):
     names, left_out = copy_memories(old_dir, dest, old_dirs)
     entries = index_entries(read_lines(src / "MEMORY.md"), read_lines(index), names, left_out)
     if entries:
-        add_index_entries(index, heading, entries)
-        log("ok", f"merged {len(entries)} memory entries from {old_dir.name} under '{heading}'")
+        add_index_entries(index, UNSORTED_HEADING, entries)
+        log("ok", f"merged {len(entries)} memory entries from {old_dir.name} under '{UNSORTED_HEADING}'")
     src.rename(free_path(old_dir / "memory.merged"))
 
 
@@ -462,7 +456,7 @@ def main():
     SHARED.mkdir(parents=True, exist_ok=True)
     for old_dir in old_dirs:
         path = project_path(old_dir)
-        merge_memory(old_dir, memory_heading(path, old_dir), old_dirs)
+        merge_memory(old_dir, old_dirs)
         move_sessions(old_dir, path)
 
 

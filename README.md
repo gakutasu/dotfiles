@@ -139,7 +139,7 @@ Claude Code は `enabledPlugins` を settings.json に書き込むが、新し�
 
 移行の内容は次のとおり。
 
-- メモリを `all/memory/`(`~/ai-memory` が clone 済みなら `~/ai-memory/memory/`)にコピーし、`MEMORY.md` に元のフォルダごとの見出しで追記。元のフォルダは `memory.merged` に改名して残す
+- メモリを `all/memory/`(`~/ai-memory` が clone 済みなら `~/ai-memory/memory/`)にコピーし、`MEMORY.md` の見出し「未分類」に追記(索引の見出しはプロジェクト別で、フォルダの場所はマシンごとに違うため)。元のフォルダは `memory.merged` に改名して残す
 - 会話を `all/` に移動し、タイトルに元のフォルダ名を付ける
 
 使用中の会話は移動せず、次に Claude Code を開いたときに回す。

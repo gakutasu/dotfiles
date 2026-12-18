@@ -18,7 +18,7 @@ REWAKE_MESSAGE = """自動追記: 返答から 10 分、次の指示が無い。
 
 # Codex does not load the memory index or the rules by itself: its session start gets them from the hook.
 CODEX_INTRO = "AI のメモリ（~/ai-memory/memory/、Claude Code と共有）。下は索引 MEMORY.md。今の作業に関係する行があれば、そのファイルを読んでから始める。"
-CODEX_RULES = """メモリを書く時: ~/ai-memory/memory/<短い名前>.md に 1 ファイル 1 事実で書き、MEMORY.md に 1 行（`- [題](ファイル名.md) — 要点`、約 40 文字まで）を足す。ファイルの先頭は既存のファイルと同じ frontmatter（name、description、metadata.type は user / feedback / project / reference）。次のセッションでも効く事実だけを書く。リポジトリや git 履歴で分かること、今回の作業だけの経過は書かない。
+CODEX_RULES = """メモリを書く時: ~/ai-memory/memory/<短い名前>.md に 1 ファイル 1 事実で書き、MEMORY.md の該当するプロジェクトの見出しの下に 1 行（`- [題](ファイル名.md) — 要点`、約 40 文字まで）を足す（合う見出しが無ければ作る）。ファイルの先頭は既存のファイルと同じ frontmatter（name、description、metadata.type は user / feedback / project / reference）。次のセッションでも効く事実だけを書く。リポジトリや git 履歴で分かること、今回の作業だけの経過は書かない。
 引き継ぎメモ（~/ai-memory/handoff/）の書き方: ~/.claude/rules/handoff.md を読む。
 同期はフックが行う。~/ai-memory の中で git コマンドを使わない。秘密鍵、トークン、パスワードは書かない。"""
 # apply_patch (Codex) names the files only inside the patch text. Codex trims
