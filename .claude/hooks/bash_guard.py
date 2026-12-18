@@ -1,0 +1,639 @@
+#!/usr/bin/env python3
+"""PreToolUse guard for Bash, Monitor, Edit, Write and the worktree tools.
+
+Always:
+  deny  a build on the robot side: inside an ssh command line, on a remote
+        mount (sshfs and the like), or under a robot mount point (~/*_robot,
+        mounted or not); and every way to make a git worktree
+
+In night mode, which a session turns on for itself when it is left to work
+unattended (see the night skill), also:
+  deny  `git push`, gh commands that write, ssh / scp / rsync to any host not
+        listed in NIGHT_SSH_ALLOW, sudo / pkexec, anything but reading on the
+        robot side, and command lines this hook cannot parse
+
+Night mode is switched by a no-op command that this hook intercepts:
+  : bash_guard night-on | night-off | status
+The command is always denied; the reason carries the answer. A session whose
+`: bash_guard status` runs instead of being denied does not have the hook.
+
+CLAUDE.md states the same rules in prose. This hook is the part that does not
+depend on the model following them, which matters when nobody is watching.
+
+It fails open: on any error it prints nothing and exits 0, so a bug here never
+blocks a session. It is a guard against mistakes, not against a command built
+to get around it.
+"""
+
+import json
+import os
+import re
+import shlex
+import sys
+import time
+
+STATE_DIR = os.path.expanduser("~/.cache/claude-bash-guard/night")
+NIGHT_MAX_IDLE = 24 * 3600
+# shlex is quadratic in the length of one token; past this size only the
+# coarse check runs, so the hook stays inside its timeout.
+MAX_PARSE = 100_000
+NIGHT_SSH_ALLOW = {"gakutasu-sb", "localhost", "127.0.0.1", "github.com"}
+CONTROL = re.compile(r"^\s*:\s+bash_guard\s+(night-on|night-off|status)\s*$")
+
+REMOTE_FS = ("fuse.sshfs", "nfs", "nfs4", "cifs", "smb3", "fuse.rclone")
+ROBOT_MOUNT = re.compile(r"^[^/]+_robot(/|$)")
+
+SEPARATOR_CHARS = set("();&|")
+KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "{", "}", "!"}
+# Wrapper programs, with the options of each that take a value.
+WRAPPERS = {
+    "time": (),
+    "nice": ("-n",),
+    "ionice": ("-c", "-n", "-p"),
+    "nohup": (),
+    "stdbuf": ("-i", "-o", "-e"),
+    "unbuffer": (),
+    "command": (),
+    "builtin": (),
+    "exec": ("-a",),
+    "env": ("-u", "-C", "-S"),
+    "sudo": ("-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U"),
+    "pkexec": ("--user",),
+    "timeout": ("-k", "-s"),
+    "xargs": ("-I", "-n", "-P", "-d", "-L", "-s", "-E"),
+    "sshpass": ("-p", "-f", "-d", "-P"),
+}
+SHELLS = {"bash", "sh", "zsh", "dash"}
+BUILD_DIR_OPTIONS = {
+    "make": ("-C", "--directory"),
+    "gmake": ("-C", "--directory"),
+    "ninja": ("-C",),
+    "cmake": ("--build",),
+    "colcon": ("--base-paths", "--build-base", "--install-base"),
+}
+COLCON_GLOBAL_OPTIONS = {"--log-base", "--log-level"}
+SSH_OPTIONS_WITH_ARG = set("BbcDEeFIiJLlmOoPpQRSWw")
+CONTAINER_EXEC_OPTIONS = {"-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir", "--detach-keys"}
+GIT_OPTIONS_WITH_ARG = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+GIT_READ = {
+    "status", "log", "diff", "show", "rev-parse", "ls-files", "ls-tree", "remote",
+    "blame", "describe", "cat-file", "grep", "shortlog", "reflog",
+}  # fmt: skip
+GH_OPTIONS_WITH_ARG = {"-R", "--repo", "--hostname"}
+GH_READ = {
+    "pr": {"list", "view", "diff", "checks", "status", "checkout"},
+    "issue": {"list", "view", "status"},
+    "repo": {"list", "view", "clone"},
+    "run": {"list", "view", "watch", "download"},
+    "release": {"list", "view", "download"},
+    "workflow": {"list", "view"},
+    "label": {"list"},
+    "gist": {"list", "view"},
+    "cache": {"list"},
+    "ruleset": {"list", "view", "check"},
+    "project": {"list", "view", "item-list", "field-list"},
+    "org": {"list"},
+    "extension": {"list"},
+    "secret": {"list"},
+    "variable": {"list", "get"},
+    "auth": {"status"},
+}
+GH_READ_GROUPS = {"search", "status", "help", "version", "completion"}
+GH_API_FIELD_OPTIONS = {"-f", "-F", "--field", "--raw-field", "--input"}
+# Programs that only read, for the night rule about the robot side.
+READ_ONLY = {
+    "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "wc", "stat", "file", "tree",
+    "du", "df", "diff", "cmp", "pwd", "echo", "printf", "test", "[", "true", "false", ":", "findmnt",
+    "realpath", "readlink", "dirname", "basename", "sort", "uniq", "cut", "awk", "jq", "less",
+    "md5sum", "sha256sum", "xxd", "hexdump", "date", "which", "type", "cd", "pushd", "popd",
+    "source", ".", "export", "for", "case", "esac", "fi", "done", "in",
+}  # fmt: skip
+
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][\w.-]*)\1([^\n]*)\n(?:(.*?)\n)?[ \t]*\2[ \t]*(?=\n|$)", re.S)
+WORD_SSH = re.compile(r"(?<![\w./-])ssh(?![\w.-])")
+WORD_SHELL = re.compile(r"(?<![\w./-])(bash|sh|zsh|dash)(?![\w.-])")
+COARSE_BUILD = re.compile(r"(?<![\w./-])(colcon\s+build|catkin\s+build|catkin_make|cmake\s+--build|make|ninja|cbt?)(?![\w.-])")
+REMOTE_PATH = re.compile(r"^(?:[^/:@\s]+@)?([^/:\s]+):")
+
+READ_HINT = "読むだけのコマンド（ls、cat、grep、git status など）は通る"
+NO_WORKTREE = "git worktree は使わない（CLAUDE.md）。必要なら、作る前にユーザーに聞く"
+
+
+def read_mounts():
+    mounts = []
+    with open("/proc/mounts", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) >= 3:
+                mounts.append((parts[1].replace("\\040", " "), parts[2]))
+    return mounts
+
+
+def lexical_side(path, home, mounts):
+    if path == home or path.startswith(home + os.sep):
+        rel = os.path.relpath(path, home)
+        if ROBOT_MOUNT.match(rel):
+            return "実機をマウントする場所 (~/%s)" % rel.split(os.sep)[0]
+    best = ("", "")
+    for target, fstype in mounts:
+        if (path == target or path.startswith(target.rstrip("/") + "/")) and len(target) >= len(best[0]):
+            best = (target, fstype)
+    if best[1] in REMOTE_FS:
+        return "リモートのファイルシステム (%s, %s)" % best
+    return None
+
+
+def robot_side(path, home, mounts):
+    """Why `path` counts as the robot side, or None."""
+    path = os.path.normpath(path)
+    # The spelled path is checked first: realpath on an sshfs mount asks the
+    # robot, which can hang.
+    why = lexical_side(path, home, mounts)
+    if why:
+        return why
+    real = os.path.realpath(path)
+    return lexical_side(real, os.path.realpath(home), mounts) if real != path else None
+
+
+def resolve(path, cwd, home):
+    if path == "~" or path.startswith("~/"):
+        path = home + path[1:]
+    path = path.replace("${HOME}", home).replace("$HOME", home)
+    return os.path.normpath(os.path.join(cwd, path))
+
+
+def strip_comments(text):
+    out = []
+    quote = None
+    prev = " "
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if quote:
+            out.append(c)
+            if c == "\\" and quote == '"' and i + 1 < n:
+                out.append(text[i + 1])
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c == "\\" and i + 1 < n:
+            out.append(text[i : i + 2])
+            i += 1
+        elif c in "'\"":
+            quote = c
+            out.append(c)
+        elif c == "#" and (prev.isspace() or prev in ";&|("):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+            prev = " "
+            continue
+        else:
+            out.append(c)
+        prev = c
+        i += 1
+    return "".join(out)
+
+
+def split_heredocs(text):
+    """Return the text without heredoc bodies, and (opening line, body) pairs."""
+    bodies = []
+
+    def keep_rest(match):
+        start = text.rfind("\n", 0, match.start()) + 1
+        bodies.append((text[start : match.start()] + match.group(3), match.group(4) or ""))
+        return match.group(3)
+
+    return HEREDOC.sub(keep_rest, text), bodies
+
+
+def simple_commands(text):
+    """Yield each simple command as a list of words, and "(" / ")" as such."""
+    text = strip_comments(text).replace("\\\n", " ").replace("\n", " ; ")
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    current = []
+    for token in lexer:
+        if token and set(token) <= SEPARATOR_CHARS:
+            if current:
+                yield current
+            current = []
+            for char in token:
+                if char in "()":
+                    yield char
+        else:
+            current.append(token)
+    if current:
+        yield current
+
+
+def strip_prefix(words):
+    """Drop shell keywords, env assignments and wrapper programs.
+
+    Returns the remaining words and the wrappers that were dropped.
+    """
+    words = list(words)
+    wrappers = []
+    while words:
+        head = words[0]
+        name = os.path.basename(head)
+        if head in KEYWORDS or re.match(r"^[A-Za-z_]\w*=", head):
+            words.pop(0)
+        elif name in WRAPPERS:
+            words.pop(0)
+            if name == "command" and words and words[0] in ("-v", "-V"):
+                return [], wrappers
+            wrappers.append(name)
+            while words and words[0].startswith("-"):
+                if words.pop(0) in WRAPPERS[name] and words:
+                    words.pop(0)
+            if name == "timeout" and words:
+                words.pop(0)
+        else:
+            break
+    return words, wrappers
+
+
+def positional(args, options_with_arg):
+    """Arguments left after dropping options and the values they take."""
+    out = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in options_with_arg:
+            skip = True
+        elif arg.startswith("-"):
+            continue
+        else:
+            out.append(arg)
+    return out
+
+
+def option_values(args, names):
+    values = []
+    for i, arg in enumerate(args):
+        if arg in names and i + 1 < len(args):
+            values.append(args[i + 1])
+        for name in names:
+            if name.startswith("--") and arg.startswith(name + "="):
+                values.append(arg[len(name) + 1 :])
+            elif not name.startswith("--") and arg.startswith(name) and len(arg) > len(name):
+                values.append(arg[len(name) :])
+    return values
+
+
+def is_build(program, args):
+    if any(a in ("--help", "-h", "--version") for a in args):
+        return False
+    if program in ("make", "gmake"):
+        return "-v" not in args
+    if program in ("ninja", "catkin_make", "cb", "cbt"):
+        return True
+    if program in ("colcon", "catkin"):
+        return positional(args, COLCON_GLOBAL_OPTIONS)[:1] == ["build"]
+    if program == "cmake":
+        return "--build" in args
+    return False
+
+
+def gh_writes(args):
+    rest = positional(args, GH_OPTIONS_WITH_ARG)
+    if not rest or any(a in ("--help", "-h", "--version") for a in args):
+        return False
+    group = rest[0]
+    if group in GH_READ_GROUPS:
+        return False
+    if group == "api":
+        if rest[1:2] == ["graphql"]:
+            return any("mutation" in a for a in args)
+        method = (option_values(args, ("-X", "--method")) or [""])[-1].upper()
+        if method:
+            return method != "GET"
+        return any(a in GH_API_FIELD_OPTIONS or a.startswith("--field=") or a.startswith("--raw-field=") for a in args)
+    return not (len(rest) > 1 and rest[1] in GH_READ.get(group, ()))
+
+
+def ssh_target(args):
+    """Return (host, remote command) of an ssh command line."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg.startswith("-") and len(arg) > 1:
+            i += 2 if (len(arg) == 2 and arg[1] in SSH_OPTIONS_WITH_ARG) else 1
+        else:
+            return arg.rsplit("@", 1)[-1], " ".join(args[i + 1 :])
+    return "", ""
+
+
+def container_command(args):
+    """The command line handed to `docker exec` / `podman exec`, or ""."""
+    if args[:1] != ["exec"]:
+        return ""
+    skip = False
+    for i, arg in enumerate(args[1:], 1):
+        if skip:
+            skip = False
+        elif arg in CONTAINER_EXEC_OPTIONS:
+            skip = True
+        elif not arg.startswith("-"):
+            return " ".join(args[i + 1 :])
+    return ""
+
+
+def write_targets(words):
+    """Files an output redirection in `words` writes to."""
+    targets = []
+    for i, token in enumerate(words[:-1]):
+        if ">" in token and set(token) <= set("<>&|"):
+            target = words[i + 1]
+            if not (target.isdigit() or target == "/dev/null"):
+                targets.append(target)
+    return targets
+
+
+def reads_only(program, args):
+    if program == "git":
+        rest = positional(args, GIT_OPTIONS_WITH_ARG)
+        if rest[:1] == ["branch"]:
+            return len(rest) == 1
+        return bool(rest) and rest[0] in GIT_READ
+    if program == "sed":
+        return not any(a.startswith("-i") or a.startswith("--in-place") for a in args)
+    if program == "find":
+        return not any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir") for a in args)
+    return program in READ_ONLY
+
+
+def robot_touch(program, args, words, cwd, home, mounts):
+    """At night: why this command may change the robot side, or None."""
+    paths = [cwd]
+    if program == "git":
+        paths += [resolve(v, cwd, home) for v in option_values(args, ("-C",))]
+    for word in args[:200]:
+        if word.startswith("-") and "=" in word:
+            word = word.split("=", 1)[1]
+        if "/" in word or word.startswith("~"):
+            paths.append(resolve(word, cwd, home))
+    touched = next((p for p in paths if robot_side(p, home, mounts)), None)
+    if not touched:
+        return None
+    for target in write_targets(words):
+        if robot_side(resolve(target, cwd, home), home, mounts):
+            return "夜間モードでは実機側のファイルを書き換えない: %s" % target
+    if reads_only(program, args):
+        return None
+    return "夜間モードでは、実機側 (%s) で書き換えうるコマンドを実行しない。%s: %s" % (
+        touched,
+        READ_HINT,
+        " ".join(words)[:120],
+    )
+
+
+class Walk:
+    """Working-directory tracking across cd, pushd / popd and subshells."""
+
+    def __init__(self, cwd, home):
+        self.cwd, self.home = cwd, home
+        self.previous = cwd
+        self.pushed = []
+        self.subshells = []
+
+    def move(self, target):
+        self.previous, self.cwd = self.cwd, target
+
+    def step(self, program, args):
+        target = positional(args, ())[:1]
+        if program == "cd":
+            if args[:1] == ["-"]:
+                self.move(self.previous)
+            elif not target:
+                self.move(self.home)
+            else:
+                self.move(resolve(target[0], self.cwd, self.home))
+        elif program == "pushd" and target:
+            self.pushed.append(self.cwd)
+            self.move(resolve(target[0], self.cwd, self.home))
+        elif program == "popd" and self.pushed:
+            self.move(self.pushed.pop())
+
+    def paren(self, char):
+        if char == "(":
+            self.subshells.append((self.cwd, self.previous, list(self.pushed)))
+        elif self.subshells:
+            self.cwd, self.previous, self.pushed = self.subshells.pop()
+
+
+def inspect(text, cwd, home, mounts, night=False, remote=None, depth=0):
+    """Yield a reason for every rule the command line trips."""
+    if depth > 4:
+        return
+    text, heredocs = split_heredocs(text)
+    for opener, body in heredocs:
+        if WORD_SSH.search(opener):
+            yield from inspect(body, cwd, home, mounts, night, "ssh 先", depth + 1)
+        elif WORD_SHELL.search(opener):
+            yield from inspect(body, cwd, home, mounts, night, remote, depth + 1)
+
+    walk = Walk(cwd, home)
+    for raw in simple_commands(text):
+        if raw in ("(", ")"):
+            walk.paren(raw)
+            continue
+        words, wrappers = strip_prefix(raw)
+        if night and ("sudo" in wrappers or "pkexec" in wrappers):
+            yield "夜間モードでは root 権限のコマンドを実行しない: %s" % " ".join(raw)[:120]
+        if not words:
+            continue
+        program, args = os.path.basename(words[0]), words[1:]
+
+        if program in ("cd", "pushd", "popd"):
+            if not remote:
+                walk.step(program, args)
+        elif program in SHELLS:
+            for i, arg in enumerate(args):
+                if re.match(r"^-[a-zA-Z]*c$", arg) and i + 1 < len(args):
+                    yield from inspect(args[i + 1], walk.cwd, home, mounts, night, remote, depth + 1)
+                    break
+        elif program == "eval":
+            yield from inspect(" ".join(args), walk.cwd, home, mounts, night, remote, depth + 1)
+        elif program == "ssh":
+            if "-G" in args or "-V" in args:
+                continue
+            host, command = ssh_target(args)
+            if night and host not in NIGHT_SSH_ALLOW:
+                yield "夜間モードでは %s に ssh しない（通すのは %s だけ）" % (host, ", ".join(sorted(NIGHT_SSH_ALLOW)))
+            if command:
+                yield from inspect(command, walk.cwd, home, mounts, night, "ssh 先", depth + 1)
+        elif program in ("scp", "rsync", "sftp"):
+            hosts = {m.group(1) for m in map(REMOTE_PATH.match, args) if m}
+            blocked = sorted(hosts - NIGHT_SSH_ALLOW)
+            if night and blocked:
+                yield "夜間モードでは %s へ %s しない" % (", ".join(blocked), program)
+        elif program in ("docker", "podman") and remote:
+            command = container_command(args)
+            if command:
+                yield from inspect(command, walk.cwd, home, mounts, night, remote, depth + 1)
+        elif is_build(program, args):
+            if remote:
+                yield "ビルドは %s では実行しない: %s" % (remote, " ".join(words)[:120])
+                continue
+            options = BUILD_DIR_OPTIONS.get(program, ())
+            for directory in [walk.cwd] + [resolve(v, walk.cwd, home) for v in option_values(args, options)]:
+                why = robot_side(directory, home, mounts)
+                if why:
+                    yield "ビルドは実機側では実行しない。%s: %s" % (why, directory)
+                    break
+            continue
+        elif program == "git":
+            rest = positional(args, GIT_OPTIONS_WITH_ARG)
+            if rest[:2] == ["worktree", "add"]:
+                yield NO_WORKTREE
+            elif night and rest[:1] == ["push"]:
+                yield "夜間モードでは git push しない。報告の「ユーザーが決めること」に書く: %s" % " ".join(words)[:120]
+        elif program == "gh":
+            if night and gh_writes(args):
+                yield "夜間モードでは書き込む gh コマンドを実行しない。報告の「ユーザーが決めること」に書く: gh %s" % " ".join(
+                    args[:3]
+                )
+
+        if night and not remote:
+            why = robot_touch(program, args, words, walk.cwd, home, mounts)
+            if why:
+                yield why
+
+
+def coarse(text, cwd, home, mounts, night=False):
+    """Check for a command line that is not parsed."""
+    if COARSE_BUILD.search(text) and (WORD_SSH.search(text) or "_robot" in text or robot_side(cwd, home, mounts)):
+        yield "ビルドは実機側では実行しない（コマンドを解析できなかったので、文字列で判定した）"
+    if night:
+        yield "夜間モードでは、解析できないコマンドを実行しない。引用符の対応を直すか、短く分けて書き直す"
+
+
+def decide(command, cwd, home=None, mounts=None, night=False):
+    """Return the reason to deny a Bash command line, or None."""
+    home = home or os.path.expanduser("~")
+    mounts = read_mounts() if mounts is None else mounts
+    found = []
+    if len(command) > MAX_PARSE:
+        found.extend(coarse(command, cwd, home, mounts, night))
+    else:
+        try:
+            for reason in inspect(command, cwd, home, mounts, night):
+                found.append(reason)
+        except ValueError:
+            found.extend(coarse(command, cwd, home, mounts, night))
+    return found[0] if found else None
+
+
+def decide_edit(path, cwd, home=None, mounts=None, night=False):
+    """Return the reason to deny an edit of `path`, or None."""
+    if not night or not path:
+        return None
+    home = home or os.path.expanduser("~")
+    mounts = read_mounts() if mounts is None else mounts
+    why = robot_side(resolve(path, cwd, home), home, mounts)
+    return "夜間モードでは実機側のファイルを書き換えない。%s: %s" % (why, path) if why else None
+
+
+def flag_path(session_id, state_dir=None):
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id or "unknown")
+    return os.path.join(state_dir or STATE_DIR, name)
+
+
+def night_mode(session_id, state_dir=None, now=None, touch=False):
+    """Whether night mode is on. It lapses after a day without a tool call."""
+    path = flag_path(session_id, state_dir)
+    try:
+        active = (now or time.time()) - os.path.getmtime(path) < NIGHT_MAX_IDLE
+        if active and touch:
+            os.utime(path, None)
+    except OSError:
+        return False
+    return active
+
+
+def control(action, data, state_dir=None):
+    """Switch or report night mode. Returns the text to hand back."""
+    session_id = data.get("session_id") or ""
+    path = flag_path(session_id, state_dir)
+    note = ""
+    try:
+        if action == "night-on":
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(str(int(time.time())))
+        elif action == "night-off":
+            if data.get("agent_id"):
+                note = "サブエージェントからは切れない。"
+            elif os.path.exists(path):
+                os.remove(path)
+    except OSError as error:
+        note = "切り替えに失敗した: %s。" % error
+    cwd = data.get("cwd") or os.getcwd()
+    side = "robot side" if robot_side(cwd, os.path.expanduser("~"), read_mounts()) else "local"
+    return "制御コマンドを受け取った（実行はしない）。%snight mode: %s, permission mode: %s, cwd: %s" % (
+        note,
+        "on" if night_mode(session_id, state_dir) else "off",
+        data.get("permission_mode") or "unknown",
+        side,
+    )
+
+
+def sloppy_control(command):
+    """A control command that is not on its own, which would run as a no-op."""
+    if "bash_guard" not in command or len(command) > MAX_PARSE:
+        return False
+    try:
+        for words in simple_commands(split_heredocs(command)[0]):
+            if words[:2] == [":", "bash_guard"] or words[:1] == [":bash_guard"]:
+                return True
+    except ValueError:
+        pass
+    return False
+
+
+def reason_for(data):
+    tool = data.get("tool_name")
+    tool_input = data.get("tool_input")
+    tool_input = tool_input if isinstance(tool_input, dict) else {}
+    cwd = data.get("cwd") or os.getcwd()
+    session_id = data.get("session_id") or ""
+    if tool in ("Bash", "Monitor"):
+        command = tool_input.get("command") or ""
+        match = CONTROL.match(command)
+        if match:
+            return control(match.group(1), data)
+        if sloppy_control(command):
+            return "bash_guard の制御コマンドは、ほかのコマンドやコメントを付けず、単独で実行する（例: `: bash_guard status`）"
+        return decide(command, cwd, night=night_mode(session_id, touch=True))
+    if tool in ("Edit", "Write", "NotebookEdit"):
+        path = tool_input.get("file_path") or tool_input.get("notebook_path")
+        return decide_edit(path, cwd, night=night_mode(session_id, touch=True))
+    if tool == "EnterWorktree" or (tool in ("Agent", "Task") and tool_input.get("isolation") == "worktree"):
+        return NO_WORKTREE
+    return None
+
+
+def main():
+    try:
+        reason = reason_for(json.loads(sys.stdin.buffer.read().decode("utf-8", "replace")))
+        if reason:
+            json.dump(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": "[bash_guard] " + reason,
+                    }
+                },
+                sys.stdout,
+            )
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
