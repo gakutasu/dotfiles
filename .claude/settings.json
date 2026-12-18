@@ -190,5 +190,9 @@
   "tui": "fullscreen",
   "theme": "dark",
   "remoteControlAtStartup": true,
-  "agentPushNotifEnabled": true
+  "agentPushNotifEnabled": true,
+  "statusLine": {
+    "type": "command",
+    "command": "[ -f ~/.claude/hooks/statusline.py ] && python3 ~/.claude/hooks/statusline.py || true"
+  }
 }
