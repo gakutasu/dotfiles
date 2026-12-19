@@ -50,7 +50,7 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 │   ├── nodejs.sh                   # Node.js LTS(NodeSource apt、sudo)
 │   ├── claude.sh                   # Claude Code CLI、設定リンク、メモリのリポジトリの clone、履歴とメモリの移行、プラグイン導入
 │   ├── codex.sh                    # Codex CLI、Claude Code 設定の同期
-│   └── solidcraft.sh               # SolidCraft(公式 AppImage を ~/.local/bin に配置、設定プロファイルの配布、Claude Code と Codex に MCP 登録)
+│   └── solidcraft.sh               # SolidCraft(公式 AppImage を ~/.local/bin に配置、設定プロファイルの配布、デザインフォルダの設定、Claude Code と Codex に MCP 登録)
 ├── .bashrc
 ├── .gitconfig                      # git 設定(user、editor、lfs)
 ├── ros2_alias.sh                   # ROS 2 用シェル関数
@@ -87,6 +87,7 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
   - ポリシーがある間、アプリの上部に「Managed by <ユーザー名>」と表示される。名前はモジュールを実行したユーザーのもの。
   - 設定を変えたら、Preferences › General › Settings profiles で Save し、Export… で `etc/solidcraft/profile.json` を上書きする。既に画面を開いたことのある PC には自動では反映されない。その PC では同じ画面の Import… で読み込み、Active profile で切り替える。
   - ウィンドウ位置、最近開いたファイル、グラフィックス、単位、AI のページなど PC ごとの設定はプロファイルに入らず、`~/.local/share/solidcraft/app.ron` に残る。
+  - デザインフォルダ(Preferences の Designs folder。一度も保存していない設計を保存するとき、ダイアログが最初に開く場所)はプロファイルに入らず、ポリシーにも項目がない。そのためモジュールが `app.ron` のこの値だけを `~/Documents/SolidCraft` に書き換え、フォルダも作る。値が同じなら何もしない。アプリが起動中だと、アプリが終了時に書き戻して変更が消えるため、書き換えずに警告を出す。`app.ron` がまだない PC では何もしない(モジュールが作ると、プロファイルが適用されなくなるため)。一度アプリを開いて閉じてから、モジュールを再実行する。
   - MCP: `solidcraft-cli mcp` を Claude Code と Codex に `solidcraft` という名前で登録する。Codex はアプリ付属の `solidcraft-cli mcp setup --client codex`、Claude Code は `claude mcp add --scope user` を使う。アプリは `~/.claude.json` に書くが、`claude.conf` を使うこの構成の Claude Code は `~/.claude/.claude.json` を読むため。両方の CLI が要るので、`claude.sh` と `codex.sh` の後に実行する。
   - アプリは画面を開くたびに、見つけた AI クライアント(Codex、VS Code、Copilot CLI など)の設定へ同じ登録を自分で書き込む。止めるには、アプリの Settings › Assistant で「Make SolidCraft available to AI apps on this computer」を切る。
 

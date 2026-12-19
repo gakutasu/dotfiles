@@ -160,11 +160,63 @@ sys.exit("solidcraft" not in json.load(open(sys.argv[1])).get("mcpServers", {}))
     log_ok "claude-code: added solidcraft"
 }
 
+# Preferences > Designs folder: where Save opens for a design never saved.
+# The settings profile leaves folders out and the policy has no key for it, so
+# the value is written into the app's own settings file. That file is left
+# alone until the app has written it: one made here would count as saved
+# settings and stop the policy's profile from being applied at the first start.
+# A running app writes its settings back over the file, so it must be closed.
+set_designs_folder() {
+    section "Setting the SolidCraft designs folder"
+    folder="$HOME/Documents/SolidCraft"
+    settings="${XDG_DATA_HOME:-$HOME/.local/share}/solidcraft/app.ron"
+    mkdir -p "$folder"
+    if [ ! -f "$settings" ]; then
+        log_skip "no $settings yet: start SolidCraft once, close it, and re-run"
+        return
+    fi
+    if ps -eo args= | grep -E '/usr/bin/solidcraft( |$)' | grep -qv -- '--cli'; then
+        log_warn "SolidCraft is running: close it and re-run to set the designs folder"
+        return
+    fi
+    # The preferences are a JSON text inside one string of the RON file, so
+    # the key reads \"designs_folder\":\"...\" there.
+    if ! result="$(python3 - "$settings" "$folder" <<'EOF'
+import json, os, re, sys
+
+path, folder = sys.argv[1], sys.argv[2]
+text = open(path, encoding="utf-8").read()
+pattern = re.compile(r'(\\"designs_folder\\":)(\\"(?:[^"\\]|\\\\\\\\)*\\")')
+found = pattern.findall(text)
+if len(found) != 1:
+    sys.exit(f"designs_folder appears {len(found)} times in {path}; nothing was changed")
+value = '\\"' + json.dumps(folder)[1:-1].replace("\\", "\\\\") + '\\"'
+if found[0][1] == value:
+    print("unchanged")
+    sys.exit()
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write(pattern.sub(lambda m: m.group(1) + value, text))
+os.replace(tmp, path)
+print("changed")
+EOF
+)"; then
+        log_warn "could not set the designs folder in $settings"
+        return 1
+    fi
+    if [ "$result" = unchanged ]; then
+        log_ok "designs folder: $folder (already set)"
+    else
+        log_ok "designs folder: $folder"
+    fi
+}
+
 main() {
     install_packages
     install_settings_policy
     install_appimage
     register_with_desktop
+    set_designs_folder
     connect_ai_clients
 }
 
