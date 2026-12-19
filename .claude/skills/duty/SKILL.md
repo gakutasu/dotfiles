@@ -18,7 +18,7 @@ description: 開発 PC に常駐する当番セッションの手順。GitHub �
 
 運用メモの最新の「パラメータ」の節にある値を使う。無い項目は次の値を使う。
 
-- 見回りの間隔: 30 分（`13,43 * * * *`）
+- 見回りの間隔: 2 時間（`13 */2 * * *`）。監視役が止まった時の保険。ふだんは監視役（1 の 5）の知らせと、その 30 分ごとの期限切れで動く
 - 朝のまとめ: 平日 7:20（`20 7 * * 1-5`。予約は最大 30 分遅れて発火する）
 - 週次の見直し: 月曜 6:20（`20 6 * * 1`）
 - 確認待ちの下書きの上限: 30 件（ユーザーは平日にまとめて確認するので、土日にたまる前提。歯止めは利用率のしきい値）
@@ -38,18 +38,24 @@ description: 開発 PC に常駐する当番セッションの手順。GitHub �
    - 朝のまとめ: 「当番の朝のまとめ。duty スキルの 4 を行う。Claude が自分で予約したもの」
    - 週次の見直し: 「当番の週次の見直し。duty スキルの 5 を行う。Claude が自分で予約したもの」
    - 予約は 30 日で切れる。最後の発火には、最後だという注意が付く。その時に同じ予約を作り直す
-5. 2 の見回りを 1 回行う
+5. 監視役を起動する。Monitor（`ToolSearch` で `select:Monitor`）で、`command` は `python3 -I ~/.claude/skills/duty/watch.py`、`description` は「GitHub の自分宛ての通知と、下書きのある PR の新しいコミット」、`timeout_ms` は 1800000
+   - 監視役は LLM を使わない。GitHub の通知を 60 秒ごと、下書きのある PR の head を 10 分ごとに見て、変化があった時だけ 1 行出す。その行がこのセッションを起こす
+   - `EVENT notification ...` か `EVENT head ...` が届いたら、2 の見回りを行う（届いた対象を優先する）
+   - `WATCH error ...` が届いたら、記録に書く。3 回続いたら、タスクボードに書く
+   - 監視役は 30 分で期限切れになる。期限切れの知らせが来たら、同じ指定で起動し直し、続けて 2 の見回りを行う（これが 30 分ごとの見回りになる）
+6. 2 の見回りを 1 回行う
 
 ## 2. 見回り
 
 1. **利用率を読む**: `python3 ~/.claude/hooks/usage.py`。`policy` を覚えておく。`policy` の値が null（利用率が読めない）の時は、新しい作業を始めない。3 回続いたら、タスクボードに書く
-2. **動いている作業を見る**: エラー（利用上限など）で終わったサブエージェントがあれば、SendMessage で続きを頼む。作業中のものがあれば、新しい作業は始めず 7 へ
+2. **動いている作業を見る**: エラー（利用上限など）で終わったサブエージェントがあれば、SendMessage で続きを頼む。作業中のものがあれば、新しい作業は始めず 7 へ。サブエージェントの完了通知を受けた時も、6 のあとに見回りを 1 回行う（作業中に届いた知らせを拾うため）
 3. **新着を集める**（どれも読み取り。時刻は `date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%SZ` で出し、自分で計算しない）
    - 通知: `gh api "notifications?all=true&participating=true&since=<時刻>&per_page=50"`
    - レビュー依頼: `gh search prs --review-requested=@me --state=open --json repository,number,title,url,updatedAt,isDraft,author --limit 50`
    - assign: `gh search issues --assignee=@me --state=open --updated=">=<14 日前の日付>" --json repository,number,title,url,updatedAt --limit 50`
 4. **仕分ける**
    - レビュー依頼（draft でない、作者が自分でない）: レビューの下書き（pr-review スキルの 1〜4）
+   - 下書きのある PR の head が進んだ（`EVENT head`、または見回りで気づいた）: 追いかけ（pr-review スキルの 2 の「head が進んでいる」）。ユーザーが投稿済みで `handoff/done/` にある下書きも対象にする（投稿した指摘が直されたかを見る）
    - 自分へのメンション、自分の PR や issue への新しいコメント（最後の発言が自分でなく、相手が bot でない）: 返信の下書き（3）
    - 新しく assign された issue: 調査メモ（3）
    - それ以外（bot、CI の結果、マージ済みやクローズ済み、返事の要らない連絡）: 何もしない。`seen.json` に、通知の id、`updated_at`、理由を書く。同じ id でも `updated_at` が新しくなっていたら、もう一度仕分ける（通知の id は会話ごとで、新しいコメントが来ても変わらない）
@@ -62,6 +68,7 @@ description: 開発 PC に常駐する当番セッションの手順。GitHub �
    - モデル: `rules/model-routing.md`。ロボットの動作、制御、非常停止、権限に関わる PR は `fable`（`policy.fable_ok` の時だけ）。差分が 100 行未満で、CI や文書だけの PR は `sonnet`。ほかは `opus`
    - 新しいサブエージェント（general-purpose）に任せる。依頼文には、night スキルの 5 の項目（目的と完了条件、夜間モードであること、質問で止まらないこと、3 回で止めること、報告の形）と、下書きの決まり（pr-review スキルの 1〜4、または 3）を書く
 6. **終わった作業を反映する**: サブエージェントの報告を受けたら、タスクボードを更新する（`rules/task-board.md`）。`links` の URL が同じタスクを探し、無ければ足す。`next` の先頭に、ユーザーが言えばよい言葉を書く（例: 「pochi#91 のレビューを投稿して」）。続けて、下書きの場所と、勧める対応を 1 行で書く。`today` を true にする。失敗で終わった時は、`seen.json` のその対象の回数を 1 増やす
+   - レビューの下書きを書き終えたら、`~/.claude/duty/heads.json`（`{"<owner>/<repo>#<番号>": "<head の sha>"}`）に、その PR と下書きに書いた head を書く。監視役はこのファイルの PR の新しいコミットを見る。マージかクローズで片付けた PR は消す
 7. **記録する**: `~/.claude/duty/log.jsonl` に 1 行足す。週次の見直しで数えるので、キーの名前を毎回そろえる
    - `{"ts": "<UTC の ISO 時刻>", "usage": {"session": 40, "weekly": 48, "fable": 92}, "new": {"notifications": 9, "review_requests": 12, "assigned": 3}, "started": {"kind": "review", "target": "<owner>/<repo>#<番号>", "model": "opus"}, "skipped": null, "finished": null}`
    - 始めなかった回は `started` を null にし、`skipped` に理由を短く書く（`usage` / `draft_limit` / `nothing_new` / `busy` / `dry_run` / `failed_twice` のどれかと、補足）
