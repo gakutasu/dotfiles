@@ -30,8 +30,9 @@ description: Claude Code が方針・設計の判断、取り消しにくい操�
 2. 中継サブエージェント `codex-relay` を Agent ツールで起動する
    - `description`: `Codex: <トピック> <段階>`（例: `Codex: ドーナツ順位 初回`、`Codex: PR#12 議論`）。agent map にこの名前が表示される
    - prompt: コマンドだけを書く
-   - 初回: `python3 -I ~/.claude/skills/codex-consult/run.py new --root <scratchpad>/codex --topic <ASCII のスラッグ> --model <model> --effort <effort> --cwd <対象リポジトリ。なければ scratchpad> --prompt-file <依頼文>`
-   - 2回目以降: `python3 -I ~/.claude/skills/codex-consult/run.py resume --consult <初回の consult> --prompt-file <依頼文> [--model <model> --effort <effort>]`
+   - 初回: `python3 -I ~/.claude/skills/codex-consult/run.py new --root <scratchpad>/codex --topic <ASCII のスラッグ> --tier <tier> --cwd <対象リポジトリ。なければ scratchpad> --prompt-file <依頼文>`
+   - 2回目以降: `python3 -I ~/.claude/skills/codex-consult/run.py resume --consult <初回の consult> --prompt-file <依頼文> [--tier <tier>]`
+   - `--tier` の代わりに `--model <model> --effort <effort>` も使える（「モデルと effort」を参照）
 3. 中継役は結果の JSON だけを返す。Codex の回答は、JSON の `answer_file` を Claude が直接読む（中継役の要約に頼らない）
 4. `status` が `ok` でなければ「失敗時」に従う
 
@@ -46,7 +47,7 @@ description: Claude Code が方針・設計の判断、取り消しにくい操�
   - `--ignore-rules`（同期された allow ルールは sandbox の外でコマンドを実行してしまう）
   - hooks の無効化（genshijin などが回答方針を変えてしまう）
   - apps・plugins・computer_use・browser_use など、コマンドの sandbox の外に届く機能の無効化
-- モデルと effort の許可リスト
+- モデルと effort の許可リストと、`--tier` の利用率による調整
 - 記録
   - 保存先: `<root>/<topic>-<日時>-<pid>/round-N/`
   - 保存するもの: prompt.md・events.jsonl・stderr.txt・answer.md・result.json
@@ -54,15 +55,28 @@ description: Claude Code が方針・設計の判断、取り消しにくい操�
 - 成功の判定
   - `ok`: 終了コードが 0、最後のターンが `turn.completed`、回答が空でない、のすべてを満たす
   - `timeout`: タイムアウト（既定 1800 秒）
+  - `skipped`: `--tier` で、Codex の利用率が高いため実行しなかった
   - `failed`: それ以外
 - 同じ相談の同時 resume をロックで防ぐ
 
 ## モデルと effort
 
-- PR / issue の下書き確認、事実確認: `gpt-6.1-sol` / `low`（1ラウンド約1分）
-- それ以外（標準）: `gpt-6.1-sol` / `medium`（2〜6分）
-- `gpt-6.1-sol` / `high`（4〜10分）と `gpt-6-astra`: ユーザーが指定したときだけ使う。足りないと感じたら、上げる前にユーザーに提案する
-- `xhigh` / `max` / `ultra` と、上記以外のモデル: `run.py` が拒否する
+`--tier` で指定する。tier ごとのモデルと effort は `run.py` が決める。
+
+- `check`（`gpt-6.2-sol` / `low`）: PR / issue の下書き確認、事実確認
+- `standard`（`gpt-6.2-sol` / `medium`）: 標準。迷ったらこれ
+- `deep`（`gpt-6.3-astra` / `high`）: 設計の判断、レビュー
+
+`--tier` のときは、`run.py` が Codex の利用率（`~/.codex/sessions` の最新の記録）を見て調整する。
+- 5 時間枠か週枠が 90% 以上: 実行しない。`status` が `skipped`、終了コードが 3 になり、`adjust_reason` に理由が入る。「失敗時」と同じく扱う
+- 5 時間枠が 70% 以上か週枠が 80% 以上: `deep` を `standard` に落とす
+- 利用率が読めないとき: 落とさずに実行する
+- 選んだ tier、モデル、effort、利用率、落とした理由は、結果の JSON と meta.json に残る。落としたときはユーザーに伝える
+
+`--model <model> --effort <effort>` で直接指定したときは、調整せずにそのまま実行する。ユーザーが指定したときだけ使う。
+
+- 許可リスト: `gpt-6.3-astra`（`medium` / `high`）、`gpt-6.2-sol`（`low` / `medium` / `high`）
+- `xhigh` / `max` / `ultra` と、許可リスト外のモデル: `run.py` が拒否する
 
 ## 初回はお互いの結論を見ずに出す
 

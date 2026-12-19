@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """Run one round of a Codex consultation in a locked-down, logged way.
 
-  run.py new    --root DIR --topic SLUG --model M --effort E --cwd DIR --prompt-file F
-  run.py resume --consult DIR --prompt-file F [--model M --effort E]
+  run.py new    --root DIR --topic SLUG (--tier T | --model M --effort E) --cwd DIR --prompt-file F
+  run.py resume --consult DIR --prompt-file F [--tier T | --model M --effort E]
   run.py wait   --file OUTPUT [--max SECONDS]   # for a run that was moved to the background
 
 Every round gets its own directory (<consult>/round-N/) holding prompt.md,
 events.jsonl, stderr.txt, answer.md and result.json. The result is also
-printed to stdout as JSON. Exit code: 0 on success, 1 on failure, 2 on misuse.
+printed to stdout as JSON. Exit code: 0 on success, 1 on failure, 2 on misuse,
+3 when a --tier run is skipped because Codex usage is too high.
+
+--tier picks the model and effort and adjusts them to Codex usage; --model and
+--effort are used as given.
 """
 
 import argparse
 import datetime
+import glob
 import hashlib
 import json
 import os
@@ -24,9 +29,20 @@ import time
 from pathlib import Path
 
 ALLOWED = {
-    "gpt-6.1-sol": {"low", "medium", "high"},
-    "gpt-6-astra": {"medium", "high"},
+    "gpt-6.3-astra": {"medium", "high"},
+    "gpt-6.2-sol": {"low", "medium", "high"},
 }
+TIERS = {
+    "check": ("gpt-6.2-sol", "low"),
+    "standard": ("gpt-6.2-sol", "medium"),
+    "deep": ("gpt-6.3-astra", "high"),
+}
+SKIP_PERCENT = 90
+DOWNGRADE_PRIMARY = 70
+DOWNGRADE_SECONDARY = 80
+EXIT_SKIPPED = 3
+SELECTION_KEYS = ("tier_requested", "tier", "codex_usage", "adjust_reason")
+CODEX_SESSIONS = os.path.expanduser("~/.codex/sessions")
 # Synced execpolicy rules may allow commands outside the sandbox, synced hooks
 # inject Claude-side instructions, and apps / plugins / computer and browser use
 # reach outside the command sandbox; none of them belong in a consultation.
@@ -54,6 +70,101 @@ def check_model(model, effort):
         fail_usage(f"model {model} is not allowed: {sorted(ALLOWED)}")
     if effort not in ALLOWED[model]:
         fail_usage(f"effort {effort} is not allowed for {model}: {sorted(ALLOWED[model])}")
+
+
+def parse_usage_lines(lines, now):
+    """Codex usage from rollout lines: the last rate limits seen. A window whose
+    reset time has passed counts as 0%."""
+    found = None
+    for line in lines:
+        if "rate_limits" not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        payload = event.get("payload") if isinstance(event, dict) else None
+        limits = payload.get("rate_limits") if isinstance(payload, dict) else None
+        if not isinstance(limits, dict):
+            continue
+        usage = {}
+        for key in ("primary", "secondary"):
+            w = limits.get(key)
+            used = w.get("used_percent") if isinstance(w, dict) else None
+            if isinstance(used, bool) or not isinstance(used, (int, float)):
+                usage[key] = None
+                continue
+            resets_at = w.get("resets_at")
+            expired = isinstance(resets_at, (int, float)) and resets_at <= now
+            usage[key] = 0 if expired else used
+        if usage["primary"] is not None or usage["secondary"] is not None:
+            found = usage
+    return found
+
+
+def read_usage(root=CODEX_SESSIONS, now=None):
+    now = time.time() if now is None else now
+    try:
+        files = sorted(glob.glob(os.path.join(root, "**", "rollout-*.jsonl"), recursive=True),
+                       key=os.path.getmtime, reverse=True)
+    except OSError:
+        return None
+    for path in files:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                usage = parse_usage_lines(f, now)
+        except OSError:
+            continue
+        if usage is not None:
+            return usage
+    return None
+
+
+def adjust_tier(tier, usage):
+    """Return (tier to run or None to skip, reason or None)."""
+    if not usage:
+        return tier, None
+    primary = usage.get("primary")
+    secondary = usage.get("secondary")
+    for label, value in (("5h", primary), ("weekly", secondary)):
+        if value is not None and value >= SKIP_PERCENT:
+            return None, f"Codex {label} usage {value:g}% >= {SKIP_PERCENT}%"
+    if tier == "deep":
+        if primary is not None and primary >= DOWNGRADE_PRIMARY:
+            return "standard", f"Codex 5h usage {primary:g}% >= {DOWNGRADE_PRIMARY}%"
+        if secondary is not None and secondary >= DOWNGRADE_SECONDARY:
+            return "standard", f"Codex weekly usage {secondary:g}% >= {DOWNGRADE_SECONDARY}%"
+    return tier, None
+
+
+def select(tier, model, effort, fallback=None, usage_reader=read_usage):
+    """Pick the model and effort. Returns a selection dict; "skipped" is set when
+    the run must not start. fallback is (model, effort) for resume."""
+    if tier is not None:
+        if model or effort:
+            fail_usage("give either --tier or --model / --effort, not both")
+        if tier not in TIERS:
+            fail_usage(f"tier {tier} is not allowed: {sorted(TIERS)}")
+        usage = usage_reader()
+        final, reason = adjust_tier(tier, usage)
+        selection = {"tier_requested": tier, "tier": final, "codex_usage": usage,
+                     "adjust_reason": reason, "skipped": final is None}
+        if final is not None:
+            selection["model"], selection["effort"] = TIERS[final]
+        return selection
+    if fallback:
+        model, effort = model or fallback[0], effort or fallback[1]
+    if not model or not effort:
+        fail_usage("give --tier, or both --model and --effort")
+    check_model(model, effort)
+    return {"tier_requested": None, "tier": None, "codex_usage": None, "adjust_reason": None,
+            "skipped": False, "model": model, "effort": effort}
+
+
+def skipped_result(selection, **extra):
+    return {"status": "skipped", "error": selection["adjust_reason"], **extra,
+            **{k: selection[k] for k in SELECTION_KEYS}}
+
 
 
 def git_snapshot(cwd):
@@ -173,6 +284,7 @@ def run_round(consult, round_dir, cmd, cwd, prompt_file, timeout, meta):
         "last_event": last_event,
         "model": meta["model"],
         "effort": meta["effort"],
+        **{k: meta.get(k) for k in SELECTION_KEYS},
         "started": started,
         "finished": datetime.datetime.now().isoformat(timespec="seconds"),
         "snapshot_before": before,
@@ -186,7 +298,9 @@ def run_round(consult, round_dir, cmd, cwd, prompt_file, timeout, meta):
 
 
 def cmd_new(args):
-    check_model(args.model, args.effort)
+    selection = select(args.tier, args.model, args.effort)
+    if selection["skipped"]:
+        return skipped_result(selection)
     cwd = Path(args.cwd).resolve()
     if not cwd.is_dir():
         fail_usage(f"cwd {cwd} is not a directory")
@@ -195,14 +309,16 @@ def cmd_new(args):
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     consult = Path(args.root).resolve() / f"{args.topic}-{stamp}-{os.getpid()}"
     consult.mkdir(parents=True)
-    meta = {"topic": args.topic, "cwd": str(cwd), "model": args.model, "effort": args.effort,
-            "thread_id": None, "history": []}
+    model, effort = selection["model"], selection["effort"]
+    meta = {"topic": args.topic, "cwd": str(cwd), "model": model, "effort": effort,
+            **{k: selection[k] for k in SELECTION_KEYS}, "thread_id": None, "history": []}
 
     cmd = ["codex", "exec", *COMMON_FLAGS, "-s", "read-only",
-           "-m", args.model, "-c", f"model_reasoning_effort={args.effort}", "-C", str(cwd)]
+           "-m", model, "-c", f"model_reasoning_effort={effort}", "-C", str(cwd)]
     result = run_round(consult, consult / "round-1", cmd, cwd, args.prompt_file, args.timeout, meta)
     meta["thread_id"] = result["thread_id"]
-    meta["history"].append({"round": "round-1", "model": args.model, "effort": args.effort,
+    meta["history"].append({"round": "round-1", "model": model, "effort": effort,
+                            **{k: selection[k] for k in SELECTION_KEYS},
                             "status": result["status"]})
     (consult / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2))
     return result
@@ -224,11 +340,13 @@ def cmd_resume(args):
         meta = json.loads(meta_file.read_text())
         if not meta.get("thread_id"):
             fail_usage("no thread_id recorded; start a new consultation instead")
-        model = args.model or meta["model"]
-        effort = args.effort or meta["effort"]
-        check_model(model, effort)
+        selection = select(args.tier, args.model, args.effort, (meta["model"], meta["effort"]))
+        if selection["skipped"]:
+            return skipped_result(selection, consult=str(consult))
+        model, effort = selection["model"], selection["effort"]
         n = len(list(consult.glob("round-*"))) + 1
         meta["model"], meta["effort"] = model, effort
+        meta.update({k: selection[k] for k in SELECTION_KEYS})
         # resume rejects -s and -C, so the sandbox goes through -c and cwd through the process.
         cmd = ["codex", "exec", "resume", meta["thread_id"], *COMMON_FLAGS,
                "-c", 'sandbox_mode="read-only"',
@@ -236,6 +354,7 @@ def cmd_resume(args):
         result = run_round(consult, consult / f"round-{n}", cmd, meta["cwd"], args.prompt_file,
                            args.timeout, meta)
         meta["history"].append({"round": f"round-{n}", "model": model, "effort": effort,
+                                **{k: selection[k] for k in SELECTION_KEYS},
                                 "status": result["status"]})
         meta_file.write_text(json.dumps(meta, ensure_ascii=False, indent=2))
     finally:
@@ -271,6 +390,10 @@ def cmd_wait(args):
     return {"status": "running", "file": str(path)}
 
 
+def exit_code(result):
+    return {"ok": 0, "skipped": EXIT_SKIPPED}.get(result["status"], 1)
+
+
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -282,8 +405,9 @@ def main():
     new = sub.add_parser("new")
     new.add_argument("--root", required=True)
     new.add_argument("--topic", required=True)
-    new.add_argument("--model", required=True)
-    new.add_argument("--effort", required=True)
+    new.add_argument("--tier", metavar="{check,standard,deep}")
+    new.add_argument("--model")
+    new.add_argument("--effort")
     new.add_argument("--cwd", required=True)
     new.add_argument("--prompt-file", required=True)
     new.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
@@ -291,6 +415,7 @@ def main():
     resume = sub.add_parser("resume")
     resume.add_argument("--consult", required=True)
     resume.add_argument("--prompt-file", required=True)
+    resume.add_argument("--tier", metavar="{check,standard,deep}")
     resume.add_argument("--model")
     resume.add_argument("--effort")
     resume.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
@@ -299,7 +424,11 @@ def main():
     if args.command == "wait":
         result = cmd_wait(args)
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        sys.exit(0 if result["status"] == "ok" else 1)
+        sys.exit(exit_code(result))
+    if args.tier is not None and args.tier not in TIERS:
+        fail_usage(f"tier {args.tier} is not allowed: {sorted(TIERS)}")
+    if args.tier is not None and (args.model or args.effort):
+        fail_usage("give either --tier or --model / --effort, not both")
     if not Path(args.prompt_file).is_file() or Path(args.prompt_file).stat().st_size == 0:
         fail_usage(f"prompt file {args.prompt_file} is missing or empty")
     if shutil.which("codex") is None:
@@ -313,7 +442,7 @@ def main():
     except Exception as e:
         result = {"status": "failed", "error": f"{type(e).__name__}: {e}"}
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    sys.exit(0 if result["status"] == "ok" else 1)
+    sys.exit(exit_code(result))
 
 
 if __name__ == "__main__":
