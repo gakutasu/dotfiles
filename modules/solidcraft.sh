@@ -149,15 +149,24 @@ connect_ai_clients() {
     # claude.conf is only read at login; a first setup run has not had one yet.
     CLAUDE_CONFIG_DIR="$HOME/.claude"
     export CLAUDE_CONFIG_DIR
+    # The agent may read and write only allowed folders: the designs folder is
+    # added, so designs and STEP files there need no copying.
+    designs="$HOME/Documents/SolidCraft"
     # The user scope only: `claude mcp get` also answers for a project's entry.
-    if python3 -c 'import json, sys
-sys.exit("solidcraft" not in json.load(open(sys.argv[1])).get("mcpServers", {}))' \
-        "$CLAUDE_CONFIG_DIR/.claude.json" 2>/dev/null; then
+    state="$(python3 -c 'import json, sys
+entry = json.load(open(sys.argv[1])).get("mcpServers", {}).get("solidcraft")
+want = {"command": sys.argv[2], "args": ["mcp", "--allow-path", sys.argv[3]]}
+print("missing" if entry is None else "same" if all(entry.get(k) == v for k, v in want.items()) else "differs")' \
+        "$CLAUDE_CONFIG_DIR/.claude.json" "$CLI" "$designs" 2>/dev/null || echo missing)"
+    if [ "$state" = same ]; then
         log_ok "claude-code: no change needed (solidcraft already set up)"
         return
     fi
-    claude mcp add --scope user solidcraft -- "$CLI" mcp >/dev/null
-    log_ok "claude-code: added solidcraft"
+    if [ "$state" = differs ]; then
+        claude mcp remove --scope user solidcraft >/dev/null
+    fi
+    claude mcp add --scope user solidcraft -- "$CLI" mcp --allow-path "$designs" >/dev/null
+    log_ok "claude-code: $([ "$state" = differs ] && echo updated || echo added) solidcraft (allowed: $designs)"
 }
 
 # Two preferences the settings profile leaves out, with no policy key that
