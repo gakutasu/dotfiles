@@ -36,6 +36,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 import time
 
@@ -116,6 +117,13 @@ GIT_READ = {
     "blame", "describe", "cat-file", "grep", "shortlog", "reflog",
 }  # fmt: skip
 GH_OPTIONS_WITH_ARG = {"-R", "--repo", "--hostname"}
+# The duty session may push a branch of its own from its private clones.
+DUTY_REPOS = "~/.claude/duty/repos/"
+DUTY_BRANCHES = os.path.expanduser("~/.cache/claude-bash-guard/duty-branches.json")
+PUSH_OPTIONS = {"-u", "--set-upstream", "-v", "--verbose", "-q", "--quiet", "-n", "--dry-run", "--porcelain", "--progress"}
+DUTY_BRANCH = re.compile(r"^(feature|fix|hotfix|bugfix|docs|chore|ci|refactor|test)/\w[\w.-]*(/[\w.-]+)*$")
+# Settings that send a push somewhere other than the named branch of origin.
+PUSH_CONFIG = r"^(remote\.origin\.(push|pushurl|mirror)|push\.(recursesubmodules|followtags|pushoption))$"
 GH_READ = {
     "pr": {"list", "view", "diff", "checks", "status", "checkout"},
     "issue": {"list", "view", "status"},
@@ -364,6 +372,88 @@ def gh_writes(args):
             return method != "GET"
         return any(a in GH_API_FIELD_OPTIONS or a.startswith("--field=") or a.startswith("--raw-field=") for a in args)
     return not (len(rest) > 1 and rest[1] in GH_READ.get(group, ()))
+
+
+def without_redirects(words):
+    """`words` minus output redirections such as `2>&1` and `>/tmp/log`."""
+    out, skip = [], False
+    for i, word in enumerate(words):
+        if skip:
+            skip = False
+        elif word and set(word) <= set("<>&|"):
+            skip = True
+            if out and out[-1].isdigit():
+                out.pop()
+        else:
+            out.append(word)
+    return out
+
+
+def git_out(clone, *args):
+    try:
+        done = subprocess.run(["git", "-C", clone, *args], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else ("" if done.returncode == 1 else None)
+
+
+def load_duty_branches(path=None):
+    try:
+        with open(path or DUTY_BRANCHES) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def duty_push(raw, args, cwd, home, path=None):
+    """Whether this `git push` is the duty session pushing a branch of its own.
+
+    Only `git [-C dir]... push [-u|-v|-q|-n...] origin <prefix>/<name>` from a clone under
+    DUTY_REPOS whose origin is github.com/<owner>/<repo> passes, and only for a branch that
+    origin does not have yet or that this rule let through before.
+    """
+    if not night_locked() or any(re.match(r"^GIT_\w*=", w) for w in raw):
+        return False
+    words = without_redirects(args)
+    if "push" not in words:
+        return False
+    head, tail = words[: words.index("push")], words[words.index("push") + 1 :]
+    for i in range(0, len(head), 2):
+        if head[i] != "-C" or i + 1 >= len(head):
+            return False
+        cwd = resolve(head[i + 1], cwd, home)
+    options = [w for w in tail if w.startswith("-")]
+    if any(o not in PUSH_OPTIONS and not re.fullmatch(r"-[uvqn]+", o) for o in options):
+        return False
+    rest = [w for w in tail if not w.startswith("-")]
+    if len(rest) != 2 or rest[0] != "origin" or not DUTY_BRANCH.match(rest[1]) or ".." in rest[1]:
+        return False
+    branch = rest[1]
+    repos = os.path.realpath(home + DUTY_REPOS[1:].rstrip("/"))
+    clone = os.path.realpath(cwd)
+    parts = os.path.relpath(clone, repos).split(os.sep)
+    if len(parts) != 2 or parts[0] in (".", ".."):
+        return False
+    owner, repo = parts
+    url = git_out(clone, "remote", "get-url", "--push", "--all", "origin")
+    if not url or not re.fullmatch(r"(git@github\.com:|ssh://git@github\.com/|https://github\.com/)%s/%s(\.git)?\n"
+                                    % (re.escape(owner), re.escape(repo)), url):
+        return False
+    if git_out(clone, "config", "--get-regexp", PUSH_CONFIG) != "":
+        return False
+    key = "%s/%s:%s" % (owner, repo, branch)
+    known = load_duty_branches(path)
+    exists = git_out(clone, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/" + branch)
+    if exists and key not in known:
+        return False
+    known[key] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    try:
+        os.makedirs(os.path.dirname(path or DUTY_BRANCHES), exist_ok=True)
+        with open(path or DUTY_BRANCHES, "w") as f:
+            json.dump(known, f, indent=1, sort_keys=True)
+    except OSError:
+        return False
+    return True
 
 
 def abbreviates(name, options):
@@ -687,8 +777,12 @@ def inspect(text, cwd, home, mounts, night=False, remote=None, depth=0):
             rest = positional(args, GIT_OPTIONS_WITH_ARG)
             if rest[:2] == ["worktree", "add"]:
                 yield NO_WORKTREE
-            elif night and rest[:1] == ["push"]:
-                yield "夜間モードでは git push しない。報告の「ユーザーが決めること」に書く: %s" % " ".join(words)[:120]
+            elif night and rest[:1] == ["push"] and (remote or not duty_push(raw, args, walk.cwd, home)):
+                yield (
+                    "夜間モードでは git push しない（当番だけは、自分の clone %s から "
+                    "`git push -u origin <fix/ などの接頭辞>/<名前>` で自分のブランチを push できる）。"
+                    "報告の「ユーザーが決めること」に書く: %s" % (DUTY_REPOS, " ".join(words)[:120])
+                )
         elif program in ("curl", "wget") or program in HTTPIE:
             writes = {"curl": curl_writes, "wget": wget_writes}.get(program, httpie_writes)
             if night and writes(args):

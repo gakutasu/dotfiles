@@ -1,6 +1,8 @@
 import importlib.util
 import io
 import json
+import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -649,6 +651,103 @@ class MainTest(Unlocked):
         self.assertEqual(self.call("Bash", "not a dict"), (0, ""))
         self.assertEqual(self.run_main("not json"), (0, ""))
         self.assertEqual(self.run_main(b"\xff\xfe"), (0, ""))
+
+
+class DutyPushTest(unittest.TestCase):
+    """The duty session pushes its own branches from its own clones, and nothing else."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = str(Path(self.tmp.name).resolve())
+        self.clone = os.path.join(self.home, ".claude/duty/repos/sbgisen/pochi")
+        os.makedirs(self.clone)
+        self.git("init", "-q")
+        self.git("remote", "add", "origin", "git@github.com:sbgisen/pochi.git")
+        self.record = os.path.join(self.home, "branches.json")
+        for patcher in (
+            mock.patch.dict("os.environ", {"BASH_GUARD_NIGHT": "locked"}),
+            mock.patch.object(guard, "DUTY_BRANCHES", self.record),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args, cwd=None):
+        subprocess.run(["git", "-C", cwd or self.clone, *args], check=True, capture_output=True)
+
+    def decide(self, command, cwd=None):
+        return guard.decide(command, cwd or self.clone, self.home, [("/", "ext4")], night=True)
+
+    def test_own_new_branch_passes(self):
+        for command in (
+            "git push -u origin fix/12-readme",
+            "git push -u origin fix/12-readme 2>&1 | tail -5",
+            "git push origin docs/3-typo >/tmp/log 2>&1",
+            "git -C ~/.claude/duty/repos/sbgisen/pochi push -uv origin feature/9-ci",
+        ):
+            self.assertIsNone(self.decide(command), command)
+
+    def test_everything_else_is_denied(self):
+        for command in (
+            "git push",
+            "git push -u origin main",
+            "git push origin refs/heads/main",
+            "git push origin v1.0",
+            "git push origin noetic-devel",
+            "git push origin release/1.0",
+            "git push --force origin fix/12",
+            "git push --force-w origin fix/12",
+            "git push --del origin fix/12",
+            "git push --tag origin fix/12",
+            "git push --push-opt=ci.skip origin fix/12",
+            "git push --recurse-submodules=on-demand origin fix/12",
+            "git push -uf origin fix/12",
+            "git push origin +fix/12",
+            "git push origin fix/12:main",
+            "git push origin :fix/12",
+            "git push upstream fix/12",
+            "git push origin fix/12 fix/13",
+            'git push origin "$BR"',
+            "git -c remote.origin.push=refs/heads/fix/12:refs/heads/main push origin fix/12",
+            "git --git-dir=/x/.git push origin fix/12",
+            "GIT_DIR=/x/.git git push origin fix/12",
+            "git -C ~/albion -C . push origin fix/12",
+        ):
+            self.assertTrue(self.decide(command), command)
+
+    def test_other_places_are_denied(self):
+        other = os.path.join(self.home, "albion")
+        os.makedirs(other)
+        self.git("init", "-q", cwd=other)
+        self.git("remote", "add", "origin", "git@github.com:sbgisen/albion.git", cwd=other)
+        link = os.path.join(self.home, ".claude/duty/repos/sbgisen/albion")
+        os.symlink(other, link)
+        self.assertTrue(self.decide("git push -u origin fix/1", other))
+        self.assertTrue(self.decide("git push -u origin fix/1", link))
+
+    def test_origin_must_be_the_matching_github_repo(self):
+        self.git("remote", "set-url", "origin", "/home/u/albion")
+        self.assertTrue(self.decide("git push -u origin fix/1"))
+        self.git("remote", "set-url", "origin", "git@github.com:sbgisen/other.git")
+        self.assertTrue(self.decide("git push -u origin fix/1"))
+
+    def test_push_redirecting_config_is_denied(self):
+        self.git("config", "remote.origin.push", "refs/heads/fix/1:refs/heads/main")
+        self.assertTrue(self.decide("git push -u origin fix/1"))
+
+    def test_existing_remote_branch_needs_an_earlier_push_by_duty(self):
+        self.git("commit", "-q", "--allow-empty", "-m", "x")
+        self.git("update-ref", "refs/remotes/origin/fix/7-theirs", "HEAD")
+        self.assertTrue(self.decide("git push origin fix/7-theirs"))
+        self.assertIsNone(self.decide("git push -u origin fix/8-mine"))
+        self.git("update-ref", "refs/remotes/origin/fix/8-mine", "HEAD")
+        self.assertIsNone(self.decide("git push origin fix/8-mine"))
+
+    def test_only_the_locked_duty_session_gets_the_exception(self):
+        with mock.patch.dict("os.environ", {"BASH_GUARD_NIGHT": ""}):
+            self.assertTrue(self.decide("git push -u origin fix/1"))
 
 
 if __name__ == "__main__":
