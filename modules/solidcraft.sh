@@ -160,14 +160,16 @@ sys.exit("solidcraft" not in json.load(open(sys.argv[1])).get("mcpServers", {}))
     log_ok "claude-code: added solidcraft"
 }
 
-# Preferences > Designs folder: where Save opens for a design never saved.
-# The settings profile leaves folders out and the policy has no key for it, so
-# the value is written into the app's own settings file. That file is left
-# alone until the app has written it: one made here would count as saved
-# settings and stop the policy's profile from being applied at the first start.
-# A running app writes its settings back over the file, so it must be closed.
-set_designs_folder() {
-    section "Setting the SolidCraft designs folder"
+# Two preferences the settings profile leaves out, with no policy key that
+# fits: Designs folder (where Save opens for a design never saved) and Let AI
+# agents connect (Preferences > Assistant > Agents through MCP: an agent such
+# as a Claude Code session drives the open window instead of a hidden one).
+# They are written into the app's own settings file. That file is left alone
+# until the app has written it: one made here would count as saved settings
+# and stop the policy's profile from being applied at the first start. A
+# running app writes its settings back over the file, so it must be closed.
+set_preferences() {
+    section "Setting SolidCraft preferences (designs folder, agent connection)"
     folder="$HOME/Documents/SolidCraft"
     settings="${XDG_DATA_HOME:-$HOME/.local/share}/solidcraft/app.ron"
     mkdir -p "$folder"
@@ -176,39 +178,65 @@ set_designs_folder() {
         return
     fi
     if ps -eo args= | grep -E '/usr/bin/solidcraft( |$)' | grep -qv -- '--cli'; then
-        log_warn "SolidCraft is running: close it and re-run to set the designs folder"
+        log_warn "SolidCraft is running: close it and re-run to set its preferences"
         return
     fi
-    # The preferences are a JSON text inside one string of the RON file, so
-    # the key reads \"designs_folder\":\"...\" there.
+    # The preferences are a JSON text inside one string of the RON file, so a
+    # key reads \"key\":value there, with the value's quotes escaped too.
     if ! result="$(python3 - "$settings" "$folder" <<'EOF'
 import json, os, re, sys
 
 path, folder = sys.argv[1], sys.argv[2]
+wanted = {"designs_folder": folder, "agent_control": True}
 text = open(path, encoding="utf-8").read()
-pattern = re.compile(r'(\\"designs_folder\\":)(\\"(?:[^"\\]|\\\\\\\\)*\\")')
-found = pattern.findall(text)
-if len(found) != 1:
-    sys.exit(f"designs_folder appears {len(found)} times in {path}; nothing was changed")
-value = '\\"' + json.dumps(folder)[1:-1].replace("\\", "\\\\") + '\\"'
-if found[0][1] == value:
-    print("unchanged")
-    sys.exit()
-tmp = path + ".tmp"
-with open(tmp, "w", encoding="utf-8") as f:
-    f.write(pattern.sub(lambda m: m.group(1) + value, text))
-os.replace(tmp, path)
-print("changed")
+changed = []
+for key, want in wanted.items():
+    pattern = re.compile(r'(\\"' + key + r'\\":)(\\"(?:[^"\\]|\\\\\\\\)*\\"|true|false)')
+    found = pattern.findall(text)
+    if len(found) != 1:
+        sys.exit(f"{key} appears {len(found)} times in {path}; nothing was changed")
+    value = json.dumps(want).replace("\\", "\\\\").replace('"', '\\"')
+    if found[0][1] != value:
+        text = pattern.sub(lambda m: m.group(1) + value, text)
+        changed.append(key)
+if changed:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+print(" ".join(changed))
 EOF
 )"; then
-        log_warn "could not set the designs folder in $settings"
+        log_warn "could not set the preferences in $settings"
         return 1
     fi
-    if [ "$result" = unchanged ]; then
-        log_ok "designs folder: $folder (already set)"
-    else
-        log_ok "designs folder: $folder"
+    log_ok "designs folder: $folder, agent connection: on${result:+ (changed: $result)}"
+}
+
+# The Assistant panel chats through an Agent Client Protocol adapter. For
+# Claude Code that is claude-agent-acp, which signs in as the claude CLI does.
+# npm's global prefix is /usr here, so it goes under ~/.local without sudo;
+# like the AppImage, a re-run moves it to the latest release.
+install_claude_acp() {
+    section "Installing claude-agent-acp (Claude Code in the Assistant panel)"
+    pkg="@agentclientprotocol/claude-agent-acp"
+    if ! command -v npm >/dev/null 2>&1; then
+        log_skip "npm not found: run the nodejs module first"
+        return
     fi
+    latest="$(npm view "$pkg" version 2>/dev/null || true)"
+    current="$(node -p 'require(process.argv[1]).version' \
+        "$HOME/.local/lib/node_modules/$pkg/package.json" 2>/dev/null || true)"
+    if [ -z "$latest" ]; then
+        log_warn "could not query $pkg (offline?)"
+        return 1
+    fi
+    if [ "$current" = "$latest" ]; then
+        log_ok "claude-agent-acp $current (already newest)"
+        return
+    fi
+    npm install -g --prefix "$HOME/.local" --no-fund --no-audit --loglevel=error "$pkg@$latest" >/dev/null
+    log_ok "claude-agent-acp $latest installed to ~/.local/bin${current:+ (was $current)}"
 }
 
 main() {
@@ -216,7 +244,8 @@ main() {
     install_settings_policy
     install_appimage
     register_with_desktop
-    set_designs_folder
+    set_preferences
+    install_claude_acp
     connect_ai_clients
 }
 
