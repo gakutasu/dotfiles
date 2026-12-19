@@ -114,6 +114,11 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual((p["fable_ok"], p["autonomous_ok"], p["light_only"], p["reasons"]),
                          (True, True, False, []))
 
+    def test_fable_row_is_matched_by_name_fragment(self):
+        c = claude(fable=None)
+        c["scoped"]["Claude Fable 5"] = {"percent": 90, "resets_at": NOW + 86400}
+        self.assertFalse(usage.policy(c, local(0, 10), **CAPS)["fable_ok"])
+
     def test_fable_cap(self):
         p = usage.policy(claude(fable=70), local(0, 10), **CAPS)
         self.assertFalse(p["fable_ok"])

@@ -161,6 +161,13 @@ def select(tier, model, effort, fallback=None, usage_reader=read_usage):
             "skipped": False, "model": model, "effort": effort}
 
 
+def resume_tier(tier, model, effort, meta):
+    """A resume without options keeps the consult's tier, so usage is checked again."""
+    if tier is None and not model and not effort:
+        return meta.get("tier_requested")
+    return tier
+
+
 def skipped_result(selection, **extra):
     return {"status": "skipped", "error": selection["adjust_reason"], **extra,
             **{k: selection[k] for k in SELECTION_KEYS}}
@@ -340,7 +347,8 @@ def cmd_resume(args):
         meta = json.loads(meta_file.read_text())
         if not meta.get("thread_id"):
             fail_usage("no thread_id recorded; start a new consultation instead")
-        selection = select(args.tier, args.model, args.effort, (meta["model"], meta["effort"]))
+        tier = resume_tier(args.tier, args.model, args.effort, meta)
+        selection = select(tier, args.model, args.effort, (meta["model"], meta["effort"]))
         if selection["skipped"]:
             return skipped_result(selection, consult=str(consult))
         model, effort = selection["model"], selection["effort"]

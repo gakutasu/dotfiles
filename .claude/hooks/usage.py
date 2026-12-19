@@ -181,7 +181,8 @@ def policy(claude, local, fable_cap=FABLE_CAP, day_cap=DAY_CAP, night_cap=NIGHT_
         return {"fable_ok": None, "autonomous_ok": None, "light_only": None,
                 "reasons": ["claude usage unavailable"]}
     reasons = []
-    fable = (claude.get("scoped") or {}).get("Fable")
+    fable = next((v for k, v in (claude.get("scoped") or {}).items() if "fable" in k.lower()),
+                 None)
     if fable is None:
         fable_ok = True
     else:

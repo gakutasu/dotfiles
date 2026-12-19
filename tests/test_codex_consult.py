@@ -137,6 +137,13 @@ class SelectTest(unittest.TestCase):
         s = self.select(None, effort="high", fallback=("gpt-6.2-sol", "low"))
         self.assertEqual((s["model"], s["effort"]), ("gpt-6.2-sol", "high"))
 
+    def test_resume_keeps_the_tier_unless_overridden(self):
+        meta = {"tier_requested": "deep"}
+        self.assertEqual(run.resume_tier(None, None, None, meta), "deep")
+        self.assertEqual(run.resume_tier("check", None, None, meta), "check")
+        self.assertIsNone(run.resume_tier(None, "gpt-6.2-sol", "low", meta))
+        self.assertIsNone(run.resume_tier(None, None, None, {}))
+
     def test_rejections(self):
         self.assertUsageError("ultra")
         self.assertUsageError("deep", model="gpt-6.2-sol")
