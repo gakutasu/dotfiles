@@ -5,9 +5,12 @@ A pending review is visible only to its author. The user reads it on GitHub,
 edits or deletes comments, and submits it; this script never submits.
 
   pending_review.py create <owner/repo> <number> <review.json> [--replace]
-  pending_review.py show   <owner/repo> <number> [<review id>]
+  pending_review.py show   <owner/repo> <number>
   pending_review.py delete <owner/repo> <number>
+
+Exit codes: 0 done, 1 gh failed (try again later), 2 usage, 3 refused.
 """
+import hashlib
 import json
 import os
 import re
@@ -19,6 +22,7 @@ STATE = os.path.expanduser("~/.claude/duty/pending.json")
 REVIEW_KEYS = {"commit_id", "body", "comments"}
 COMMENT_KEYS = {"path", "line", "side", "start_line", "start_side", "body"}
 REPO = re.compile(r"^[\w.-]+/[\w.-]+$")
+NUMBER = re.compile(r"^[0-9]+$")
 
 
 class Refused(Exception):
@@ -36,6 +40,23 @@ def gh(*args, payload=None):
         finally:
             os.unlink(f.name)
     return json.loads(out) if out.strip() else None
+
+
+def gh_list(path):
+    """All pages of a list endpoint; gh 2.45 prints one JSON array per page."""
+    out = subprocess.run(["gh", "api", "--paginate", path], check=True, capture_output=True, text=True).stdout
+    items, decoder, i = [], json.JSONDecoder(), 0
+    while i < len(out):
+        if out[i].isspace():
+            i += 1
+            continue
+        page, i = decoder.raw_decode(out, i)
+        items.extend(page)
+    return items
+
+
+def not_found(error):
+    return "(HTTP 404)" in (error.stderr or "")
 
 
 def load_state(path=STATE):
@@ -73,9 +94,25 @@ def validate(review):
     return {k: review[k] for k in REVIEW_KEYS if k in review}
 
 
+def comments_of(repo, number, review_id):
+    return gh_list("repos/%s/pulls/%s/reviews/%s/comments?per_page=100" % (repo, number, review_id))
+
+
+def snapshot(comments):
+    """What the user may have changed: which comments exist and their text."""
+    return sorted("%s:%s" % (c["id"], hashlib.sha256((c.get("body") or "").encode()).hexdigest()[:16]) for c in comments)
+
+
 def my_pending(repo, number, me):
-    reviews = gh("repos/%s/pulls/%s/reviews?per_page=100" % (repo, number))
+    reviews = gh_list("repos/%s/pulls/%s/reviews?per_page=100" % (repo, number))
     return [r for r in reviews if r.get("state") == "PENDING" and (r.get("user") or {}).get("login") == me]
+
+
+def untouched(repo, number, review, record):
+    """Whether `review` is the one duty made and nobody has edited it since."""
+    if not record or review["id"] != record.get("id"):
+        return False
+    return snapshot(comments_of(repo, number, review["id"])) == record.get("snapshot")
 
 
 def create(repo, number, review, replace=False, state_path=STATE):
@@ -89,32 +126,42 @@ def create(repo, number, review, replace=False, state_path=STATE):
     me = gh("user")["login"]
     state = load_state(state_path)
     for r in my_pending(repo, number, me):
-        if not replace or r["id"] != state.get(key):
-            raise Refused("a pending review %s already exists and was not made by duty with --replace" % r["id"])
+        if not replace:
+            raise Refused("a pending review %s already exists" % r["id"])
+        if not untouched(repo, number, r, state.get(key)):
+            raise Refused("pending review %s was made or edited by the user; leaving it alone" % r["id"])
         gh("repos/%s/pulls/%s/reviews/%s" % (repo, number, r["id"]), "--method", "DELETE")
+        state.pop(key, None)
+        save_state(state, state_path)
     made = gh("repos/%s/pulls/%s/reviews" % (repo, number), "--method", "POST", payload=review)
     if made.get("state") != "PENDING":
         raise Refused("GitHub returned state %s for review %s; check it now" % (made.get("state"), made.get("id")))
-    state[key] = made["id"]
+    state[key] = {"id": made["id"], "snapshot": snapshot(comments_of(repo, number, made["id"]))}
     save_state(state, state_path)
     return {"id": made["id"], "url": made.get("html_url"), "comments": len(review.get("comments", []))}
 
 
-def show(repo, number, review_id=None, state_path=STATE):
-    review_id = review_id or load_state(state_path).get("%s#%s" % (repo, number))
-    if not review_id:
-        raise Refused("no review id recorded for %s#%s" % (repo, number))
+def show(repo, number, state_path=STATE):
+    record = load_state(state_path).get("%s#%s" % (repo, number))
+    if not record:
+        return {"state": "NO_RECORD"}
+    review_id = record["id"]
     try:
         r = gh("repos/%s/pulls/%s/reviews/%s" % (repo, number, review_id))
-    except subprocess.CalledProcessError:
-        return {"id": review_id, "state": "GONE"}
-    comments = gh("repos/%s/pulls/%s/reviews/%s/comments?per_page=100" % (repo, number, review_id))
+    except subprocess.CalledProcessError as e:
+        if not_found(e):
+            return {"id": review_id, "state": "GONE"}
+        raise
+    comments = comments_of(repo, number, review_id)
     return {
         "id": review_id,
         "state": r.get("state"),
         "submitted_at": r.get("submitted_at"),
         "body": r.get("body"),
-        "comments": [{"path": c.get("path"), "line": c.get("line"), "body": c.get("body")} for c in comments],
+        "edited": snapshot(comments) != record.get("snapshot"),
+        "comments": [
+            {k: c.get(k) for k in ("path", "line", "original_line", "side", "body")} for c in comments
+        ],
     }
 
 
@@ -122,9 +169,9 @@ def delete(repo, number, state_path=STATE):
     key = "%s#%s" % (repo, number)
     state = load_state(state_path)
     me = gh("user")["login"]
-    mine = [r for r in my_pending(repo, number, me) if r["id"] == state.get(key)]
+    mine = [r for r in my_pending(repo, number, me) if untouched(repo, number, r, state.get(key))]
     if not mine:
-        raise Refused("no pending review made by duty on %s" % key)
+        raise Refused("no untouched pending review made by duty on %s" % key)
     gh("repos/%s/pulls/%s/reviews/%s" % (repo, number, mine[0]["id"]), "--method", "DELETE")
     state.pop(key, None)
     save_state(state, state_path)
@@ -132,7 +179,7 @@ def delete(repo, number, state_path=STATE):
 
 
 def main(argv):
-    if len(argv) < 3 or argv[0] not in ("create", "show", "delete") or not REPO.match(argv[1]) or not argv[2].isdigit():
+    if len(argv) < 3 or argv[0] not in ("create", "show", "delete") or not REPO.match(argv[1]) or not NUMBER.match(argv[2]):
         print(__doc__, file=sys.stderr)
         return 2
     action, repo, number = argv[:3]
@@ -141,10 +188,15 @@ def main(argv):
             if len(argv) < 4:
                 print(__doc__, file=sys.stderr)
                 return 2
-            with open(argv[3]) as f:
-                result = create(repo, number, json.load(f), replace="--replace" in argv[4:])
+            try:
+                with open(argv[3]) as f:
+                    review = json.load(f)
+            except (OSError, ValueError) as e:
+                print("refused: cannot read %s: %s" % (argv[3], e), file=sys.stderr)
+                return 3
+            result = create(repo, number, review, replace="--replace" in argv[4:])
         elif action == "show":
-            result = show(repo, number, argv[3] if len(argv) > 3 else None)
+            result = show(repo, number)
         else:
             result = delete(repo, number)
     except Refused as e:

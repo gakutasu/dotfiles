@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -19,27 +20,43 @@ def review(**extra):
     return r
 
 
+def pending(rid):
+    return {"id": rid, "state": "PENDING", "user": {"login": "me"}}
+
+
 class FakeGitHub:
-    def __init__(self, reviews=(), head=HEAD, state="open"):
+    def __init__(self, reviews=(), head=HEAD, state="open", comments=None, fail_post=False, error=None):
         self.reviews = list(reviews)
         self.head, self.state = head, state
+        self.comments = comments or {}
+        self.fail_post, self.error = fail_post, error
         self.calls = []
+
+    def lists(self, path):
+        self.calls.append((("--paginate", path), None))
+        if path.endswith("/comments?per_page=100"):
+            return self.comments.get(int(path.split("/")[-2]), [])
+        return self.reviews
 
     def __call__(self, *args, payload=None):
         self.calls.append((args, payload))
         path = args[0]
         if path == "user":
             return {"login": "me"}
-        if path.endswith("/reviews?per_page=100"):
-            return self.reviews
         if "--method" in args and "DELETE" in args:
             rid = int(path.rsplit("/", 1)[1])
             self.reviews = [r for r in self.reviews if r["id"] != rid]
             return None
         if "--method" in args and "POST" in args:
-            made = {"id": 99, "state": "PENDING", "html_url": "u"}
-            self.reviews.append({"id": 99, "state": "PENDING", "user": {"login": "me"}})
-            return made
+            if self.fail_post:
+                raise subprocess.CalledProcessError(1, "gh", stderr="gh: Unprocessable (HTTP 422)")
+            self.reviews.append(pending(99))
+            self.comments[99] = [{"id": 1, "body": "x"}]
+            return {"id": 99, "state": "PENDING", "html_url": "u"}
+        if "/reviews/" in path:
+            if self.error:
+                raise subprocess.CalledProcessError(1, "gh", stderr=self.error)
+            return {"state": "COMMENTED", "submitted_at": "t", "body": "b"}
         return {"state": self.state, "head": {"sha": self.head}}
 
 
@@ -47,15 +64,18 @@ class PendingReviewTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.state = os.path.join(self.tmp.name, "pending.json")
-        self.real_gh = pr.gh
+        self.real = (pr.gh, pr.gh_list)
 
     def tearDown(self):
-        pr.gh = self.real_gh
+        pr.gh, pr.gh_list = self.real
         self.tmp.cleanup()
 
     def use(self, fake):
-        pr.gh = fake
+        pr.gh, pr.gh_list = fake, fake.lists
         return fake
+
+    def deletes(self, fake):
+        return [a[0] for a, _ in fake.calls if "DELETE" in a]
 
     def test_event_is_refused(self):
         with self.assertRaises(pr.Refused):
@@ -67,13 +87,15 @@ class PendingReviewTest(unittest.TestCase):
         with self.assertRaises(pr.Refused):
             pr.validate(review(comments=[{"path": "a.py", "body": "no line"}]))
 
-    def test_create_posts_without_event_and_records_id(self):
+    def test_create_posts_without_event_and_records_snapshot(self):
         fake = self.use(FakeGitHub())
         out = pr.create("o/r", "5", review(), state_path=self.state)
         self.assertEqual(out["id"], 99)
         payload = [p for a, p in fake.calls if p is not None][0]
         self.assertNotIn("event", payload)
-        self.assertEqual(pr.load_state(self.state), {"o/r#5": 99})
+        record = pr.load_state(self.state)["o/r#5"]
+        self.assertEqual(record["id"], 99)
+        self.assertEqual(record["snapshot"], pr.snapshot([{"id": 1, "body": "x"}]))
 
     def test_create_refuses_when_head_moved(self):
         self.use(FakeGitHub(head="f" * 40))
@@ -81,26 +103,62 @@ class PendingReviewTest(unittest.TestCase):
             pr.create("o/r", "5", review(), state_path=self.state)
 
     def test_users_own_pending_review_is_never_replaced(self):
-        fake = self.use(FakeGitHub(reviews=[{"id": 7, "state": "PENDING", "user": {"login": "me"}}]))
+        fake = self.use(FakeGitHub(reviews=[pending(7)]))
         with self.assertRaises(pr.Refused):
             pr.create("o/r", "5", review(), replace=True, state_path=self.state)
-        self.assertFalse(any("DELETE" in a for a, _ in fake.calls))
+        self.assertEqual(self.deletes(fake), [])
 
-    def test_replace_deletes_only_the_recorded_review(self):
-        pr.save_state({"o/r#5": 7}, self.state)
-        fake = self.use(FakeGitHub(reviews=[{"id": 7, "state": "PENDING", "user": {"login": "me"}}]))
-        pr.create("o/r", "5", review(), replace=True, state_path=self.state)
-        deleted = [a[0] for a, _ in fake.calls if "DELETE" in a]
-        self.assertEqual(deleted, ["repos/o/r/pulls/5/reviews/7"])
-        self.assertEqual(pr.load_state(self.state), {"o/r#5": 99})
-
-    def test_delete_refuses_a_review_duty_did_not_make(self):
-        self.use(FakeGitHub(reviews=[{"id": 7, "state": "PENDING", "user": {"login": "me"}}]))
+    def test_duty_review_edited_by_the_user_is_not_replaced(self):
+        pr.save_state({"o/r#5": {"id": 7, "snapshot": pr.snapshot([{"id": 1, "body": "x"}])}}, self.state)
+        fake = self.use(FakeGitHub(reviews=[pending(7)], comments={7: [{"id": 1, "body": "edited"}]}))
+        with self.assertRaises(pr.Refused):
+            pr.create("o/r", "5", review(), replace=True, state_path=self.state)
         with self.assertRaises(pr.Refused):
             pr.delete("o/r", "5", state_path=self.state)
+        self.assertEqual(self.deletes(fake), [])
 
-    def test_main_rejects_bad_repo(self):
+    def test_replace_deletes_only_the_untouched_recorded_review(self):
+        pr.save_state({"o/r#5": {"id": 7, "snapshot": pr.snapshot([{"id": 1, "body": "x"}])}}, self.state)
+        fake = self.use(FakeGitHub(reviews=[pending(7)], comments={7: [{"id": 1, "body": "x"}]}))
+        pr.create("o/r", "5", review(), replace=True, state_path=self.state)
+        self.assertEqual(self.deletes(fake), ["repos/o/r/pulls/5/reviews/7"])
+        self.assertEqual(pr.load_state(self.state)["o/r#5"]["id"], 99)
+
+    def test_failed_post_after_delete_drops_the_record(self):
+        pr.save_state({"o/r#5": {"id": 7, "snapshot": pr.snapshot([])}}, self.state)
+        self.use(FakeGitHub(reviews=[pending(7)], fail_post=True))
+        with self.assertRaises(subprocess.CalledProcessError):
+            pr.create("o/r", "5", review(), replace=True, state_path=self.state)
+        self.assertEqual(pr.show("o/r", "5", state_path=self.state), {"state": "NO_RECORD"})
+
+    def test_show_reports_gone_only_on_404(self):
+        pr.save_state({"o/r#5": {"id": 7, "snapshot": []}}, self.state)
+        self.use(FakeGitHub(error="gh: Not Found (HTTP 404)"))
+        self.assertEqual(pr.show("o/r", "5", state_path=self.state)["state"], "GONE")
+        self.use(FakeGitHub(error="gh: Bad credentials (HTTP 401)"))
+        with self.assertRaises(subprocess.CalledProcessError):
+            pr.show("o/r", "5", state_path=self.state)
+
+    def test_show_returns_submitted_comments(self):
+        pr.save_state({"o/r#5": {"id": 7, "snapshot": pr.snapshot([{"id": 1, "body": "x"}])}}, self.state)
+        self.use(FakeGitHub(comments={7: [{"id": 1, "body": "x", "path": "a.py", "line": None, "original_line": 3}]}))
+        out = pr.show("o/r", "5", state_path=self.state)
+        self.assertEqual(out["state"], "COMMENTED")
+        self.assertFalse(out["edited"])
+        self.assertEqual(out["comments"][0]["original_line"], 3)
+
+    def test_paginated_output_is_joined(self):
+        real = pr.subprocess.run
+        pr.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout='[{"id":1}]\n[{"id":2}]')
+        try:
+            self.assertEqual(self.real[1]("x"), [{"id": 1}, {"id": 2}])
+        finally:
+            pr.subprocess.run = real
+
+    def test_main_rejects_bad_arguments(self):
         self.assertEqual(pr.main(["create", "o/r;rm", "5", "x.json"]), 2)
+        self.assertEqual(pr.main(["show", "o/r", "５"]), 2)
+        self.assertEqual(pr.main(["create", "o/r", "5", "/nonexistent.json"]), 3)
 
 
 if __name__ == "__main__":
