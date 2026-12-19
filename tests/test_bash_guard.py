@@ -373,6 +373,8 @@ class NetworkTest(Case):
 class ConfigTest(Case):
     CHANGES = (
         "echo x >> ~/.claude/settings.json",
+        "sed -i s/a/b/ ~/.claude/skills/duty/pending_review.py",
+        "cp /tmp/x.py ~/dotfiles/.claude/skills/duty/watch.py",
         "cat > ~/.claude/hooks/bash_guard.py <<'EOF'\npass\nEOF",
         "sed -i s/a/b/ ~/dotfiles/.claude/hooks/bash_guard.py",
         "cd ~/dotfiles/.claude && sed -i s/a/b/ CLAUDE.md",
@@ -430,9 +432,10 @@ class ConfigTest(Case):
                 "cd ~/dotfiles && git stash list && git log -3",
                 "cd ~/albion && git stash && git pull && git checkout -b x",
                 "tar -czf /tmp/c.tgz -C ~/.claude skills",
-                "cp a.md ~/dotfiles/.claude/skills/duty/",
+                "cp a.md ~/dotfiles/.claude/skills/pr-review/",
                 "cd ~/albion && patch -p1 < /tmp/x.patch",
                 "python3 -c 'print(1)' ~/albion/a.txt",
+                "python3 -I ~/.claude/skills/duty/pending_review.py create o/r 5 /tmp/r.json --replace",
             ),
             night=True,
         )
@@ -444,6 +447,9 @@ class ConfigTest(Case):
             "/home/u/dotfiles/.claude/CLAUDE.md",
             "/home/u/dotfiles/.config/systemd/user/claude-duty.service",
             "/home/u/work/repo/.claude/settings.json",
+            "/home/u/dotfiles/.claude/skills/duty/pending_review.py",
+            "~/.claude/skills/duty/watch.py",
+            "~/.claude/duty/pending.json",
         ):
             self.assertIsNone(guard.decide_edit(path, LOCAL, HOME, MOUNTS, night=False), path)
             self.assertTrue(guard.decide_edit(path, LOCAL, HOME, MOUNTS, night=True), path)

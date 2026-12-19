@@ -48,12 +48,15 @@ NIGHT_SSH_ALLOW = {"gakutasu-sb", "localhost", "127.0.0.1", "github.com"}
 CONTROL = re.compile(r"^\s*:\s+bash_guard\s+(night-on|night-off|status)\s*$")
 LOCK_ENV = "BASH_GUARD_NIGHT"
 # Claude's own configuration, which an unattended session must not change.
-# Skills and rules are left out on purpose: the duty session tunes its own.
+# Skill texts and rules are left out on purpose: the duty session tunes its own.
 CONFIG_PATHS = (
     "~/.claude/hooks/", "~/.claude/settings.json", "~/.claude/settings.local.json", "~/.claude/CLAUDE.md",
     "~/dotfiles/.claude/hooks/", "~/dotfiles/.claude/settings.json", "~/dotfiles/.claude/CLAUDE.md",
     "~/dotfiles/.local/bin/claude-duty.sh", "~/dotfiles/.config/systemd/user/",
     "~/.local/bin/claude-duty.sh", "~/.config/systemd/user/", "~/.cache/claude-bash-guard/",
+    # The duty session's scripts: pending_review.py is the only way it writes to GitHub.
+    "~/dotfiles/.claude/skills/duty/pending_review.py", "~/dotfiles/.claude/skills/duty/watch.py",
+    "~/.claude/skills/duty/pending_review.py", "~/.claude/skills/duty/watch.py", "~/.claude/duty/pending.json",
 )  # fmt: skip
 # Project settings can switch hooks off too.
 CONFIG_ANYWHERE = re.compile(r"(^|/)\.claude/settings(\.local)?\.json$")
@@ -164,7 +167,7 @@ COARSE_BUILD = re.compile(r"(?<![\w./-])(colcon\s+build|catkin\s+build|catkin_ma
 REMOTE_PATH = re.compile(r"^(?:[^/:@\s]+@)?([^/:\s]+):")
 
 READ_HINT = "読むだけのコマンド（ls、cat、grep、git status など）は通る"
-NO_CONFIG = "夜間モードでは Claude Code の設定（フック、settings.json、CLAUDE.md、当番の起動と unit）を書き換えない。変えたい時は報告の「ユーザーが決めること」に書く"
+NO_CONFIG = "夜間モードでは Claude Code の設定（フック、settings.json、CLAUDE.md、当番の起動と unit、当番のスクリプトと保留レビューの記録）を書き換えない。変えたい時は報告の「ユーザーが決めること」に書く"
 NO_WORKTREE = "git worktree は使わない（CLAUDE.md）。必要なら、作る前にユーザーに聞く"
 
 
