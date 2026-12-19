@@ -13,7 +13,7 @@ from .config import Ctx
 ATTENDED_ENTRYPOINTS = ("cli", "claude-vscode")
 REWAKE_MESSAGE = """自動追記: 返答から 10 分、次の指示が無い。このセッションの作業を引き継ぎメモに残す（書き方は rule「引き継ぎメモ」）。
 対応するメモ: {note}
-引き継ぐことが無ければ、メモを作らずに「引き継ぎ不要」とだけ答えて終える。確認の質問はしない。"""
+引き継ぐことが無ければ、メモを作らず、何も出力せずに終える（「引き継ぎ不要」とも書かない）。確認の質問はしない。"""
 
 
 # Codex does not load the memory index or the rules by itself: its session start gets them from the hook.
