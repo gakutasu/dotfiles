@@ -46,6 +46,7 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 │   ├── simplescreenrecorder.sh     # SimpleScreenRecorder
 │   ├── ros2.sh                     # ROS 2 導入
 │   ├── japanese.sh                 # 日本語入力(ibus-mozc、Wayland / X11 両対応、入力中サジェスト無効)
+│   ├── audio.sh                    # WirePlumber のルール(ga403wr の内蔵マイクを休止させない)
 │   ├── systemd.sh                  # systemd ユーザーユニット(sshfs 自動マウント、Claude 設定リンク復元、vscode-pets パッチ)
 │   ├── nodejs.sh                   # Node.js LTS(NodeSource apt、sudo)
 │   ├── claude.sh                   # Claude Code CLI、設定リンク、メモリのリポジトリの clone、履歴とメモリの移行、プラグイン導入
@@ -63,7 +64,8 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 │   ├── environment.d/claude.conf   # Claude Code の履歴とメモリを全フォルダ共通にする環境変数
 │   ├── mozc/ibus_config.textproto  # Mozc エンジン宣言
 │   ├── systemd/user/               # sshfs 自動マウント、Claude 設定リンク復元、vscode-pets パッチ
-│   └── terminator/config           # Terminator 設定(透過背景、無限スクロールバック)
+│   ├── terminator/config           # Terminator 設定(透過背景、無限スクロールバック)
+│   └── wireplumber/main.lua.d/     # 内蔵マイクの休止を止めるルール(開いた直後の振り切れ対策)
 ├── .local/bin/                     # systemd ユニットから呼ぶスクリプト
 └── .claude/                        # Claude Code 設定
     ├── CLAUDE.md

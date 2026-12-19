@@ -15,7 +15,7 @@ DOTFILES_DIR="$(cd "$(dirname "$0")" && pwd)"
 # calls the codex binary. git comes early so its interactive ssh-keygen prompt
 # is reached before the long installs. solidcraft comes last: it registers its
 # MCP server with the claude and codex CLIs.
-DEFAULT_MODULES="rtc grub network git cli-tools terminator chrome vscode slack gitkraken vlc simplescreenrecorder ros2 japanese systemd nodejs claude codex solidcraft"
+DEFAULT_MODULES="rtc grub network git cli-tools terminator chrome vscode slack gitkraken vlc simplescreenrecorder ros2 japanese audio systemd nodejs claude codex solidcraft"
 
 symlink_dotfiles() {
     section "Linking home dotfiles"
