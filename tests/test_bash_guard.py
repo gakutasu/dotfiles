@@ -27,6 +27,16 @@ def at_night(command, cwd=LOCAL):
     return decide(command, cwd, night=True)
 
 
+class Unlocked(unittest.TestCase):
+    """Runs as a day session even when the test runner is the duty session."""
+
+    def setUp(self):
+        patcher = mock.patch.dict("os.environ")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        guard.os.environ.pop("BASH_GUARD_NIGHT", None)
+
+
 class Case(unittest.TestCase):
     def denied(self, commands, cwd=LOCAL, night=False):
         for command in commands:
@@ -302,7 +312,193 @@ class NightTest(Case):
         self.assertIsNone(guard.decide_edit("/home/u/albion/src/a.py", LOCAL, HOME, MOUNTS, night=True))
 
 
-class FlagTest(unittest.TestCase):
+class NetworkTest(Case):
+    def test_writes_are_denied_only_at_night(self):
+        writes = (
+            "curl -X POST https://hooks.slack.com/x",
+            "curl -sSXPOST https://api.example.com/x",
+            "curl --request DELETE https://api.example.com/x/1",
+            "curl -d 'text=hi' https://example.com",
+            "curl -sd@body.json https://example.com",
+            "curl --data-binary @f https://example.com",
+            "curl --json '{\"a\":1}' https://example.com",
+            "curl -F file=@a.png https://example.com",
+            "curl --form-string a=b https://example.com",
+            "curl -T a.txt https://example.com/up",
+            "curl --upload-file a.txt https://example.com/up",
+            "curl -K cfg https://example.com",
+            "wget --post-data 'a=b' https://example.com",
+            "wget --post-file=body https://example.com",
+            "wget --method=PUT https://example.com",
+            "wget --body-data x https://example.com",
+            "wget -e post_data=a=b https://example.com",
+            "http POST example.com a=b",
+            "http example.com a=b",
+            "https PUT example.com/x",
+            "http --raw x example.com",
+            "xargs -I{} curl -X POST {}",
+            "ls && curl -XPATCH https://example.com",
+            "curl --js '{}' https://example.com",
+            "curl --upl f https://example.com",
+            "curl --upload f https://example.com",
+            "curl --conf cfg https://example.com",
+            "wget --post-d=a https://example.com",
+            "wget --meth=PUT https://example.com",
+            "wget --body-f=x https://example.com",
+        )
+        self.passes(writes)
+        self.denied(writes, night=True)
+
+    def test_reads_pass_at_night(self):
+        self.passes(
+            (
+                "curl -sSL https://example.com/a.json | jq .",
+                "curl -fsSLo out.tgz https://example.com/a.tgz",
+                "curl -X GET https://example.com",
+                "curl -I https://example.com",
+                "curl -H 'Accept: application/json' -A x https://example.com",
+                "curl -o -d https://example.com",
+                "wget -qO- https://example.com",
+                "wget --method=HEAD https://example.com",
+                "wget --meth=GET https://example.com",
+                "curl --compressed --connect-timeout 5 https://example.com",
+                "http GET example.com q==x",
+                "http HEAD example.com",
+                "http --help",
+            ),
+            night=True,
+        )
+
+
+class ConfigTest(Case):
+    CHANGES = (
+        "echo x >> ~/.claude/settings.json",
+        "cat > ~/.claude/hooks/bash_guard.py <<'EOF'\npass\nEOF",
+        "sed -i s/a/b/ ~/dotfiles/.claude/hooks/bash_guard.py",
+        "cd ~/dotfiles/.claude && sed -i s/a/b/ CLAUDE.md",
+        "cd ~/dotfiles/.claude/hooks && rm bash_guard.py",
+        "tee ~/.claude/CLAUDE.md < x",
+        "cp x ~/.claude/settings.local.json",
+        "cp x y ~/dotfiles/.config/systemd/user/",
+        "mv ~/.claude/hooks ~/.claude/hooks.off",
+        "rm -rf ~/.claude",
+        "rm -rf ~/dotfiles/.claude",
+        "ln -sf /tmp/x ~/.claude/settings.json",
+        "chmod -x ~/.claude/hooks/bash_guard.py",
+        "python3 x.py --out=/home/u/.claude/settings.json",
+        "git -C ~/dotfiles checkout .claude/settings.json",
+        "cd ~/dotfiles && git restore .claude/hooks/bash_guard.py",
+        "echo x > ~/dotfiles/.local/bin/claude-duty.sh",
+        "echo '{}' > ~/albion/.claude/settings.local.json",
+        "rm ~/.cache/claude-bash-guard/night/s",
+        "bash -c 'echo x > ~/.claude/settings.json'",
+        "cp /tmp/settings.json ~/.claude/",
+        "cp -r /tmp/dotclaude/. ~/dotfiles/.claude/",
+        "rsync -a /tmp/h/ ~/.claude/",
+        "tar -xf a.tar -C ~/.claude",
+        "cd ~/.claude && tar xzf a.tgz",
+        "unzip -o a.zip -d ~/dotfiles/.claude",
+        "cd ~/dotfiles && patch -p1 < /tmp/x.patch",
+        "perl -pi -e s/a/b/ ~/.claude/settings.json",
+        "cd ~/dotfiles && git stash",
+        "cd ~/dotfiles && git checkout -- .",
+        "git -C ~/dotfiles reset --hard HEAD~3",
+        "cd ~/dotfiles && git pull",
+        "cd ~/dotfiles && git apply /tmp/x.patch",
+    )
+
+    def test_changes_are_denied_only_at_night(self):
+        self.passes(self.CHANGES)
+        self.denied(self.CHANGES, night=True)
+
+    def test_reading_and_running_config_pass_at_night(self):
+        self.passes(
+            (
+                "cat ~/.claude/settings.json",
+                "grep -n matcher ~/dotfiles/.claude/settings.json",
+                "python3 ~/.claude/hooks/usage.py --line",
+                "python3 -I ~/.claude/skills/codex-consult/run.py new --root /tmp/c --topic t --prompt-file p.md",
+                "bash ~/.claude/hooks/migrate_history.sh --hook",
+                "cp ~/.claude/settings.json /tmp/settings.json",
+                "git -C ~/dotfiles diff .claude/settings.json",
+                "cd ~/dotfiles && git add .claude/skills/duty/SKILL.md && git commit -m x",
+                "cd ~/dotfiles && git add . && git commit -m x",
+                "echo x >> ~/dotfiles/.claude/rules/x.md",
+                "sed -i s/a/b/ ~/dotfiles/.claude/skills/duty/SKILL.md",
+                "rm -rf ~/.claude/duty/tmp",
+                "rm -rf /tmp/x",
+                "cd ~/dotfiles && git stash list && git log -3",
+                "cd ~/albion && git stash && git pull && git checkout -b x",
+                "tar -czf /tmp/c.tgz -C ~/.claude skills",
+                "cp a.md ~/dotfiles/.claude/skills/duty/",
+                "cd ~/albion && patch -p1 < /tmp/x.patch",
+                "python3 -c 'print(1)' ~/albion/a.txt",
+            ),
+            night=True,
+        )
+
+    def test_edits_of_config_are_denied_at_night(self):
+        for path in (
+            "~/.claude/settings.json",
+            "/home/u/.claude/hooks/bash_guard.py",
+            "/home/u/dotfiles/.claude/CLAUDE.md",
+            "/home/u/dotfiles/.config/systemd/user/claude-duty.service",
+            "/home/u/work/repo/.claude/settings.json",
+        ):
+            self.assertIsNone(guard.decide_edit(path, LOCAL, HOME, MOUNTS, night=False), path)
+            self.assertTrue(guard.decide_edit(path, LOCAL, HOME, MOUNTS, night=True), path)
+        for path in ("~/dotfiles/.claude/skills/duty/SKILL.md", "~/dotfiles/.claude/rules/x.md", "~/.claude/duty/state.json"):
+            self.assertIsNone(guard.decide_edit(path, LOCAL, HOME, MOUNTS, night=True), path)
+
+    def test_symlinks_are_resolved(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = str(Path(d).resolve())
+            real = Path(home, "dotfiles", ".claude")
+            (real / "hooks").mkdir(parents=True)
+            (real / "skills").mkdir()
+            (real / "settings.json").write_text("{}")
+            Path(home, ".claude").mkdir()
+            Path(home, ".claude", "hooks").symlink_to(real / "hooks")
+            Path(home, ".claude", "skills").symlink_to(real / "skills")
+            Path(home, "link.json").symlink_to(real / "settings.json")
+            Path(home, "hooks-alias").symlink_to(real / "hooks")
+            mounts = [("/", "ext4")]
+            for path in ("~/.claude/hooks/bash_guard.py", "~/link.json", "~/hooks-alias/x.py"):
+                self.assertTrue(guard.decide_edit(path, home, home, mounts, night=True), path)
+                self.assertTrue(guard.decide("echo x > %s" % path, home, home, mounts, night=True), path)
+            self.assertIsNone(guard.decide_edit("~/.claude/skills/a/SKILL.md", home, home, mounts, night=True))
+            self.assertIsNone(guard.decide("echo x > ~/.claude/skills/a.md", home, home, mounts, night=True))
+
+
+class McpTest(unittest.TestCase):
+    def test_only_reads_and_the_task_board_pass_at_night(self):
+        for tool in (
+            "mcp__claude-artifacts__db_write",
+            "mcp__claude-artifacts__publish_version",
+            "mcp__claude_ai_Gmail__get_thread",
+            "mcp__claude_ai_Gmail__search_threads",
+            "mcp__claude_ai_Claude_Docs__read",
+            "mcp__claude_ai_Claude_Docs__query",
+            "mcp__claude-code-remote__list_events",
+            "mcp__claude-vscode__getDiagnostics",
+            "mcp__solidcraft__find_commands",
+            "mcp__x__describe_type",
+            "mcp__x__fetch",
+        ):
+            self.assertIsNone(guard.night_mcp(tool), tool)
+        for tool in (
+            "mcp__claude_ai_Slack__slack_send_message",
+            "mcp__claude_ai_Gmail__send_message",
+            "mcp__claude_ai_Gmail__create_draft",
+            "mcp__claude_ai_Google_Drive__share_file",
+            "mcp__claude_ai_Google_Calendar__create_event",
+            "mcp__solidcraft__call_command",
+            "mcp__x__update",
+        ):
+            self.assertTrue(guard.night_mcp(tool), tool)
+
+
+class FlagTest(Unlocked):
     def test_control_switches_one_session(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertFalse(guard.night_mode("s1", d))
@@ -321,6 +517,20 @@ class FlagTest(unittest.TestCase):
             self.assertIn("night mode: on", answer)
             self.assertIn("サブエージェント", answer)
 
+    def test_locked_session_stays_in_night_mode(self):
+        env = {"BASH_GUARD_NIGHT": "locked"}
+        with tempfile.TemporaryDirectory() as d:
+            self.assertTrue(guard.night_mode("s1", d, env=env))
+            self.assertFalse(guard.night_mode("s1", d, env={"BASH_GUARD_NIGHT": "1"}))
+            answer = guard.control("night-off", {"session_id": "s1"}, d, env=env)
+            self.assertIn("固定", answer)
+            self.assertIn("night mode: on (locked)", answer)
+            guard.control("night-on", {"session_id": "s1"}, d, env=env)
+            self.assertIn("night mode: on (locked)", guard.control("night-off", {"session_id": "s1"}, d, env=env))
+            self.assertTrue(guard.night_mode("s1", d, env=env))
+            self.assertTrue(guard.night_mode("s1", d, env={}))
+            self.assertIn("night mode: on (locked)", guard.control("status", {"session_id": "s1"}, d, env=env))
+
     def test_failed_switch_is_reported(self):
         answer = guard.control("night-on", {"session_id": "s1"}, "/proc/1/nope")
         self.assertIn("失敗", answer)
@@ -334,7 +544,7 @@ class FlagTest(unittest.TestCase):
             self.assertTrue(guard.night_mode("s1", d, now=later - 10, touch=True))
 
 
-class MainTest(unittest.TestCase):
+class MainTest(Unlocked):
     def run_main(self, payload):
         out = io.StringIO()
         stdin = mock.Mock(buffer=io.BytesIO(payload.encode() if isinstance(payload, str) else payload))
@@ -391,6 +601,42 @@ class MainTest(unittest.TestCase):
             self.assertEqual(self.bash("grep -n ': bash_guard status' SKILL.md"), (0, ""))
             self.assertEqual(self.bash("cat > notes.md <<'EOF'\n: bash_guard night-on\nEOF"), (0, ""))
             self.assertEqual(self.bash("claude -p 'run `: bash_guard status`\n: bash_guard night-on'"), (0, ""))
+
+    def test_locked_environment(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(guard, "STATE_DIR", d), mock.patch.dict(
+            "os.environ", {"BASH_GUARD_NIGHT": "locked"}
+        ):
+            self.assertIn("deny", self.bash("git push")[1])
+            answer = json.loads(self.bash(": bash_guard night-off")[1])["hookSpecificOutput"]["permissionDecisionReason"]
+            self.assertIn("固定", answer)
+            self.assertIn("night mode: on (locked)", answer)
+            self.assertIn("deny", self.bash("git push")[1])
+            self.assertIn("deny", self.call("Write", {"file_path": "~/.claude/settings.json", "content": "{}"})[1])
+
+    def test_mcp_tools_are_checked_only_at_night(self):
+        send = ("mcp__claude_ai_Slack__slack_send_message", {"channel_id": "C1", "message": "x"})
+        board = ("mcp__claude-artifacts__db_write", {"path": "x"})
+        read = ("mcp__claude_ai_Gmail__search_threads", {"query": "x"})
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(guard, "STATE_DIR", d):
+            for tool in (send, board, read):
+                self.assertEqual(self.call(*tool), (0, ""))
+            self.bash(": bash_guard night-on")
+            self.assertIn("deny", self.call(*send)[1])
+            self.assertEqual(self.call(*board), (0, ""))
+            self.assertEqual(self.call(*read), (0, ""))
+
+    def test_nested_claude_and_remote_agents_are_denied_at_night(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(guard, "STATE_DIR", d):
+            nested = "claude --settings '{\"disableAllHooks\":true}' -p x"
+            remote = ("Agent", {"prompt": "x", "isolation": "remote"})
+            self.assertEqual(self.bash(nested), (0, ""))
+            self.assertEqual(self.call(*remote), (0, ""))
+            self.bash(": bash_guard night-on")
+            self.assertIn("deny", self.bash(nested)[1])
+            self.assertIn("deny", self.bash("BASH_GUARD_NIGHT= claude -p x")[1])
+            self.assertEqual(self.bash("claude --version"), (0, ""))
+            self.assertIn("deny", self.call(*remote)[1])
+            self.assertEqual(self.call("Agent", {"prompt": "x"}), (0, ""))
 
     def test_bad_input_fails_open(self):
         self.assertEqual(self.call("Read", {}), (0, ""))

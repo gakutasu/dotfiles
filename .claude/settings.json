@@ -58,7 +58,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|Monitor|Edit|Write|NotebookEdit|EnterWorktree|Agent|Task",
+        "matcher": "Bash|Monitor|Edit|Write|NotebookEdit|EnterWorktree|Agent|Task|mcp__.*",
         "hooks": [
           {
             "type": "command",

@@ -8,6 +8,9 @@ export LANG="${LANG:-C.UTF-8}"
 export PATH="$HOME/.local/bin:$PATH"
 # An unattended session must not hold Slack, mail or Drive tools.
 export ENABLE_CLAUDEAI_MCP_SERVERS=false
+# Keep bash_guard in night mode for the whole session; `: bash_guard night-off`
+# is refused.
+export BASH_GUARD_NIGHT=locked
 
 LOG="$HOME/.claude/duty/launcher.log"
 mkdir -p "$(dirname "$LOG")"

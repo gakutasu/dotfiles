@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PreToolUse guard for Bash, Monitor, Edit, Write and the worktree tools.
+"""PreToolUse guard for Bash, Monitor, Edit, Write, MCP and the worktree tools.
 
 Always:
   deny  a build on the robot side: inside an ssh command line, on a remote
@@ -8,14 +8,20 @@ Always:
 
 In night mode, which a session turns on for itself when it is left to work
 unattended (see the night skill), also:
-  deny  `git push`, gh commands that write, ssh / scp / rsync to any host not
-        listed in NIGHT_SSH_ALLOW, sudo / pkexec, anything but reading on the
-        robot side, and command lines this hook cannot parse
+  deny  `git push`, gh commands that write, nested `claude`, remote agents,
+        curl / wget / httpie requests that
+        are not GET or HEAD, ssh / scp / rsync to any host not listed in
+        NIGHT_SSH_ALLOW, sudo / pkexec, anything but reading on the robot side,
+        changes to Claude's own configuration (CONFIG_PATHS), MCP tools that
+        are not on the read list (night_mcp), and command lines this hook
+        cannot parse
 
 Night mode is switched by a no-op command that this hook intercepts:
   : bash_guard night-on | night-off | status
 The command is always denied; the reason carries the answer. A session whose
 `: bash_guard status` runs instead of being denied does not have the hook.
+A session started with BASH_GUARD_NIGHT=locked in its environment (the duty
+session) is in night mode for good: night-off is refused.
 
 CLAUDE.md states the same rules in prose. This hook is the part that does not
 depend on the model following them, which matters when nobody is watching.
@@ -25,6 +31,7 @@ blocks a session. It is a guard against mistakes, not against a command built
 to get around it.
 """
 
+import functools
 import json
 import os
 import re
@@ -39,6 +46,32 @@ NIGHT_MAX_IDLE = 24 * 3600
 MAX_PARSE = 100_000
 NIGHT_SSH_ALLOW = {"gakutasu-sb", "localhost", "127.0.0.1", "github.com"}
 CONTROL = re.compile(r"^\s*:\s+bash_guard\s+(night-on|night-off|status)\s*$")
+LOCK_ENV = "BASH_GUARD_NIGHT"
+# Claude's own configuration, which an unattended session must not change.
+# Skills and rules are left out on purpose: the duty session tunes its own.
+CONFIG_PATHS = (
+    "~/.claude/hooks/", "~/.claude/settings.json", "~/.claude/settings.local.json", "~/.claude/CLAUDE.md",
+    "~/dotfiles/.claude/hooks/", "~/dotfiles/.claude/settings.json", "~/dotfiles/.claude/CLAUDE.md",
+    "~/dotfiles/.local/bin/claude-duty.sh", "~/dotfiles/.config/systemd/user/",
+    "~/.local/bin/claude-duty.sh", "~/.config/systemd/user/", "~/.cache/claude-bash-guard/",
+)  # fmt: skip
+# Project settings can switch hooks off too.
+CONFIG_ANYWHERE = re.compile(r"(^|/)\.claude/settings(\.local)?\.json$")
+# Programs that may remove or replace a whole directory of configuration.
+DESTRUCTIVE = {"rm", "rmdir", "mv", "unlink", "ln", "chmod", "chown"}
+# The first positional argument of these is a script to run, not a file to write.
+INTERPRETERS = {"python", "python3", "node", "perl", "ruby", "bash", "sh", "zsh", "dash"}
+INTERPRETER_OPTIONS_WITH_ARG = {"-W", "-X"}
+COPIERS = {"cp", "install", "rsync"}
+# git subcommands that rewrite the working tree without naming a file.
+GIT_TREE_WRITE = {
+    "stash", "checkout", "switch", "reset", "restore", "pull", "merge", "rebase", "apply", "am",
+    "cherry-pick", "revert",
+}  # fmt: skip
+# claude options that would start a child session without these hooks.
+CLAUDE_INFO = {"--version", "-v", "--help", "-h"}
+MCP_ALLOW_PREFIXES = ("mcp__claude-artifacts__",)
+MCP_READ_VERBS = ("read", "search", "list", "get", "fetch", "find", "describe", "query")
 
 REMOTE_FS = ("fuse.sshfs", "nfs", "nfs4", "cifs", "smb3", "fuse.rclone")
 ROBOT_MOUNT = re.compile(r"^[^/]+_robot(/|$)")
@@ -100,6 +133,21 @@ GH_READ = {
 }
 GH_READ_GROUPS = {"search", "status", "help", "version", "completion"}
 GH_API_FIELD_OPTIONS = {"-f", "-F", "--field", "--raw-field", "--input"}
+SAFE_METHODS = {"GET", "HEAD"}
+CURL_SHORT_WITH_ARG = set("AbcCdDeEFHKmoPQrtTuUwxXyYz")
+CURL_SHORT_WRITE = set("dFTK")
+CURL_LONG_WRITE = ("--data", "--json", "--form", "--upload-file", "--config")
+WGET_WRITE = ("--post-data", "--post-file", "--body-data", "--body-file", "--config")
+# curl and wget take any unambiguous abbreviation of a long option.
+MIN_ABBREVIATION = 4
+WGETRC_WRITE = ("postdata", "postfile", "bodydata", "bodyfile")
+HTTPIE = {"http", "https", "xh", "xhs"}
+HTTPIE_OPTIONS_WITH_ARG = {
+    "-a", "--auth", "-A", "--auth-type", "-o", "--output", "-p", "--print", "-P", "--history-print",
+    "--session", "--session-read-only", "--verify", "--cert", "--cert-key", "--cert-key-pass", "--timeout",
+    "--pretty", "-s", "--style", "--max-redirects", "--max-headers", "--proxy", "--boundary",
+    "--default-scheme", "--format-options", "--response-charset", "--response-mime", "--ssl", "--ciphers",
+}  # fmt: skip
 # Programs that only read, for the night rule about the robot side.
 READ_ONLY = {
     "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "wc", "stat", "file", "tree",
@@ -116,6 +164,7 @@ COARSE_BUILD = re.compile(r"(?<![\w./-])(colcon\s+build|catkin\s+build|catkin_ma
 REMOTE_PATH = re.compile(r"^(?:[^/:@\s]+@)?([^/:\s]+):")
 
 READ_HINT = "読むだけのコマンド（ls、cat、grep、git status など）は通る"
+NO_CONFIG = "夜間モードでは Claude Code の設定（フック、settings.json、CLAUDE.md、当番の起動と unit）を書き換えない。変えたい時は報告の「ユーザーが決めること」に書く"
 NO_WORKTREE = "git worktree は使わない（CLAUDE.md）。必要なら、作る前にユーザーに聞く"
 
 
@@ -314,6 +363,60 @@ def gh_writes(args):
     return not (len(rest) > 1 and rest[1] in GH_READ.get(group, ()))
 
 
+def abbreviates(name, options):
+    return len(name) >= MIN_ABBREVIATION and any(option.startswith(name) for option in options)
+
+
+def curl_writes(args):
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        following = args[i + 1] if i + 1 < len(args) else ""
+        if arg.startswith("--"):
+            name, eq, value = arg.partition("=")
+            if name.startswith(CURL_LONG_WRITE) or abbreviates(name, CURL_LONG_WRITE):
+                return True
+            if abbreviates(name, ("--request",)) and (value if eq else following).upper() not in SAFE_METHODS:
+                return True
+        elif arg.startswith("-") and len(arg) > 1:
+            for j, letter in enumerate(arg[1:], 2):
+                if letter in CURL_SHORT_WRITE:
+                    return True
+                if letter in CURL_SHORT_WITH_ARG:
+                    value = arg[j:]
+                    if letter == "X" and (value or following).upper() not in SAFE_METHODS:
+                        return True
+                    i += 0 if value else 1
+                    break
+        i += 1
+    return False
+
+
+def wget_writes(args):
+    for i, arg in enumerate(args):
+        name, eq, value = arg.partition("=")
+        value = value if eq else (args[i + 1] if i + 1 < len(args) else "")
+        if name.startswith(WGET_WRITE) or abbreviates(name, WGET_WRITE):
+            return True
+        if abbreviates(name, ("--method",)) and value.upper() not in SAFE_METHODS:
+            return True
+    for command in option_values(args, ("-e", "--execute")):
+        key, _, value = re.sub(r"[-_\s]", "", command.lower()).partition("=")
+        if key in WGETRC_WRITE or (key == "method" and value.upper() not in SAFE_METHODS):
+            return True
+    return False
+
+
+def httpie_writes(args):
+    if any(a in ("--help", "--version") for a in args):
+        return False
+    if any(a == "--raw" or a.startswith("--raw=") for a in args):
+        return True
+    rest = positional(args, HTTPIE_OPTIONS_WITH_ARG)
+    # Without a method, httpie sends POST when it has data or stdin is not a tty.
+    return bool(rest) and rest[0].upper() not in SAFE_METHODS
+
+
 def ssh_target(args):
     """Return (host, remote command) of an ssh command line."""
     i = 0
@@ -388,6 +491,98 @@ def robot_touch(program, args, words, cwd, home, mounts):
         READ_HINT,
         " ".join(words)[:120],
     )
+
+
+@functools.lru_cache(maxsize=8)
+def config_entries(home):
+    entries = set()
+    for entry in CONFIG_PATHS:
+        path = home + entry[1:].rstrip("/")
+        entries.add((path, entry.endswith("/")))
+        entries.add((os.path.realpath(path), entry.endswith("/")))
+    return entries
+
+
+def config_file(path, home, mounts, ancestors=False):
+    """Whether `path` is (or, with `ancestors`, contains) Claude's own configuration."""
+    path = os.path.normpath(path)
+    # realpath on the robot side can hang, and nothing there is configuration.
+    if lexical_side(path, home, mounts):
+        return False
+    entries = config_entries(home)
+    for candidate in {path, os.path.realpath(path)}:
+        if CONFIG_ANYWHERE.search(candidate):
+            return True
+        for entry, is_dir in entries:
+            if candidate == entry or (is_dir and candidate.startswith(entry + "/")):
+                return True
+            if ancestors and entry.startswith(candidate.rstrip("/") + "/"):
+                return True
+    return False
+
+
+def drop_script(program, args):
+    """The arguments without the script or inline code the interpreter runs."""
+    skip = False
+    for i, arg in enumerate(args):
+        if skip:
+            skip = False
+        elif arg in INTERPRETER_OPTIONS_WITH_ARG:
+            skip = True
+        elif arg in ("-c", "-m", "-e") or (program in ("perl", "ruby") and re.match(r"^-[a-zA-Z]*e$", arg)):
+            return args[:i] + args[i + 2 :]
+        elif not arg.startswith("-"):
+            return args[:i] + args[i + 1 :]
+    return args
+
+
+def extracts(program, args):
+    if program == "unzip":
+        return True
+    first = args[0] if args else ""
+    return any(a in ("-x", "--extract", "--get") for a in args) or (
+        not first.startswith("--") and "x" in first.lstrip("-")
+    )
+
+
+def config_touch(program, args, words, cwd, home, mounts):
+    """At night: why this command may change Claude's own configuration, or None."""
+    for target in write_targets(words):
+        if config_file(resolve(target, cwd, home), home, mounts):
+            return "%s: %s" % (NO_CONFIG, target)
+    if reads_only(program, args):
+        return None
+    ancestors = program in DESTRUCTIVE
+    if program in INTERPRETERS:
+        args = drop_script(program, args)
+    elif program in COPIERS:
+        # A copy into a directory replaces the files of the same name in it.
+        args = option_values(args, ("-t", "--target-directory")) or positional(args, ())[-1:]
+        ancestors = True
+    elif program in ("tar", "unzip", "patch"):
+        if program == "tar" and not extracts(program, args):
+            return None
+        names = {"tar": ("-C", "--directory"), "unzip": ("-d",), "patch": ("-d", "--directory")}[program]
+        args = option_values(args, names) or ["."]
+        ancestors = True
+    elif program == "git":
+        cwd = ([cwd] + [resolve(v, cwd, home) for v in option_values(args, ("-C",))])[-1]
+        rest = positional(args, GIT_OPTIONS_WITH_ARG)
+        if (
+            rest[:1]
+            and rest[0] in GIT_TREE_WRITE
+            and rest[:2] not in (["stash", "list"], ["stash", "show"])
+            and config_file(cwd, home, mounts, ancestors=True)
+        ):
+            return "%s。このリポジトリでは作業ツリーを書き換える git コマンドを実行しない: %s" % (NO_CONFIG, " ".join(words)[:120])
+    for word in args[:200]:
+        if word.startswith("-"):
+            if "=" not in word:
+                continue
+            word = word.split("=", 1)[1]
+        if word and config_file(resolve(word, cwd, home), home, mounts, ancestors):
+            return "%s: %s" % (NO_CONFIG, " ".join(words)[:120])
+    return None
 
 
 class Walk:
@@ -491,6 +686,18 @@ def inspect(text, cwd, home, mounts, night=False, remote=None, depth=0):
                 yield NO_WORKTREE
             elif night and rest[:1] == ["push"]:
                 yield "夜間モードでは git push しない。報告の「ユーザーが決めること」に書く: %s" % " ".join(words)[:120]
+        elif program in ("curl", "wget") or program in HTTPIE:
+            writes = {"curl": curl_writes, "wget": wget_writes}.get(program, httpie_writes)
+            if night and writes(args):
+                hint = "メソッドを `%s GET <URL>` と明示すれば通る。" % program if program in HTTPIE else ""
+                yield "夜間モードでは %s で外へ書き込まない（GET と HEAD は通る）。%s報告の「ユーザーが決めること」に書く: %s" % (
+                    program,
+                    hint,
+                    " ".join(words)[:120],
+                )
+        elif program == "claude":
+            if night and not (args and set(args) <= CLAUDE_INFO):
+                yield "夜間モードでは claude を入れ子で起動しない（子のセッションは夜間モードにならない）: %s" % " ".join(words)[:120]
         elif program == "gh":
             if night and gh_writes(args):
                 yield "夜間モードでは書き込む gh コマンドを実行しない。報告の「ユーザーが決めること」に書く: gh %s" % " ".join(
@@ -499,6 +706,9 @@ def inspect(text, cwd, home, mounts, night=False, remote=None, depth=0):
 
         if night and not remote:
             why = robot_touch(program, args, words, walk.cwd, home, mounts)
+            if why:
+                yield why
+            why = config_touch(program, args, words, walk.cwd, home, mounts)
             if why:
                 yield why
 
@@ -533,8 +743,26 @@ def decide_edit(path, cwd, home=None, mounts=None, night=False):
         return None
     home = home or os.path.expanduser("~")
     mounts = read_mounts() if mounts is None else mounts
-    why = robot_side(resolve(path, cwd, home), home, mounts)
-    return "夜間モードでは実機側のファイルを書き換えない。%s: %s" % (why, path) if why else None
+    full = resolve(path, cwd, home)
+    why = robot_side(full, home, mounts)
+    if why:
+        return "夜間モードでは実機側のファイルを書き換えない。%s: %s" % (why, path)
+    if config_file(full, home, mounts):
+        return "%s: %s" % (NO_CONFIG, path)
+    return None
+
+
+def night_mcp(tool):
+    """At night: the reason to deny an MCP tool, or None."""
+    if tool.startswith(MCP_ALLOW_PREFIXES):
+        return None
+    name = tool.rsplit("__", 1)[-1]
+    if name.lower().startswith(MCP_READ_VERBS):
+        return None
+    return "夜間モードでは、読むだけの MCP ツール（名前が %s で始まるもの）とタスクボード以外を使わない: %s" % (
+        " / ".join(MCP_READ_VERBS),
+        tool,
+    )
 
 
 def flag_path(session_id, state_dir=None):
@@ -542,8 +770,14 @@ def flag_path(session_id, state_dir=None):
     return os.path.join(state_dir or STATE_DIR, name)
 
 
-def night_mode(session_id, state_dir=None, now=None, touch=False):
+def night_locked(env=None):
+    return (os.environ if env is None else env).get(LOCK_ENV) == "locked"
+
+
+def night_mode(session_id, state_dir=None, now=None, touch=False, env=None):
     """Whether night mode is on. It lapses after a day without a tool call."""
+    if night_locked(env):
+        return True
     path = flag_path(session_id, state_dir)
     try:
         active = (now or time.time()) - os.path.getmtime(path) < NIGHT_MAX_IDLE
@@ -554,10 +788,11 @@ def night_mode(session_id, state_dir=None, now=None, touch=False):
     return active
 
 
-def control(action, data, state_dir=None):
+def control(action, data, state_dir=None, env=None):
     """Switch or report night mode. Returns the text to hand back."""
     session_id = data.get("session_id") or ""
     path = flag_path(session_id, state_dir)
+    locked = night_locked(env)
     note = ""
     try:
         if action == "night-on":
@@ -565,7 +800,9 @@ def control(action, data, state_dir=None):
             with open(path, "w", encoding="utf-8") as f:
                 f.write(str(int(time.time())))
         elif action == "night-off":
-            if data.get("agent_id"):
+            if locked:
+                note = "このセッションは夜間モードに固定されている（%s=locked）。切れない。" % LOCK_ENV
+            elif data.get("agent_id"):
                 note = "サブエージェントからは切れない。"
             elif os.path.exists(path):
                 os.remove(path)
@@ -575,7 +812,7 @@ def control(action, data, state_dir=None):
     side = "robot side" if robot_side(cwd, os.path.expanduser("~"), read_mounts()) else "local"
     return "制御コマンドを受け取った（実行はしない）。%snight mode: %s, permission mode: %s, cwd: %s" % (
         note,
-        "on" if night_mode(session_id, state_dir) else "off",
+        ("on (locked)" if locked else "on") if night_mode(session_id, state_dir, env=env) else "off",
         data.get("permission_mode") or "unknown",
         side,
     )
@@ -611,6 +848,12 @@ def reason_for(data):
     if tool in ("Edit", "Write", "NotebookEdit"):
         path = tool_input.get("file_path") or tool_input.get("notebook_path")
         return decide_edit(path, cwd, night=night_mode(session_id, touch=True))
+    if isinstance(tool, str) and tool.startswith("mcp__"):
+        return night_mcp(tool) if night_mode(session_id, touch=True) else None
+    if tool in ("Agent", "Task") and tool_input.get("isolation") == "remote":
+        if night_mode(session_id, touch=True):
+            return "夜間モードではクラウドのエージェント（isolation: remote）を起動しない。このフックが効かない"
+        return None
     if tool == "EnterWorktree" or (tool in ("Agent", "Task") and tool_input.get("isolation") == "worktree"):
         return NO_WORKTREE
     return None
