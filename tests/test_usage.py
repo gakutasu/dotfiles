@@ -1,0 +1,231 @@
+import importlib.util
+import json
+import os
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                      ".claude", "hooks", "usage.py")
+spec = importlib.util.spec_from_file_location("usage", SCRIPT)
+usage = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(usage)
+
+NOW = 1_800_000_000
+CAPS = {"fable_cap": 70, "day_cap": 50, "night_cap": 85, "weekly_cap": 80}
+
+
+def local(wday, hour):
+    return time.struct_time((2027, 1, 4, hour, 0, 0, wday, 4, 0))
+
+
+def usage_stream(limits):
+    report = {"session": {}, "rate_limits": {"limits": limits, "extra_usage": {}}}
+    lines = [
+        {"type": "system", "subtype": "init"},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "..."}]},
+         "usage_report": report},
+        {"type": "result", "subtype": "success"},
+    ]
+    return "\n".join(json.dumps(x) for x in lines) + "\nnot json\n"
+
+
+LIMITS = [
+    {"kind": "session", "group": "session", "percent": 26,
+     "resets_at": "2026-12-19T17:40:00+00:00", "scope": None},
+    {"kind": "weekly_all", "group": "weekly", "percent": 46,
+     "resets_at": "2026-12-24T01:00:00+00:00", "scope": None},
+    {"kind": "weekly_scoped", "group": "weekly", "percent": 89,
+     "resets_at": "2026-12-24T01:00:00+00:00",
+     "scope": {"model": {"display_name": "Fable"}, "surface": None}},
+]
+
+
+def claude(session=26, weekly=46, fable=89):
+    c = {"session": {"percent": session, "resets_at": NOW + 3600},
+         "weekly_all": {"percent": weekly, "resets_at": NOW + 3 * 86400}, "scoped": {}}
+    if fable is not None:
+        c["scoped"]["Fable"] = {"percent": fable, "resets_at": NOW + 3 * 86400}
+    return c
+
+
+def codex_line(primary, secondary, ts="2026-12-18T18:36:00.062Z"):
+    return json.dumps({"timestamp": ts, "type": "event_msg", "payload": {
+        "type": "token_count", "rate_limits": {
+            "limit_id": "codex",
+            "primary": {"used_percent": primary, "window_minutes": 300, "resets_at": NOW + 600},
+            "secondary": {"used_percent": secondary, "window_minutes": 10080,
+                          "resets_at": NOW + 86400},
+            "plan_type": "team"}}})
+
+
+class ParseClaudeTest(unittest.TestCase):
+    def test_nested_report(self):
+        c = usage.parse_claude(usage_stream(LIMITS))
+        self.assertEqual(c["session"], {"percent": 26, "resets_at": 1797702000})
+        self.assertEqual(c["weekly_all"]["percent"], 46)
+        self.assertEqual(c["scoped"], {"Fable": {"percent": 89, "resets_at": 1798074000}})
+
+    def test_missing_and_bad_items(self):
+        limits = [{"kind": "session", "percent": None}, "x",
+                  {"kind": "weekly_scoped", "percent": 5, "scope": None},
+                  {"kind": "weekly_all", "percent": 10, "resets_at": "bad"}]
+        c = usage.parse_claude(usage_stream(limits))
+        self.assertEqual(c, {"session": None, "scoped": {},
+                             "weekly_all": {"percent": 10, "resets_at": None}})
+
+    def test_no_report(self):
+        self.assertIsNone(usage.parse_claude('{"type": "result"}\n'))
+        self.assertIsNone(usage.parse_claude(""))
+
+
+class CodexTest(unittest.TestCase):
+    def test_last_value_wins(self):
+        lines = [codex_line(1.0, 10.0), '{"type": "other"}', "rate_limits junk",
+                 codex_line(3.0, 14.0)]
+        c = usage.parse_codex_lines(lines)
+        self.assertEqual(c["primary"], {"percent": 3.0, "resets_at": NOW + 600})
+        self.assertEqual(c["secondary"]["percent"], 14.0)
+        self.assertEqual(c["as_of"], 1797618960)
+
+    def test_newest_file_first(self):
+        with tempfile.TemporaryDirectory() as root:
+            day = os.path.join(root, "2026", "12", "19")
+            os.makedirs(day)
+            paths = {}
+            for name, line in (("old", codex_line(50.0, 60.0)), ("new", codex_line(3.0, 14.0)),
+                               ("newest", '{"type": "session_meta"}')):
+                paths[name] = os.path.join(day, f"rollout-{name}.jsonl")
+                with open(paths[name], "w") as f:
+                    f.write(line + "\n")
+            for i, name in enumerate(("old", "new", "newest")):
+                os.utime(paths[name], (NOW + i, NOW + i))
+            self.assertEqual(usage.read_codex(root)["primary"]["percent"], 3.0)
+
+    def test_no_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertIsNone(usage.read_codex(root))
+
+
+class PolicyTest(unittest.TestCase):
+    def test_ok(self):
+        p = usage.policy(claude(fable=10), local(0, 10), **CAPS)
+        self.assertEqual((p["fable_ok"], p["autonomous_ok"], p["light_only"], p["reasons"]),
+                         (True, True, False, []))
+
+    def test_fable_cap(self):
+        p = usage.policy(claude(fable=70), local(0, 10), **CAPS)
+        self.assertFalse(p["fable_ok"])
+        self.assertIn("Fable weekly 70% >= 70%", p["reasons"])
+        self.assertTrue(usage.policy(claude(fable=None), local(0, 10), **CAPS)["fable_ok"])
+
+    def test_day_and_night_caps(self):
+        c = claude(session=60)
+        self.assertFalse(usage.policy(c, local(0, 9), **CAPS)["autonomous_ok"])
+        self.assertFalse(usage.policy(c, local(4, 18), **CAPS)["autonomous_ok"])
+        self.assertTrue(usage.policy(c, local(0, 19), **CAPS)["autonomous_ok"])
+        self.assertTrue(usage.policy(c, local(0, 8), **CAPS)["autonomous_ok"])
+        self.assertTrue(usage.policy(c, local(5, 12), **CAPS)["autonomous_ok"])
+        p = usage.policy(claude(session=85), local(6, 23), **CAPS)
+        self.assertFalse(p["autonomous_ok"])
+        self.assertIn("5h 85% >= off-hours cap 85%", p["reasons"])
+
+    def test_weekly_cap(self):
+        p = usage.policy(claude(weekly=80), local(5, 3), **CAPS)
+        self.assertEqual((p["autonomous_ok"], p["light_only"]), (False, True))
+        self.assertIn("weekly 80% >= 80%", p["reasons"])
+
+    def test_custom_caps(self):
+        caps = dict(CAPS, fable_cap=95, day_cap=20)
+        p = usage.policy(claude(session=30, fable=90), local(1, 12), **caps)
+        self.assertEqual((p["fable_ok"], p["autonomous_ok"]), (True, False))
+
+    def test_unknown(self):
+        p = usage.policy(None, local(0, 10), **CAPS)
+        self.assertEqual((p["fable_ok"], p["autonomous_ok"], p["light_only"]), (None, None, None))
+        self.assertEqual(p["reasons"], ["claude usage unavailable"])
+        c = claude()
+        c["session"] = None
+        p = usage.policy(c, local(0, 10), **CAPS)
+        self.assertIsNone(p["autonomous_ok"])
+        self.assertIn("5h usage unknown", p["reasons"])
+
+
+class BuildTest(unittest.TestCase):
+    def test_expired_windows_are_zero(self):
+        c = claude(session=95)
+        c["session"]["resets_at"] = NOW - 1
+        x = usage.parse_codex_lines([codex_line(99.0, 14.0)])
+        x["primary"]["resets_at"] = NOW
+        data = usage.build(c, x, NOW, local(0, 10), CAPS)
+        self.assertEqual(data["claude"]["session"], {"percent": 0, "resets_at": None})
+        self.assertEqual(data["codex"]["primary"]["percent"], 0)
+        self.assertEqual(data["codex"]["secondary"]["percent"], 14.0)
+        self.assertTrue(data["policy"]["autonomous_ok"])
+        json.dumps(data)
+
+    def test_line(self):
+        x = usage.parse_codex_lines([codex_line(3.0, 14.0)])
+        data = usage.build(claude(), x, NOW, local(0, 10), CAPS)
+        five = time.strftime("%H:%M", time.localtime(NOW + 3600))
+        week = time.strftime("%m/%d %H:%M", time.localtime(NOW + 3 * 86400))
+        self.assertEqual(usage.render_line(data, NOW),
+                         f"Claude 5h 26% -> {five} | 週 46% | Fable 週 89% -> {week}"
+                         " | Codex 5h 3% | 週 14%")
+
+    def test_line_unknown(self):
+        data = usage.build(None, None, NOW, local(0, 10), CAPS)
+        self.assertEqual(usage.render_line(data, NOW), "Claude 不明 | Codex 不明")
+
+
+class CacheTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.dir.name, "sub", "usage.json")
+        patcher = mock.patch.object(usage, "CACHE", self.path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.dir.cleanup)
+
+    def save(self, at):
+        usage.save_cache(claude(), at, self.path)
+
+    def test_fresh_cache_skips_probe(self):
+        self.save(NOW - 100)
+        with mock.patch.object(usage, "probe_claude") as probe:
+            c, at = usage.claude_usage(NOW, 300, env={})
+        probe.assert_not_called()
+        self.assertEqual((c["session"]["percent"], at), (26, NOW - 100))
+
+    def test_stale_cache_probes_and_saves(self):
+        self.save(NOW - 400)
+        with mock.patch.object(usage, "probe_claude", return_value=claude(session=40)):
+            c, at = usage.claude_usage(NOW, 300, env={})
+        self.assertEqual((c["session"]["percent"], at), (40, NOW))
+        self.assertEqual(usage.load_cache(self.path)["updated_at"], NOW)
+
+    def test_future_cache_is_stale(self):
+        self.save(NOW + 100)
+        with mock.patch.object(usage, "probe_claude", return_value=None) as probe:
+            usage.claude_usage(NOW, 300, env={})
+        probe.assert_called_once()
+
+    def test_failed_probe_keeps_cache(self):
+        self.save(NOW - 400)
+        with mock.patch.object(usage, "probe_claude", return_value=None):
+            self.assertEqual(usage.claude_usage(NOW, 300, env={}), (None, NOW))
+        self.assertEqual(usage.load_cache(self.path)["updated_at"], NOW - 400)
+
+    def test_probe_env_never_probes(self):
+        with mock.patch.object(usage, "probe_claude") as probe:
+            self.assertEqual(usage.claude_usage(NOW, 300, env={"CLAUDE_USAGE_PROBE": "1"}),
+                             (None, NOW))
+            self.save(NOW - 10_000)
+            c, at = usage.claude_usage(NOW, 300, env={"CLAUDE_USAGE_PROBE": "1"})
+        probe.assert_not_called()
+        self.assertEqual(at, NOW - 10_000)
+
+
+if __name__ == "__main__":
+    unittest.main()
