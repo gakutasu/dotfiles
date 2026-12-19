@@ -62,7 +62,10 @@ description: 開発 PC に常駐する当番セッションの手順。GitHub �
    - モデル: `rules/model-routing.md`。ロボットの動作、制御、非常停止、権限に関わる PR は `fable`（`policy.fable_ok` の時だけ）。差分が 100 行未満で、CI や文書だけの PR は `sonnet`。ほかは `opus`
    - 新しいサブエージェント（general-purpose）に任せる。依頼文には、night スキルの 5 の項目（目的と完了条件、夜間モードであること、質問で止まらないこと、3 回で止めること、報告の形）と、下書きの決まり（pr-review スキルの 1〜4、または 3）を書く
 6. **終わった作業を反映する**: サブエージェントの報告を受けたら、タスクボードを更新する（`rules/task-board.md`）。`links` の URL が同じタスクを探し、無ければ足す。`next` の先頭に、ユーザーが言えばよい言葉を書く（例: 「pochi#91 のレビューを投稿して」）。続けて、下書きの場所と、勧める対応を 1 行で書く。`today` を true にする。失敗で終わった時は、`seen.json` のその対象の回数を 1 増やす
-7. **記録する**: `~/.claude/duty/log.jsonl` に 1 行足す。項目は、時刻、利用率（5 時間、週、Fable）、新着の件数、始めた作業（種類、対象、モデル）か始めなかった理由、終わった作業（所要時間、トークン、結果）
+7. **記録する**: `~/.claude/duty/log.jsonl` に 1 行足す。週次の見直しで数えるので、キーの名前を毎回そろえる
+   - `{"ts": "<UTC の ISO 時刻>", "usage": {"session": 40, "weekly": 48, "fable": 92}, "new": {"notifications": 9, "review_requests": 12, "assigned": 3}, "started": {"kind": "review", "target": "<owner>/<repo>#<番号>", "model": "opus"}, "skipped": null, "finished": null}`
+   - 始めなかった回は `started` を null にし、`skipped` に理由を短く書く（`usage` / `draft_limit` / `nothing_new` / `busy` / `dry_run` / `failed_twice` のどれかと、補足）
+   - 作業が終わった回は `finished` に `{"target", "result": "ok" か "failed", "minutes", "tokens"}` を書く
 
 何もしなかった回は、1 行だけ答えて終わる（利用枠を使わないため）。
 
