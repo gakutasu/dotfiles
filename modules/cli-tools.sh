@@ -13,7 +13,7 @@ DOTFILES_DIR="$(cd "$MODULE_DIR/.." && pwd)"
 
 install_packages() {
     section "Installing CLI tools"
-    ensure_apt_packages fzf silversearcher-ag htop ifmetric sshfs
+    ensure_apt_packages fzf silversearcher-ag htop ifmetric sshfs tmux
 }
 
 install_network_tools() {
