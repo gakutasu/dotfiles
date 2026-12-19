@@ -35,7 +35,7 @@
   - `rosclean`、`roskill`、`rosdep install` は、使う前に毎回聞く
 - git worktree は使わない（サブエージェントやワークフローの worktree 分離も含む）。必要だと考えた時は、作る前に聞く
 - コミットは承認なしで行ってよい。push と、PR・issue の投稿は、内容を見せて承認を得てから行う。同じタスクのものは 1 回にまとめて聞く。承認は見せた内容に限る。承認の後に足したコミットの push は、もう一度聞く
-  - 例外: 当番（duty スキル）は、自分専用の clone（`~/.claude/duty/repos/`）で作った新しいブランチを、承認なしで push してよい（2026-12-20 承認）。PR の作成は承認を得てから
+  - 例外: 当番（duty スキル）は、自分専用の clone（`~/.claude/duty/repos/`）で作った自分のブランチを、承認なしで push してよい（2 回目以降の push も含む。force push と削除はしない。2026-12-20 承認）。PR の作成は承認を得てから
 - `gh` コマンド
   - 読み取りだけのもの（`gh pr list` / `view` / `diff` / `checks`、`gh issue list` / `view`、`gh repo view`、`gh run list` / `view`、`gh search`、`gh api` の GET）は、承認なしで使ってよい
   - 書き込むもの（作成、コメント、レビューの投稿、マージ、クローズ、編集、削除、`gh api` の GET 以外）は、必ずユーザーの承認を得てから使う

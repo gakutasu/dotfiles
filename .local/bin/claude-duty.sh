@@ -11,6 +11,9 @@ export ENABLE_CLAUDEAI_MCP_SERVERS=false
 # Keep bash_guard in night mode for the whole session; `: bash_guard night-off`
 # is refused.
 export BASH_GUARD_NIGHT=locked
+# git must fail instead of waiting for a password nobody will type.
+export GIT_TERMINAL_PROMPT=0
+export GIT_SSH_COMMAND="ssh -o BatchMode=yes"
 
 LOG="$HOME/.claude/duty/launcher.log"
 mkdir -p "$(dirname "$LOG")"
