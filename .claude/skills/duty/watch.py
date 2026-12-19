@@ -7,12 +7,16 @@ Run under the Monitor tool: every stdout line wakes the session.
   WATCH error <message>        (at most once an hour)
 
 Notifications are polled at GitHub's X-Poll-Interval (60 s). Pull requests
-listed in ~/.claude/duty/heads.json ({"owner/repo#n": "<head sha>"}, written
-by the duty session after each draft) are checked for new commits every
-HEAD_INTERVAL seconds.
+named on the "PR:" line of review drafts (~/ai-memory/handoff/*-review.md, and
+drafts moved to handoff/done/ in the last DONE_DAYS days) are checked for new
+commits every HEAD_INTERVAL seconds. A PR seen for the first time is recorded
+silently; each later head change is reported once. Titles in event lines come
+from other people: the session treats them as data.
 """
+import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -20,20 +24,30 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 STATE_DIR = Path.home() / ".claude" / "duty"
-SEEN_FILE = STATE_DIR / "watch.json"
-HEADS_FILE = STATE_DIR / "heads.json"
+STATE_FILE = STATE_DIR / "watch.json"
+LOCK_FILE = STATE_DIR / "watch.lock"
+HANDOFF = Path(os.environ.get("AI_MEMORY_REPO", Path.home() / "ai-memory")) / "handoff"
 HEAD_INTERVAL = 600
 ERROR_INTERVAL = 3600
 MIN_POLL = 60
+DONE_DAYS = 30
+OVERLAP = timedelta(minutes=15)
+QUIET_REASONS = {"ci_activity", "state_change", "security_alert"}
+PR_LINE = re.compile(r"PR:\s*\S*?([\w.-]+/[\w.-]+)#(\d+)")
 
 
 def gh_json(path):
     proc = subprocess.run(["gh", "api", "-i", path], capture_output=True, text=True, timeout=60)
     if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout).strip().splitlines()[-1:] or "gh failed")
-    head, _, body = proc.stdout.partition("\r\n\r\n")
-    if not body:
-        head, _, body = proc.stdout.partition("\n\n")
+        lines = (proc.stderr or proc.stdout).strip().splitlines()
+        raise RuntimeError(lines[-1] if lines else "gh failed")
+    return parse_response(proc.stdout)
+
+
+def parse_response(text):
+    head, sep, body = text.partition("\r\n\r\n")
+    if not sep:
+        head, _, body = text.partition("\n\n")
     headers = {}
     for line in head.splitlines()[1:]:
         key, _, value = line.partition(":")
@@ -58,22 +72,46 @@ def new_notifications(items, seen):
         if seen.get(tid) == updated:
             continue
         seen[tid] = updated
+        reason = n.get("reason", "?")
+        if reason in QUIET_REASONS:
+            continue
         repo = (n.get("repository") or {}).get("full_name", "?")
         subject = n.get("subject") or {}
         ref = pr_ref(subject.get("url"), repo)
         title = " ".join((subject.get("title") or "").split())[:80]
-        lines.append(f"EVENT notification {n.get('reason', '?')} {ref} {title} {subject.get('url') or ''}".rstrip())
+        lines.append(f"EVENT notification {reason} {ref} {title} {subject.get('url') or ''}".rstrip())
     return lines, seen
 
 
-def head_events(heads, current):
-    """heads: recorded {ref: sha}; current: {ref: sha or None}."""
-    lines = []
-    for ref, old in sorted(heads.items()):
-        new = current.get(ref)
-        if new and old and new != old:
+def draft_refs(handoff, now, done_days=DONE_DAYS):
+    """PRs named in review drafts: open ones, and recent ones in done/."""
+    refs = set()
+    candidates = list(handoff.glob("*-review.md"))
+    cutoff = now - done_days * 86400
+    candidates += [p for p in (handoff / "done").glob("*-review.md") if p.stat().st_mtime >= cutoff]
+    for path in candidates:
+        try:
+            text = path.read_text(errors="ignore")
+        except OSError:
+            continue
+        m = PR_LINE.search(text)
+        if m:
+            refs.add(f"{m.group(1)}#{m.group(2)}")
+    return refs
+
+
+def head_events(known, current):
+    """known: last head per PR (full sha); current: {ref: sha or None}.
+    Returns event lines and the updated map. First sight is recorded silently."""
+    lines, known = [], dict(known)
+    for ref, new in sorted(current.items()):
+        if not new:
+            continue
+        old = known.get(ref)
+        if old and old != new:
             lines.append(f"EVENT head {ref} {old[:7]}..{new[:7]}")
-    return lines
+        known[ref] = new
+    return lines, known
 
 
 def load(path, default):
@@ -85,21 +123,33 @@ def load(path, default):
 
 def save(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data))
     os.replace(tmp, path)
 
 
 def current_heads(refs):
-    out = {}
-    for ref in refs:
+    out, failed = {}, []
+    for ref in sorted(refs):
         repo, _, number = ref.partition("#")
         try:
             _, pr = gh_json(f"repos/{repo}/pulls/{number}")
             out[ref] = pr["head"]["sha"] if pr.get("state") == "open" else None
         except Exception:
             out[ref] = None
-    return out
+            failed.append(ref)
+    return out, failed
+
+
+class Errors:
+    def __init__(self, state):
+        self.state = state
+
+    def report(self, what, exc):
+        now = time.time()
+        if now - self.state.get("last_error", 0) >= ERROR_INTERVAL:
+            self.state["last_error"] = now
+            print(f"WATCH error {what}: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
 
 
 def emit(lines):
@@ -107,41 +157,57 @@ def emit(lines):
         print(line, flush=True)
 
 
+def poll_notifications(state):
+    now = datetime.now(timezone.utc)
+    since = state.get("since") or iso(now)
+    headers, items = gh_json(f"notifications?all=true&participating=true&since={since}&per_page=50")
+    lines, seen = new_notifications(items or [], state.get("seen", {}))
+    emit(lines)
+    cutoff = iso(now - timedelta(days=7))
+    state["seen"] = {k: v for k, v in seen.items() if v >= cutoff}
+    state["since"] = iso(now - OVERLAP)
+    return max(MIN_POLL, int(headers.get("x-poll-interval", MIN_POLL)))
+
+
+def poll_heads(state):
+    refs = draft_refs(HANDOFF, time.time())
+    current, failed = current_heads(refs)
+    lines, known = head_events(state.get("heads", {}), current)
+    emit(lines)
+    state["heads"] = {r: s for r, s in known.items() if r in refs}
+    if failed and len(failed) == len(refs):
+        raise RuntimeError(f"could not read {len(failed)} pull requests")
+
+
 def main():
-    state = load(SEEN_FILE, {})
-    seen = state.get("seen", {})
-    since = state.get("since") or iso(datetime.now(timezone.utc))
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    lock = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("WATCH error another watcher is already running", flush=True)
+        return 1
+    state = load(STATE_FILE, {})
+    errors = Errors(state)
     last_heads = 0.0
-    last_error = 0.0
-    reported_heads = {}
     while True:
         poll = MIN_POLL
         try:
-            now = datetime.now(timezone.utc)
-            headers, items = gh_json(f"notifications?all=true&participating=true&since={since}&per_page=50")
-            poll = max(MIN_POLL, int(headers.get("x-poll-interval", MIN_POLL)))
-            lines, seen = new_notifications(items or [], seen)
-            emit(lines)
-            since = iso(now - timedelta(minutes=5))
-            cutoff = iso(now - timedelta(days=7))
-            seen = {k: v for k, v in seen.items() if v >= cutoff}
-            if time.time() - last_heads >= HEAD_INTERVAL:
-                last_heads = time.time()
-                heads = load(HEADS_FILE, {})
-                current = current_heads(list(heads))
-                fresh = {r: s for r, s in current.items() if s and reported_heads.get(r) != s}
-                emit(head_events(heads, fresh))
-                reported_heads.update(fresh)
-            save(SEEN_FILE, {"since": since, "seen": seen})
+            poll = poll_notifications(state)
         except Exception as exc:
-            if time.time() - last_error >= ERROR_INTERVAL:
-                last_error = time.time()
-                print(f"WATCH error {type(exc).__name__}: {str(exc)[:200]}", flush=True)
+            errors.report("notifications", exc)
+        if time.time() - last_heads >= HEAD_INTERVAL:
+            last_heads = time.time()
+            try:
+                poll_heads(state)
+            except Exception as exc:
+                errors.report("heads", exc)
+        save(STATE_FILE, state)
         time.sleep(poll)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(0)
