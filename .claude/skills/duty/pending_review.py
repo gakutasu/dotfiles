@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Create, replace, show or delete the duty session's pending PR review.
+
+A pending review is visible only to its author. The user reads it on GitHub,
+edits or deletes comments, and submits it; this script never submits.
+
+  pending_review.py create <owner/repo> <number> <review.json> [--replace]
+  pending_review.py show   <owner/repo> <number> [<review id>]
+  pending_review.py delete <owner/repo> <number>
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+STATE = os.path.expanduser("~/.claude/duty/pending.json")
+REVIEW_KEYS = {"commit_id", "body", "comments"}
+COMMENT_KEYS = {"path", "line", "side", "start_line", "start_side", "body"}
+REPO = re.compile(r"^[\w.-]+/[\w.-]+$")
+
+
+class Refused(Exception):
+    pass
+
+
+def gh(*args, payload=None):
+    if payload is None:
+        out = subprocess.run(["gh", "api", *args], check=True, capture_output=True, text=True).stdout
+    else:
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(payload, f)
+        try:
+            out = subprocess.run(["gh", "api", *args, "--input", f.name], check=True, capture_output=True, text=True).stdout
+        finally:
+            os.unlink(f.name)
+    return json.loads(out) if out.strip() else None
+
+
+def load_state(path=STATE):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state, path=STATE):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def validate(review):
+    if not isinstance(review, dict):
+        raise Refused("review must be a JSON object")
+    extra = set(review) - REVIEW_KEYS
+    if extra:
+        raise Refused("only commit_id, body and comments are allowed (the user submits): %s" % ", ".join(sorted(extra)))
+    if not isinstance(review.get("commit_id"), str) or not re.fullmatch(r"[0-9a-f]{40}", review["commit_id"]):
+        raise Refused("commit_id must be the full head sha")
+    comments = review.get("comments", [])
+    if not isinstance(comments, list):
+        raise Refused("comments must be a list")
+    for i, c in enumerate(comments):
+        if not isinstance(c, dict) or set(c) - COMMENT_KEYS:
+            raise Refused("comment %d has unknown keys" % i)
+        if not (c.get("path") and isinstance(c.get("line"), int) and c.get("body")):
+            raise Refused("comment %d needs path, line and body" % i)
+    return {k: review[k] for k in REVIEW_KEYS if k in review}
+
+
+def my_pending(repo, number, me):
+    reviews = gh("repos/%s/pulls/%s/reviews?per_page=100" % (repo, number))
+    return [r for r in reviews if r.get("state") == "PENDING" and (r.get("user") or {}).get("login") == me]
+
+
+def create(repo, number, review, replace=False, state_path=STATE):
+    review = validate(review)
+    key = "%s#%s" % (repo, number)
+    pr = gh("repos/%s/pulls/%s" % (repo, number))
+    if pr.get("state") != "open":
+        raise Refused("%s is not open" % key)
+    if pr["head"]["sha"] != review["commit_id"]:
+        raise Refused("head moved: draft %s, now %s" % (review["commit_id"][:7], pr["head"]["sha"][:7]))
+    me = gh("user")["login"]
+    state = load_state(state_path)
+    for r in my_pending(repo, number, me):
+        if not replace or r["id"] != state.get(key):
+            raise Refused("a pending review %s already exists and was not made by duty with --replace" % r["id"])
+        gh("repos/%s/pulls/%s/reviews/%s" % (repo, number, r["id"]), "--method", "DELETE")
+    made = gh("repos/%s/pulls/%s/reviews" % (repo, number), "--method", "POST", payload=review)
+    if made.get("state") != "PENDING":
+        raise Refused("GitHub returned state %s for review %s; check it now" % (made.get("state"), made.get("id")))
+    state[key] = made["id"]
+    save_state(state, state_path)
+    return {"id": made["id"], "url": made.get("html_url"), "comments": len(review.get("comments", []))}
+
+
+def show(repo, number, review_id=None, state_path=STATE):
+    review_id = review_id or load_state(state_path).get("%s#%s" % (repo, number))
+    if not review_id:
+        raise Refused("no review id recorded for %s#%s" % (repo, number))
+    try:
+        r = gh("repos/%s/pulls/%s/reviews/%s" % (repo, number, review_id))
+    except subprocess.CalledProcessError:
+        return {"id": review_id, "state": "GONE"}
+    comments = gh("repos/%s/pulls/%s/reviews/%s/comments?per_page=100" % (repo, number, review_id))
+    return {
+        "id": review_id,
+        "state": r.get("state"),
+        "submitted_at": r.get("submitted_at"),
+        "body": r.get("body"),
+        "comments": [{"path": c.get("path"), "line": c.get("line"), "body": c.get("body")} for c in comments],
+    }
+
+
+def delete(repo, number, state_path=STATE):
+    key = "%s#%s" % (repo, number)
+    state = load_state(state_path)
+    me = gh("user")["login"]
+    mine = [r for r in my_pending(repo, number, me) if r["id"] == state.get(key)]
+    if not mine:
+        raise Refused("no pending review made by duty on %s" % key)
+    gh("repos/%s/pulls/%s/reviews/%s" % (repo, number, mine[0]["id"]), "--method", "DELETE")
+    state.pop(key, None)
+    save_state(state, state_path)
+    return {"deleted": mine[0]["id"]}
+
+
+def main(argv):
+    if len(argv) < 3 or argv[0] not in ("create", "show", "delete") or not REPO.match(argv[1]) or not argv[2].isdigit():
+        print(__doc__, file=sys.stderr)
+        return 2
+    action, repo, number = argv[:3]
+    try:
+        if action == "create":
+            if len(argv) < 4:
+                print(__doc__, file=sys.stderr)
+                return 2
+            with open(argv[3]) as f:
+                result = create(repo, number, json.load(f), replace="--replace" in argv[4:])
+        elif action == "show":
+            result = show(repo, number, argv[3] if len(argv) > 3 else None)
+        else:
+            result = delete(repo, number)
+    except Refused as e:
+        print("refused: %s" % e, file=sys.stderr)
+        return 3
+    except subprocess.CalledProcessError as e:
+        print("gh failed: %s" % (e.stderr or e).strip(), file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

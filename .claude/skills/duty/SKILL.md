@@ -67,7 +67,7 @@ description: 開発 PC に常駐する当番セッションの手順。GitHub �
    - 順番: タスクボードにタスクがあれば、優先度が高いもの。無いか同じなら、依頼が新しいもの
    - モデル: `rules/model-routing.md`。ロボットの動作、制御、非常停止、権限に関わる PR は `fable`（`policy.fable_ok` の時だけ）。差分が 100 行未満で、CI や文書だけの PR は `sonnet`。ほかは `opus`
    - 新しいサブエージェント（general-purpose）に任せる。依頼文には、night スキルの 5 の項目（目的と完了条件、夜間モードであること、質問で止まらないこと、3 回で止めること、報告の形）と、下書きの決まり（pr-review スキルの 1〜4、または 3）を書く
-6. **終わった作業を反映する**: サブエージェントの報告を受けたら、タスクボードを更新する（`rules/task-board.md`）。`links` の URL が同じタスクを探し、無ければ足す。`next` の先頭に、ユーザーが言えばよい言葉を書く（例: 「pochi#91 のレビューを投稿して」）。続けて、下書きの場所と、勧める対応を 1 行で書く。`today` を true にする。失敗で終わった時は、`seen.json` のその対象の回数を 1 増やす
+6. **終わった作業を反映する**: レビューの下書きができたら、GitHub に保留中のレビューを置く（下の「保留中のレビュー」）。そのあと、タスクボードを更新する（`rules/task-board.md`）。`links` の URL が同じタスクを探し、無ければ足す。`next` の先頭に、ユーザーがすることを書く（レビューは「GitHub で保留中のレビューを確かめて Submit review」と PR の URL。保留を置けなかった時と返信・調査メモは、言えばよい言葉。例: 「pochi#91 のレビューを投稿して」）。続けて、下書きの場所と、勧める対応を 1 行で書く。`today` を true にする。失敗で終わった時は、`seen.json` のその対象の回数を 1 増やす
    - タスクボードの `meta/duty` に生存の印を書く（無ければ `set` で作る。あれば読んで `ifVersion` を付けて `merge`）: `{"last_seen_at": "<UTC の ISO 時刻>", "host": "<hostname>", "state": "idle か working か blocked", "note": "<blocked の時の理由>"}`。ほかの `meta` の文書には触らない。クラウドの routine「タスクボード同期」が、この時刻が 2 時間より古いとスマホに知らせる
 7. **記録する**: `~/.claude/duty/log.jsonl` に 1 行足す。週次の見直しで数えるので、キーの名前を毎回そろえる
    - `{"ts": "<UTC の ISO 時刻>", "usage": {"session": 40, "weekly": 48, "fable": 92}, "new": {"notifications": 9, "review_requests": 12, "assigned": 3}, "started": {"kind": "review", "target": "<owner>/<repo>#<番号>", "model": "opus"}, "skipped": null, "finished": null}`
@@ -75,6 +75,18 @@ description: 開発 PC に常駐する当番セッションの手順。GitHub �
    - 作業が終わった回は `finished` に `{"target", "result": "ok" か "failed", "minutes", "tokens"}` を書く
 
 何もしなかった回は、1 行だけ答えて終わる（利用枠を使わないため）。
+
+### 保留中のレビュー
+
+保留中のレビューは、ユーザーにしか見えない。ユーザーが GitHub で指摘を消したり直したりして、Submit review を押す。それが投稿の承認になる。当番は Submit しない。
+
+- 置く: 下書きの指摘のうち、差分の行に付けられるものを行コメントに、総評と差分の外の指摘を本文にした JSON（pr-review スキルの 6 の形から `event` を除いたもの）を scratchpad に書き、`python3 -I ~/.claude/skills/duty/pending_review.py create <owner>/<repo> <番号> <JSON>` を実行する。重さの印（[must] など）は付けたまま置く。下書きに `- 保留中のレビュー: <id>（<日時>、head <7 桁>）` の行を足す
+- GitHub への書き込みは、このスクリプトだけで行う（`CLAUDE.md` の例外）。`gh api` で直接レビューを作らない
+- 追いかけで下書きを直したら、`create ... --replace` で置き直す（スクリプトは、当番が置いたものだけを消して置き直す）。ユーザーが自分で保留中のレビューを持っている時は、スクリプトが断る。その時は置かずに、タスクボードに「保留中のレビューがあるので置かなかった」と書く
+- head が進んでいて断られた時は、追いかけを先に行う
+- 見回りのたびに、保留中のレビューの行がある確認待ちの下書きについて `pending_review.py show <owner>/<repo> <番号>` を実行する
+  - `state` が `PENDING` 以外（ユーザーが Submit した）: 返ってきた本文と行コメントを下書きの指摘と照らし、pr-review スキルの 7 の「投稿の結果」を書く。続けて、下書きの `status` を `done` に、タスクボードのタスクを完了にする
+  - `GONE`（ユーザーが保留を捨てた）: 「投稿の結果」に「保留を捨てた」と書き、同じように閉じる
 
 ## 3. 返信の下書きと調査メモ
 

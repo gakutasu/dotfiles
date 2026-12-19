@@ -139,6 +139,8 @@ night スキルから呼ばれた時と、ユーザーが下書きだけを頼�
 
 承認を得た後にだけ実行する。総評と行コメントを、1 回のレビューとして投稿する。
 
+当番（duty スキル）が保留中のレビューを置いている時（下書きに `保留中のレビュー:` の行がある）は、ユーザーに GitHub で Submit review を押すよう勧める。セッションで投稿すると決めた時は、先に `python3 -I ~/.claude/skills/duty/pending_review.py delete <owner>/<repo> <番号>` で保留を消す（GitHub では、1 人が 1 つの PR に持てる保留中のレビューは 1 つだけで、残っていると投稿が失敗する）。
+
 ```bash
 gh api repos/<owner>/<repo>/pulls/<番号>/reviews --method POST --input <JSON ファイル>
 ```
