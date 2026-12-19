@@ -203,9 +203,26 @@ install_plugins() {
     log_ok "restart Claude Code (or run /reload-plugins) to load new or updated plugins"
 }
 
+# Managed settings outrank ~/.claude/settings.json, which the model picker in
+# VS Code rewrites. A model set here is a default: /model still switches a
+# session. Copied rather than linked so that only root can change it.
+install_managed_settings() {
+    section "Installing Claude Code managed settings (requires sudo)"
+    src="$DOTFILES_DIR/etc/claude-code/managed-settings.d/50-defaults.json"
+    dest="/etc/claude-code/managed-settings.d/50-defaults.json"
+    if [ -f "$dest" ] && cmp -s "$src" "$dest"; then
+        log_ok "$dest (up to date)"
+        return
+    fi
+    sudo install -d -m 755 /etc/claude-code/managed-settings.d
+    sudo install -m 644 "$src" "$dest"
+    log_ok "$dest installed"
+}
+
 main() {
     install_claude
     link_configs
+    install_managed_settings
     setup_memory_repo
     migrate_history
     add_marketplaces

@@ -54,7 +54,6 @@
     ]
   },
   "model": "fable",
-  "autoMemoryDirectory": "~/ai-memory/memory",
   "hooks": {
     "PreToolUse": [
       {
@@ -139,12 +138,16 @@
           {
             "type": "command",
             "command": "python3 ~/.claude/hooks/memory_sync.py post-tool",
-            "timeout": 5,
-            "if": "Read(~/ai-memory/handoff/**)"
+            "if": "Read(~/ai-memory/handoff/**)",
+            "timeout": 5
           }
         ]
       }
     ]
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "[ -f ~/.claude/hooks/statusline.py ] && python3 ~/.claude/hooks/statusline.py || true"
   },
   "enabledPlugins": {
     "codex@openai-codex": true,
@@ -181,18 +184,15 @@
   "language": "japanese",
   "modelSettings": {
     "claude-opus-5-5": {
-      "effortLevel": "medium"
+      "effortLevel": "high"
     },
     "claude-fable-5-2": {
       "effortLevel": "high"
     }
   },
   "tui": "fullscreen",
+  "autoMemoryDirectory": "~/ai-memory/memory",
   "theme": "dark",
   "remoteControlAtStartup": true,
-  "agentPushNotifEnabled": true,
-  "statusLine": {
-    "type": "command",
-    "command": "[ -f ~/.claude/hooks/statusline.py ] && python3 ~/.claude/hooks/statusline.py || true"
-  }
+  "agentPushNotifEnabled": true
 }
