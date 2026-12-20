@@ -67,13 +67,13 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 │   ├── terminator/config           # Terminator 設定(透過背景、無限スクロールバック)
 │   └── wireplumber/main.lua.d/     # 内蔵マイクの休止を止めるルール(開いた直後の振り切れ対策)
 ├── .local/bin/                     # systemd ユニットから呼ぶスクリプト
-└── .claude/                        # Claude Code 設定
+└── .claude/                        # Claude Code 設定。全体の地図は .claude/README.md
     ├── CLAUDE.md
     ├── settings.json
-    ├── agents/                     # Claude Code 専用サブエージェント(Codex 相談の中継役)
-    ├── hooks/                      # セッションタイトルに作業フォルダ名を付けるフック、履歴とメモリの移行を始めるフック、メモリと引き継ぎメモの同期
+    ├── agents/                     # Claude Code 専用サブエージェント(今は空)
+    ├── hooks/                      # 安全のガード(bash_guard)、メモリと引き継ぎメモの同期、ステータス行と利用率、セッションタイトル、履歴の移行
     ├── rules/                      # Claude Code 専用ルール(Codex には渡さない)
-    └── skills/                     # /commit, /pr, /issue, codex-consult
+    └── skills/                     # /commit, /pr, /issue, pr-review, codex-consult, duty, away
 ```
 
 ## デスクトップアプリ
@@ -107,6 +107,8 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 `~/cyclonedds.xml` と `~/ros2_alias.sh` は `setup.sh` がリンクし、`.bashrc` が RMW と alias を読み込む。導入後は新しいシェルを開く。
 
 ## Claude Code
+
+全体の構成(当番、フック、メモリ、Codex のつながり)は、図と表で [.claude/README.md](.claude/README.md) にまとめてある。
 
 `modules/claude.sh` が以下を行う。
 

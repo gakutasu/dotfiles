@@ -1,0 +1,153 @@
+# AI の構成
+
+Claude Code と Codex を、どう組み合わせて動かしているかの地図。細かい仕様は、表の「詳しく」の列のファイルにある。
+
+このフォルダは `setup.sh claude` で `~/.claude/` にリンクされる（`CLAUDE.md`、`settings.json`、`skills`、`rules`、`agents`、`hooks`）。どの PC でも同じ設定になる。この README はリンクされない。
+
+## 全体図
+
+```mermaid
+flowchart LR
+  subgraph PC["各 PC（ノート PC、開発 PC）"]
+    DOT["dotfiles/.claude<br>CLAUDE.md・rules・skills・hooks"] -- リンク --> HOME["~/.claude"]
+    HOME --> CC["Claude Code<br>対話のセッション"]
+    HOME -- "codex_sync.py で写す" --> CX["Codex"]
+    MEM["~/ai-memory<br>メモリ・引き継ぎメモ"]
+  end
+  subgraph DEV["開発 PC だけ"]
+    DUTY["当番のセッション<br>（常駐）"]
+  end
+  subgraph CLOUD["クラウド"]
+    GH["GitHub"]
+    AIM["ai-memory<br>（非公開リポジトリ）"]
+    BOARD["毎朝タスクボード<br>（Artifact）"]
+    RT["routine<br>タスクボード同期"]
+  end
+  CC -- 相談 --> CX
+  CC -- フックが同期 --> MEM
+  DUTY -- フックが同期 --> MEM
+  MEM <-->|git| AIM
+  DUTY -- 見回り・下書き --> GH
+  DUTY --> BOARD
+  CC --> BOARD
+  RT -- "毎時、GitHub と Slack を反映" --> BOARD
+```
+
+## 登場するもの
+
+| もの | どこで動くか | 役割 | 詳しく |
+|---|---|---|---|
+| 対話のセッション | 各 PC の VS Code | ユーザーと一緒に作業する | `CLAUDE.md`、`rules/` |
+| 当番 | 開発 PC（systemd → tmux） | GitHub を見回り、レビューや返信の下書きを作る | `skills/duty/` |
+| 離席中の自走 | 対話のセッション | ユーザーがいない間、頼まれた作業を進める | `skills/away/` |
+| ワーカー | VS Code の外（systemd） | 離席中の作業を別のセッションで並列に進める | `.local/bin/claude-away-worker.sh` |
+| Codex | 各 PC | 相談役（読むだけ）。設定は Claude から写す | `skills/codex-consult/`、`lib/codex_sync.py` |
+| ai-memory | GitHub と各 PC の `~/ai-memory` | メモリと引き継ぎメモを PC 間で共有する | `../README.md` の「メモリと引き継ぎメモの共有」 |
+| タスクボード | claude.ai の Artifact | ユーザーのタスクの一覧。朝に見る | `rules/task-board.md` |
+| routine | claude.ai のクラウド | 平日 8〜22 時の毎時、GitHub と Slack の変化をボードに写す | `rules/task-board.md` |
+
+## 当番の 1 日
+
+```mermaid
+flowchart TD
+  S["systemd: claude-duty.service"] --> T["tmux -L duty"] --> L["claude-duty.sh<br>落ちたら起動し直す"] --> C["claude /duty<br>（sonnet、離席モード固定）"]
+  C -- 起動 --> W["watch.py<br>LLM を使わない監視役"]
+  W -- "通知 60 秒ごと<br>PR の head 10 分ごと" --> GH["GitHub"]
+  W -- 変化があれば終わる --> C
+  C -- 見回り --> D["下書きを作る<br>handoff/*-review.md<br>保留中のレビュー"]
+  D --> B["タスクボード"]
+```
+
+| いつ | すること |
+|---|---|
+| 変化があった時 | 監視役が当番を起こす。当番は下書きを作る |
+| 毎時（既定は 13 分） | 予約の見回り。取りこぼしを拾う |
+| 平日 7:20 | 朝のまとめをボードに書く |
+| 月曜 6:20 | 週次の見直し（パラメータの調整、週報） |
+| 1 日 1 回 | 手が空いた時に、まっさらなセッションで起動し直す |
+
+当番は下書きまで。投稿（レビューの Submit、PR の作成）は、ユーザーが見て決める。
+
+- パラメータ（間隔、上限）と週報は、運用メモ `~/ai-memory/handoff/dotfiles-duty.md` にある。当番の動きを追う時は、ここを最初に読む
+- `claude-duty.service` は `setup.sh` では有効にならない。常に電源の入っている 1 台（開発 PC）でだけ、手で `systemctl --user enable --now claude-duty` する
+
+## フック
+
+フックは、モデルが規則を守るかに頼らずに効く部分。登録は `settings.json`。
+
+| フック | いつ | すること |
+|---|---|---|
+| `bash_guard.py` | ツールを使う前 | 実機側でのビルドと worktree を常に拒否する。離席モードでは、さらに下の表のものを拒否する |
+| `memory_sync.py` | 開始、指示、編集、終了 | `~/ai-memory` を取り込み、送り出す。増えたメモを文脈に差し込む |
+| `session_title_prefix.py` | 指示、終了 | セッション名の先頭に作業フォルダを付ける |
+| `migrate_history.sh` | 開始 | 古いフォルダ別の履歴を共通フォルダへ移す |
+| `statusline.py` | 常に | ステータス行にモデル、文脈、利用率を出す |
+
+### 離席モード
+
+| | ふだん | 離席モード |
+|---|---|---|
+| 入り方 | — | `: bash_guard away-on`（当番は最初から固定） |
+| push、書き込む `gh` | 承認して実行 | 拒否 |
+| root（`pkexec`、`sudo`） | 承認して実行 | 拒否 |
+| ssh | 自由 | 開発 PC、GitHub、localhost だけ |
+| 実機側 | 読み書き（ビルドは不可） | 読むだけ |
+| GET と HEAD 以外の curl / wget | 実行 | 拒否 |
+| Claude 自身の設定の書き換え、入れ子の `claude` | 実行 | 拒否 |
+| 読む以外の MCP | 実行 | 許可したものだけ |
+
+## ルールとスキル
+
+| ルール（`rules/`） | 中身 |
+|---|---|
+| `implementation.md` | 実装は最初に 1 回合意し、あとは止まらない。別の文脈でレビューする |
+| `task-execution.md` | サブエージェントに任せる時と任せない時 |
+| `model-routing.md` | どの作業にどのモデルを使うか。利用率のしきい値 |
+| `codex-consult.md` | Codex に相談する場面 |
+| `task-board.md` | タスクボードの更新の仕方 |
+| `handoff.md` | 引き継ぎメモの書き方 |
+| `growing-rules.md` | 直された進め方を、ルールに書き足す |
+| `answer-format.md` | 返答は表と図を多めに、文は短く |
+
+| スキル（`skills/`） | 使う時 |
+|---|---|
+| `duty` | 当番のセッション |
+| `away` | 「外出するから自走しといて」など |
+| `pr-review` | ほかの人の PR のレビュー |
+| `pr`、`issue`、`commit` | PR、issue、コミットを作る |
+| `codex-consult` | Codex に相談する |
+
+## モデルの使い分け
+
+| モデル | 任せる作業 |
+|---|---|
+| `fable` | 設計の判断、安全に関わるレビュー、原因の分からない不具合 |
+| `opus` | 実装、通常のレビュー、調査（迷ったらこれ） |
+| `sonnet` | 見回り、検索、要約、ボードの記入（当番のメインもこれ） |
+| `haiku` | 一覧の取得、形式の変換 |
+
+セッションの既定のモデルは、PC 全体の設定 `etc/claude-code/managed-settings.d/50-defaults.json`（`fable`）が `settings.json`（`opus`）より優先される。前者は `modules/claude.sh` が root で入れる。
+
+利用率は `python3 ~/.claude/hooks/usage.py --line` で読む。枠が埋まってくると、当番と離席中の自走は新しい作業を始めない（`rules/model-routing.md`）。
+
+## Codex
+
+```
+Claude の設定 ──codex_sync.py──▶ Codex（CLAUDE.md、skills、hooks、権限）   一方向
+Claude ──run.py──▶ codex exec（読むだけ、サンドボックス）──▶ 回答のファイル
+```
+
+- 相談は必ず `skills/codex-consult/run.py` を通す。読むだけの設定とモデルの許可リストを強制する
+- サンドボックスは bwrap を使う。VS Code の外（当番など）で動かすには、AppArmor の設定 `etc/apparmor.d/bwrap` が要る（`modules/codex.sh` が入れる）
+
+## 困った時
+
+| 症状 | 見る所 |
+|---|---|
+| 当番が動いていない | `systemctl --user status claude-duty`、`tmux -L duty attach`、`~/.claude/duty/launcher.log` |
+| 当番が何をしたか | `~/.claude/duty/log.jsonl`、タスクボード |
+| メモリが届かない | `~/.claude/state/memory-sync/sync.log`、`python3 ~/.claude/hooks/memory_sync.py sync` |
+| フックが効いているか | `: bash_guard status` を単独で打つ（拒否されて状態が出れば効いている） |
+| ワーカーの様子 | `claude-workers-status -v` |
+| `settings.json` のリンクが外れた | `claude-settings-relink.path` が戻す。`systemctl --user status claude-settings-relink.path` |
+| 利用率 | `python3 ~/.claude/hooks/usage.py --line` |
