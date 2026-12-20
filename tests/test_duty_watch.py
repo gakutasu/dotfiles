@@ -1,5 +1,8 @@
 import importlib.util
 import os
+import signal
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -81,6 +84,79 @@ class ResponseTest(unittest.TestCase):
         text = 'HTTP/2.0 200 OK\nX-Poll-Interval: 60\r\nContent-Type: application/json\r\n\r\n[{"id": "1"}]'
         headers, body = watch.parse_response(text)
         self.assertEqual((headers["x-poll-interval"], body), ("60", [{"id": "1"}]))
+
+
+HOLDER = """
+import fcntl, os, sys, time
+lock = open(sys.argv[1], "a+")
+fcntl.flock(lock, fcntl.LOCK_EX)
+lock.seek(0); lock.truncate(); lock.write(str(os.getpid())); lock.flush()
+print("held", flush=True)
+time.sleep(60)
+"""
+
+
+class LockTest(unittest.TestCase):
+    def hold(self, tmp, name):
+        script = Path(tmp) / name
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text(HOLDER)
+        lock = Path(tmp) / "watch.lock"
+        proc = subprocess.Popen([sys.executable, str(script), str(lock)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(proc.kill)
+        self.assertEqual(proc.stdout.readline().strip(), "held")
+        return proc, lock
+
+    def test_free_lock_records_own_pid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = watch.take_lock(Path(tmp) / "watch.lock")
+            self.assertIsNotNone(lock)
+            self.assertEqual((Path(tmp) / "watch.lock").read_text(), str(os.getpid()))
+            lock.close()
+
+    def test_leftover_watcher_is_stopped_and_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, lock = self.hold(tmp, "duty/watch.py")
+            held = watch.take_lock(lock, wait=5)
+            self.assertIsNotNone(held)
+            self.assertIsNotNone(proc.wait(timeout=5))
+            self.assertEqual(lock.read_text(), str(os.getpid()))
+            held.close()
+
+    def test_other_process_holding_the_lock_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, lock = self.hold(tmp, "other.py")
+            self.assertIsNone(watch.take_lock(lock, wait=1))
+            self.assertIsNone(proc.poll())
+
+
+class OnceTest(unittest.TestCase):
+    def test_once_exits_after_the_first_poll_with_events(self):
+        calls = []
+
+        def notifications(state):
+            calls.append(1)
+            if len(calls) == 2:
+                watch.emit(["EVENT notification mention sbgisen/pochi#91 x"])
+            return 0
+
+        saved = (watch.STATE_DIR, watch.STATE_FILE, watch.LOCK_FILE, watch.poll_notifications,
+                 watch.poll_heads, watch.OUT.count, watch.MIN_POLL)
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        with tempfile.TemporaryDirectory() as tmp:
+            watch.STATE_DIR = Path(tmp)
+            watch.STATE_FILE = Path(tmp) / "watch.json"
+            watch.LOCK_FILE = Path(tmp) / "watch.lock"
+            watch.poll_notifications = notifications
+            watch.poll_heads = lambda state: None
+            watch.OUT.count = 0
+            try:
+                self.assertEqual(watch.main(["--once"]), 0)
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(watch.STATE_FILE.exists())
+            finally:
+                (watch.STATE_DIR, watch.STATE_FILE, watch.LOCK_FILE, watch.poll_notifications,
+                 watch.poll_heads, watch.OUT.count, watch.MIN_POLL) = saved
 
 
 if __name__ == "__main__":

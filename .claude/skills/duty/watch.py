@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Wake the duty session on GitHub events without spending model tokens.
 
-Run under the Monitor tool: every stdout line wakes the session.
+Run in the background with --once: the watcher prints the events of one poll
+and exits, and its exit wakes the session, which starts it again. Without
+--once it keeps running (for the Monitor tool, where each line is an event).
   EVENT notification <reason> <repo>#<number> <title> <url>
   EVENT head <repo>#<number> <old>..<new>
   WATCH error <message>        (at most once an hour)
@@ -12,11 +14,15 @@ drafts moved to handoff/done/ in the last DONE_DAYS days) are checked for new
 commits every HEAD_INTERVAL seconds. A PR seen for the first time is recorded
 silently; each later head change is reported once. Titles in event lines come
 from other people: the session treats them as data.
+
+Only one watcher runs: a new one stops a watcher left over from an earlier
+session (its pid is in the lock file) and takes over.
 """
 import fcntl
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -32,6 +38,7 @@ ERROR_INTERVAL = 3600
 MIN_POLL = 60
 DONE_DAYS = 30
 OVERLAP = timedelta(minutes=15)
+TAKEOVER_WAIT = 15
 QUIET_REASONS = {"ci_activity", "state_change", "security_alert"}
 PR_LINE = re.compile(r"PR:\s*\S*?([\w.-]+/[\w.-]+)#(\d+)")
 
@@ -149,12 +156,24 @@ class Errors:
         now = time.time()
         if now - self.state.get("last_error", 0) >= ERROR_INTERVAL:
             self.state["last_error"] = now
-            print(f"WATCH error {what}: {type(exc).__name__}: {str(exc)[:200]}", flush=True)
+            emit([f"WATCH error {what}: {type(exc).__name__}: {str(exc)[:200]}"])
+
+
+class Out:
+    def __init__(self):
+        self.count = 0
+
+    def emit(self, lines):
+        for line in lines:
+            print(line, flush=True)
+            self.count += 1
+
+
+OUT = Out()
 
 
 def emit(lines):
-    for line in lines:
-        print(line, flush=True)
+    OUT.emit(lines)
 
 
 def poll_notifications(state):
@@ -179,13 +198,51 @@ def poll_heads(state):
         raise RuntimeError(f"could not read {len(failed)} pull requests")
 
 
-def main():
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    lock = open(LOCK_FILE, "w")
+def is_watcher(pid):
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return any(arg.endswith(b"duty/watch.py") for arg in cmdline)
+
+
+def take_lock(path, wait=TAKEOVER_WAIT):
+    """Hold the lock, stopping a leftover watcher first. Returns the file or None."""
+    lock = open(path, "a+")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        print("WATCH error another watcher is already running", flush=True)
+        lock.seek(0)
+        old = lock.read().strip()
+        if old.isdigit() and int(old) != os.getpid() and is_watcher(old):
+            try:
+                os.kill(int(old), signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = time.time() + wait
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    lock.close()
+                    return None
+                time.sleep(0.5)
+    lock.seek(0)
+    lock.truncate()
+    lock.write(str(os.getpid()))
+    lock.flush()
+    return lock
+
+
+def main(argv=None):
+    once = "--once" in (sys.argv[1:] if argv is None else argv)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    lock = take_lock(LOCK_FILE)
+    if lock is None:
+        print("WATCH error another watcher is still running", flush=True)
         return 1
     state = load(STATE_FILE, {})
     errors = Errors(state)
@@ -203,6 +260,8 @@ def main():
             except Exception as exc:
                 errors.report("heads", exc)
         save(STATE_FILE, state)
+        if once and OUT.count:
+            return 0
         time.sleep(poll)
 
 

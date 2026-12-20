@@ -16,16 +16,40 @@ export GIT_TERMINAL_PROMPT=0
 export GIT_SSH_COMMAND="ssh -o BatchMode=yes"
 
 LOG="$HOME/.claude/duty/launcher.log"
+# The session asks for a fresh start (once a day, while idle) by creating this
+# file; a long session rereads its whole history on every wake-up.
+FRESH="$HOME/.claude/duty/restart-requested"
 mkdir -p "$(dirname "$LOG")"
 cd "$HOME/dotfiles" || exit 1
+
+launcher=$$
+(
+    while sleep 20; do
+        [ -e "$FRESH" ] || continue
+        # Let the turn that asked for the restart finish.
+        sleep 60
+        mv -f "$FRESH" "$FRESH.done"
+        echo "$(date '+%F %T') fresh start requested" >>"$LOG"
+        pkill -TERM -P "$launcher" -x claude
+    done
+) &
+helper=$!
+trap 'kill $helper 2>/dev/null' EXIT
 
 delay=120
 while :; do
     started=$(date +%s)
+    rm -f "$FRESH"
+    date '+%F %T' >"$HOME/.claude/duty/session-started"
     echo "$(date '+%F %T') start" >>"$LOG"
     claude --model sonnet --permission-mode auto --name duty "/duty"
     ran=$(($(date +%s) - started))
     echo "$(date '+%F %T') exit after ${ran}s" >>"$LOG"
+    if [ -e "$FRESH.done" ]; then
+        rm -f "$FRESH.done"
+        sleep 10
+        continue
+    fi
     # Back off while claude keeps exiting right away (expired login, bad flag).
     if [ "$ran" -lt 300 ]; then
         delay=$((delay * 2))
