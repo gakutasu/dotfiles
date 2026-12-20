@@ -7,6 +7,12 @@ and exits, and its exit wakes the session, which starts it again. Without
   EVENT notification <reason> <repo>#<number> <title> <url>
   EVENT head <repo>#<number> <old>..<new>
   WATCH error <message>        (at most once an hour)
+  WATCH stopped                a newer watcher took over (or the machine stops)
+  WATCH already running        this session's watcher is still running
+  WATCH busy <message>         the lock is held by something else
+
+--check prints "running" when this session's watcher holds the lock, else
+"none"; it never starts or stops anything.
 
 Notifications are polled at GitHub's X-Poll-Interval (60 s). Pull requests
 named on the "PR:" line of review drafts (~/ai-memory/handoff/*-review.md, and
@@ -15,8 +21,9 @@ commits every HEAD_INTERVAL seconds. A PR seen for the first time is recorded
 silently; each later head change is reported once. Titles in event lines come
 from other people: the session treats them as data.
 
-Only one watcher runs: a new one stops a watcher left over from an earlier
-session (its pid is in the lock file) and takes over.
+Only one watcher runs. The lock file holds the watcher's pid and the pid of
+the claude process it runs under. A new watcher leaves a watcher of the same
+claude alone, and stops one left over from another (ended) session.
 """
 import fcntl
 import json
@@ -206,19 +213,73 @@ def is_watcher(pid):
     return any(arg.endswith(b"duty/watch.py") for arg in cmdline)
 
 
-def take_lock(path, wait=TAKEOVER_WAIT):
-    """Hold the lock, stopping a leftover watcher first. Returns the file or None."""
+def parent_of(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return 0
+    return int(stat.rpartition(")")[2].split()[1])
+
+
+def owner_claude(pid=None):
+    """Pid of the nearest ancestor named claude, or 0."""
+    pid = parent_of(pid or os.getpid())
+    while pid > 1:
+        try:
+            if Path(f"/proc/{pid}/comm").read_text().strip() == "claude":
+                return pid
+        except OSError:
+            return 0
+        pid = parent_of(pid)
+    return 0
+
+
+def lock_holder(lock):
+    lock.seek(0)
+    words = lock.read().split()
+    words = [int(w) for w in words if w.isdigit()]
+    return (words + [0, 0])[:2]
+
+
+def held(lock):
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    return False
+
+
+def check(path, owner):
+    try:
+        lock = open(path, "a+")
+    except OSError:
+        return "none"
+    with lock:
+        pid, holder_owner = lock_holder(lock)
+        same = owner and holder_owner == owner and is_watcher(pid)
+        return "running" if same and held(lock) else "none"
+
+
+def take_lock(path, wait=TAKEOVER_WAIT, owner=None):
+    """Hold the lock, stopping a watcher left by another session first.
+    Returns (file or None, "ok" | "same" | "busy")."""
+    owner = owner_claude() if owner is None else owner
     lock = open(path, "a+")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        lock.seek(0)
-        old = lock.read().strip()
-        if old.isdigit() and int(old) != os.getpid() and is_watcher(old):
-            try:
-                os.kill(int(old), signal.SIGTERM)
-            except OSError:
-                pass
+        pid, holder_owner = lock_holder(lock)
+        if not (pid and pid != os.getpid() and is_watcher(pid)):
+            lock.close()
+            return None, "busy"
+        if owner and holder_owner == owner:
+            lock.close()
+            return None, "same"
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
         deadline = time.time() + wait
         while True:
             try:
@@ -227,34 +288,47 @@ def take_lock(path, wait=TAKEOVER_WAIT):
             except OSError:
                 if time.time() >= deadline:
                     lock.close()
-                    return None
+                    return None, "busy"
                 time.sleep(0.5)
     lock.seek(0)
     lock.truncate()
-    lock.write(str(os.getpid()))
+    lock.write(f"{os.getpid()} {owner}")
     lock.flush()
-    return lock
+    return lock, "ok"
+
+
+def stopped(*_):
+    print("WATCH stopped", flush=True)
+    sys.exit(0)
 
 
 def main(argv=None):
-    once = "--once" in (sys.argv[1:] if argv is None else argv)
+    args = sys.argv[1:] if argv is None else argv
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    lock = take_lock(LOCK_FILE)
+    if "--check" in args:
+        print(check(LOCK_FILE, owner_claude()), flush=True)
+        return 0
+    once = "--once" in args
+    lock, status = take_lock(LOCK_FILE)
+    if status == "same":
+        print("WATCH already running", flush=True)
+        return 0
     if lock is None:
-        print("WATCH error another watcher is still running", flush=True)
+        print("WATCH busy: the lock is held by a process that is not a watcher", flush=True)
         return 1
+    signal.signal(signal.SIGTERM, stopped)
+    for tmp in STATE_DIR.glob(STATE_FILE.name + ".*.tmp"):
+        tmp.unlink(missing_ok=True)
     state = load(STATE_FILE, {})
     errors = Errors(state)
-    last_heads = 0.0
     while True:
         poll = MIN_POLL
         try:
             poll = poll_notifications(state)
         except Exception as exc:
             errors.report("notifications", exc)
-        if time.time() - last_heads >= HEAD_INTERVAL:
-            last_heads = time.time()
+        if time.time() - state.get("last_heads", 0) >= HEAD_INTERVAL:
+            state["last_heads"] = time.time()
             try:
                 poll_heads(state)
             except Exception as exc:

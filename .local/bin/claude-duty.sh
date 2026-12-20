@@ -26,11 +26,15 @@ launcher=$$
 (
     while sleep 20; do
         [ -e "$FRESH" ] || continue
-        # Let the turn that asked for the restart finish.
-        sleep 60
-        mv -f "$FRESH" "$FRESH.done"
-        echo "$(date '+%F %T') fresh start requested" >>"$LOG"
-        pkill -TERM -P "$launcher" -x claude
+        # Let the turn that asked for the restart finish. The session removes
+        # the file again when a new turn starts in the meantime.
+        sleep 15
+        mv "$FRESH" "$FRESH.done" 2>/dev/null || continue
+        if pkill -TERM -P "$launcher" -x claude; then
+            echo "$(date '+%F %T') fresh start requested" >>"$LOG"
+        else
+            rm -f "$FRESH.done"
+        fi
     done
 ) &
 helper=$!

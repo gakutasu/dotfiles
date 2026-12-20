@@ -90,44 +90,62 @@ HOLDER = """
 import fcntl, os, sys, time
 lock = open(sys.argv[1], "a+")
 fcntl.flock(lock, fcntl.LOCK_EX)
-lock.seek(0); lock.truncate(); lock.write(str(os.getpid())); lock.flush()
+lock.seek(0); lock.truncate(); lock.write(f"{os.getpid()} {sys.argv[2]}"); lock.flush()
 print("held", flush=True)
 time.sleep(60)
 """
 
 
 class LockTest(unittest.TestCase):
-    def hold(self, tmp, name):
+    def hold(self, tmp, name, owner):
         script = Path(tmp) / name
         script.parent.mkdir(parents=True, exist_ok=True)
         script.write_text(HOLDER)
         lock = Path(tmp) / "watch.lock"
-        proc = subprocess.Popen([sys.executable, str(script), str(lock)], stdout=subprocess.PIPE, text=True)
+        proc = subprocess.Popen([sys.executable, str(script), str(lock), str(owner)],
+                                stdout=subprocess.PIPE, text=True)
         self.addCleanup(proc.kill)
         self.assertEqual(proc.stdout.readline().strip(), "held")
         return proc, lock
 
-    def test_free_lock_records_own_pid(self):
+    def test_free_lock_records_own_pid_and_owner(self):
         with tempfile.TemporaryDirectory() as tmp:
-            lock = watch.take_lock(Path(tmp) / "watch.lock")
-            self.assertIsNotNone(lock)
-            self.assertEqual((Path(tmp) / "watch.lock").read_text(), str(os.getpid()))
+            lock, status = watch.take_lock(Path(tmp) / "watch.lock", owner=4242)
+            self.assertEqual(status, "ok")
+            self.assertEqual((Path(tmp) / "watch.lock").read_text(), f"{os.getpid()} 4242")
             lock.close()
 
-    def test_leftover_watcher_is_stopped_and_replaced(self):
+    def test_watcher_of_an_ended_session_is_stopped_and_replaced(self):
         with tempfile.TemporaryDirectory() as tmp:
-            proc, lock = self.hold(tmp, "duty/watch.py")
-            held = watch.take_lock(lock, wait=5)
-            self.assertIsNotNone(held)
+            proc, lock = self.hold(tmp, "duty/watch.py", owner=1111)
+            held, status = watch.take_lock(lock, wait=5, owner=4242)
+            self.assertEqual(status, "ok")
             self.assertIsNotNone(proc.wait(timeout=5))
-            self.assertEqual(lock.read_text(), str(os.getpid()))
+            self.assertEqual(lock.read_text(), f"{os.getpid()} 4242")
             held.close()
+
+    def test_watcher_of_the_same_session_is_left_running(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, lock = self.hold(tmp, "duty/watch.py", owner=4242)
+            self.assertEqual(watch.take_lock(lock, wait=1, owner=4242), (None, "same"))
+            self.assertIsNone(proc.poll())
+            self.assertEqual(watch.check(lock, 4242), "running")
+            self.assertEqual(watch.check(lock, 1111), "none")
 
     def test_other_process_holding_the_lock_is_left_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
-            proc, lock = self.hold(tmp, "other.py")
-            self.assertIsNone(watch.take_lock(lock, wait=1))
+            proc, lock = self.hold(tmp, "other.py", owner=4242)
+            self.assertEqual(watch.take_lock(lock, wait=1, owner=4242), (None, "busy"))
             self.assertIsNone(proc.poll())
+
+    def test_check_without_a_watcher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(watch.check(Path(tmp) / "watch.lock", 4242), "none")
+
+    def test_owner_is_an_ancestor_named_claude_or_zero(self):
+        owner = watch.owner_claude()
+        if owner:
+            self.assertEqual(Path(f"/proc/{owner}/comm").read_text().strip(), "claude")
 
 
 class OnceTest(unittest.TestCase):
