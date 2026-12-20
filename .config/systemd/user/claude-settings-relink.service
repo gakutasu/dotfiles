@@ -1,5 +1,8 @@
 [Unit]
 Description=Restore ~/.claude/settings.json symlink to dotfiles
+# The path unit fires on every write in ~/.claude (Claude Code writes there
+# constantly), so the default start limit (5 in 10 s) stops it within minutes.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

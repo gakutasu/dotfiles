@@ -1,5 +1,8 @@
 [Unit]
 Description=Patch vscode-pets defaults (starting pets and settings)
+# Extension updates write many entries in a burst; without this the default
+# start limit (5 in 10 s) stops the path unit.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
