@@ -9,6 +9,11 @@
 # NAME: [a-z0-9-]+, used for the systemd unit (claude-worker-NAME) and the log.
 # The worker's final message goes to ~/.claude/away/workers/NAME.out, stderr to
 # NAME.err, and NAME.done holds the exit code when it ends.
+#
+# The script waits until the worker ends. Start it from Claude Code as a
+# background Bash task (run_in_background, description "worker: NAME"): the task
+# shows in the /tasks agent map while the worker runs, and its end notifies the
+# session. Killing the script leaves the worker running.
 set -eu
 
 name=${1:?name}
@@ -29,7 +34,7 @@ cp "$prompt" "$dir/$name.prompt"
 
 # BASH_GUARD_NIGHT=locked keeps the worker in away mode for good: it cannot
 # push, post or switch the guard off. No Slack, mail or Drive tools.
-exec systemd-run --user --collect --unit="claude-worker-$name" \
+systemd-run --user --collect --wait --quiet --unit="claude-worker-$name" \
     -p MemoryMax="$memory" -p MemorySwapMax=0 \
     --working-directory="$workdir" \
     --setenv=BASH_GUARD_NIGHT=locked \
@@ -38,4 +43,6 @@ exec systemd-run --user --collect --unit="claude-worker-$name" \
     --setenv=LANG="${LANG:-C.UTF-8}" \
     --setenv=PATH="$HOME/.local/bin:$PATH" \
     /bin/sh -c 'claude -p --model opus --permission-mode auto --name "worker-$0" <"$1" >"$2.out" 2>"$2.err"; echo $? >"$2.done"' \
-    "$name" "$dir/$name.prompt" "$dir/$name"
+    "$name" "$dir/$name.prompt" "$dir/$name" || echo "systemd-run failed: $?"
+echo "worker $name ended: exit $(cat "$dir/$name.done" 2>/dev/null || echo unknown)"
+echo "report: $dir/$name.out"

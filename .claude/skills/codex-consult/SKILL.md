@@ -27,17 +27,15 @@ description: Claude Code が方針・設計の判断、取り消しにくい操�
 ### 手順
 
 1. 依頼文を Write ツールで `<scratchpad>/codex/prompts/<topic>-<段階>.md` に書く（シェルの heredoc は使わない）
-2. 中継サブエージェント `codex-relay` を Agent ツールで起動する
+2. `run.py` を Bash で `run_in_background: true` で実行する。中継のサブエージェントは使わない（理由: バックグラウンドの Bash も agent map（`/tasks`）に出る。サブエージェントを挟むとトークンを使うだけ。2026-12-21）
    - `description`: `Codex: <トピック> <段階>`（例: `Codex: ドーナツ順位 初回`、`Codex: PR#12 議論`）。agent map にこの名前が表示される
-   - prompt: コマンドだけを書く
    - 初回: `python3 -I ~/.claude/skills/codex-consult/run.py new --root <scratchpad>/codex --topic <ASCII のスラッグ> --tier <tier> --cwd <対象リポジトリ。なければ scratchpad> --prompt-file <依頼文>`
    - 2回目以降: `python3 -I ~/.claude/skills/codex-consult/run.py resume --consult <初回の consult> --prompt-file <依頼文> [--tier <tier>]`
    - `--tier` の代わりに `--model <model> --effort <effort>` も使える（「モデルと effort」を参照）
-3. 中継役は結果の JSON だけを返す。Codex の回答は、JSON の `answer_file` を Claude が直接読む（中継役の要約に頼らない）
+3. 完了通知を待つ。待つ間はほかの作業を進めてよい。通知が来たら、タスクの出力ファイルから結果の JSON を読み、JSON の `answer_file` を直接読む
 4. `status` が `ok` でなければ「失敗時」に従う
 
 補足:
-- 中継役が使えない場合（サブエージェントとして動いていて Agent ツールがない場合など）: `run.py` を Bash で `run_in_background: true` で実行し、完了通知を待ってから結果を読む
 - 経過を後から見る場合: consult ディレクトリの各ラウンドの prompt.md と answer.md を読む（細かい経過は events.jsonl）
 
 ### run.py が強制すること
