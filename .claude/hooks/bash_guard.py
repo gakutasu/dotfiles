@@ -74,7 +74,8 @@ GIT_TREE_WRITE = {
 }  # fmt: skip
 # claude options that would start a child session without these hooks.
 CLAUDE_INFO = {"--version", "-v", "--help", "-h"}
-MCP_ALLOW_PREFIXES = ("mcp__claude-artifacts__",)
+# solidcraft: local CAD, nothing leaves the machine (allowed 2026-12-21).
+MCP_ALLOW_PREFIXES = ("mcp__claude-artifacts__", "mcp__solidcraft__")
 MCP_READ_VERBS = ("read", "search", "list", "get", "fetch", "find", "describe", "query")
 
 REMOTE_FS = ("fuse.sshfs", "nfs", "nfs4", "cifs", "smb3", "fuse.rclone")

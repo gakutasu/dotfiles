@@ -479,7 +479,7 @@ class ConfigTest(Case):
 
 
 class McpTest(unittest.TestCase):
-    def test_only_reads_and_the_task_board_pass_at_night(self):
+    def test_only_reads_the_task_board_and_solidcraft_pass_at_night(self):
         for tool in (
             "mcp__claude-artifacts__db_write",
             "mcp__claude-artifacts__publish_version",
@@ -490,6 +490,8 @@ class McpTest(unittest.TestCase):
             "mcp__claude-code-remote__list_events",
             "mcp__claude-vscode__getDiagnostics",
             "mcp__solidcraft__find_commands",
+            "mcp__solidcraft__call_command",
+            "mcp__solidcraft__run_script",
             "mcp__x__describe_type",
             "mcp__x__fetch",
         ):
@@ -500,7 +502,6 @@ class McpTest(unittest.TestCase):
             "mcp__claude_ai_Gmail__create_draft",
             "mcp__claude_ai_Google_Drive__share_file",
             "mcp__claude_ai_Google_Calendar__create_event",
-            "mcp__solidcraft__call_command",
             "mcp__x__update",
         ):
             self.assertTrue(guard.night_mcp(tool), tool)
