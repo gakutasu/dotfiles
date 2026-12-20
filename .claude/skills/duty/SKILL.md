@@ -31,7 +31,7 @@ description: 開発 PC に常駐する当番セッションの手順。GitHub �
 `/duty` で 1 回だけ行う。引数に「試運転」がある時は、2 の 5（サブエージェント）を行わず、何を始めるはずだったかを記録に書く。
 
 1. Bash で `: bash_guard status` を単独で実行する。フックが拒否し、理由に `permission mode` と `cwd` が出る。拒否されない時、`permission mode` が `auto` でない時、`cwd` が `robot side` の時は、タスクボードに「当番を始められない」というタスクを理由と一緒に足して終わる。`gh auth status` が失敗する時も同じ（開発 PC の再起動の後、キーリングが開くまで `gh` が使えないことがある）。この時は PushNotification でも知らせる
-2. `: bash_guard night-on` を単独で実行し、`night mode: on` を確かめる（away スキルの 4 と同じ。以後、push と書き込む gh などをフックが拒否する。当番の clone からの自分のブランチの push だけは通す）
+2. `: bash_guard away-on` を単独で実行し、`away mode: on` を確かめる（away スキルの 4 と同じ。以後、push と書き込む gh などをフックが拒否する。当番の clone からの自分のブランチの push だけは通す）
 3. 運用メモを読む。無ければ、`rules/handoff.md` の書式で作り、既定のパラメータを「パラメータ」の節に書く。日時とマシン名は `date '+%Y-%m-%d %H:%M'` と `hostname` で出す（`updated:` と見出しの両方に入れる）
 4. CronList で予約を確かめ、無いものを CronCreate で作る（`ToolSearch` で `select:CronCreate,CronList,CronDelete`）。`recurring: true`
    - 見回り: `prompt` は「当番の見回り。duty スキルの 2 を行う。Claude が自分で予約したもの」

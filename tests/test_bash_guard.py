@@ -510,19 +510,19 @@ class FlagTest(Unlocked):
     def test_control_switches_one_session(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertFalse(guard.night_mode("s1", d))
-            self.assertIn("night mode: on", guard.control("night-on", {"session_id": "s1"}, d))
+            self.assertIn("away mode: on", guard.control("night-on", {"session_id": "s1"}, d))
             self.assertTrue(guard.night_mode("s1", d))
             self.assertFalse(guard.night_mode("s2", d))
-            self.assertIn("night mode: on", guard.control("status", {"session_id": "s1", "permission_mode": "auto"}, d))
+            self.assertIn("away mode: on", guard.control("status", {"session_id": "s1", "permission_mode": "auto"}, d))
             self.assertIn("permission mode: auto", guard.control("status", {"session_id": "s1", "permission_mode": "auto"}, d))
-            self.assertIn("night mode: off", guard.control("night-off", {"session_id": "s1"}, d))
+            self.assertIn("away mode: off", guard.control("night-off", {"session_id": "s1"}, d))
             self.assertFalse(guard.night_mode("s1", d))
 
     def test_subagent_cannot_switch_off(self):
         with tempfile.TemporaryDirectory() as d:
             guard.control("night-on", {"session_id": "s1"}, d)
             answer = guard.control("night-off", {"session_id": "s1", "agent_id": "a"}, d)
-            self.assertIn("night mode: on", answer)
+            self.assertIn("away mode: on", answer)
             self.assertIn("サブエージェント", answer)
 
     def test_locked_session_stays_in_night_mode(self):
@@ -532,17 +532,17 @@ class FlagTest(Unlocked):
             self.assertFalse(guard.night_mode("s1", d, env={"BASH_GUARD_NIGHT": "1"}))
             answer = guard.control("night-off", {"session_id": "s1"}, d, env=env)
             self.assertIn("固定", answer)
-            self.assertIn("night mode: on (locked)", answer)
+            self.assertIn("away mode: on (locked)", answer)
             guard.control("night-on", {"session_id": "s1"}, d, env=env)
-            self.assertIn("night mode: on (locked)", guard.control("night-off", {"session_id": "s1"}, d, env=env))
+            self.assertIn("away mode: on (locked)", guard.control("night-off", {"session_id": "s1"}, d, env=env))
             self.assertTrue(guard.night_mode("s1", d, env=env))
             self.assertTrue(guard.night_mode("s1", d, env={}))
-            self.assertIn("night mode: on (locked)", guard.control("status", {"session_id": "s1"}, d, env=env))
+            self.assertIn("away mode: on (locked)", guard.control("status", {"session_id": "s1"}, d, env=env))
 
     def test_failed_switch_is_reported(self):
         answer = guard.control("night-on", {"session_id": "s1"}, "/proc/1/nope")
         self.assertIn("失敗", answer)
-        self.assertIn("night mode: off", answer)
+        self.assertIn("away mode: off", answer)
 
     def test_flag_lapses_after_a_day_without_use(self):
         with tempfile.TemporaryDirectory() as d:
@@ -586,13 +586,15 @@ class MainTest(Unlocked):
 
     def test_control_command_round_trip(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(guard, "STATE_DIR", d):
-            self.assertIn("night mode: on", self.bash(": bash_guard night-on")[1])
+            self.assertIn("away mode: on", self.bash(": bash_guard night-on")[1])
             self.assertIn("deny", self.bash("git push")[1])
             self.assertIn("deny", self.call("Monitor", {"command": "git push"})[1])
             self.assertEqual(self.bash("git push", session="other"), (0, ""))
             self.assertIn("deny", self.call("Edit", {"file_path": "~/x_robot/a"})[1])
-            self.assertIn("night mode: on", self.bash(": bash_guard night-off", agent_id="a")[1])
-            self.assertIn("night mode: off", self.bash(": bash_guard night-off")[1])
+            self.assertIn("away mode: on", self.bash(": bash_guard night-off", agent_id="a")[1])
+            self.assertIn("away mode: off", self.bash(": bash_guard night-off")[1])
+            self.assertIn("away mode: on", self.bash(": bash_guard away-on")[1])
+            self.assertIn("away mode: off", self.bash(": bash_guard away-off")[1])
             self.assertEqual(self.bash("git push"), (0, ""))
 
     def test_sloppy_control_command_is_refused_not_ignored(self):
@@ -617,7 +619,7 @@ class MainTest(Unlocked):
             self.assertIn("deny", self.bash("git push")[1])
             answer = json.loads(self.bash(": bash_guard night-off")[1])["hookSpecificOutput"]["permissionDecisionReason"]
             self.assertIn("固定", answer)
-            self.assertIn("night mode: on (locked)", answer)
+            self.assertIn("away mode: on (locked)", answer)
             self.assertIn("deny", self.bash("git push")[1])
             self.assertIn("deny", self.call("Write", {"file_path": "~/.claude/settings.json", "content": "{}"})[1])
 

@@ -6,8 +6,8 @@ Always:
         mount (sshfs and the like), or under a robot mount point (~/*_robot,
         mounted or not); and every way to make a git worktree
 
-In night mode, which a session turns on for itself when it is left to work
-unattended (see the night skill), also:
+In away mode, which a session turns on for itself when it is left to work
+unattended (see the away skill; the mode was called night mode before), also:
   deny  `git push`, gh commands that write, nested `claude`, remote agents,
         curl / wget / httpie requests that
         are not GET or HEAD, ssh / scp / rsync to any host not listed in
@@ -17,11 +17,11 @@ unattended (see the night skill), also:
         cannot parse
 
 Night mode is switched by a no-op command that this hook intercepts:
-  : bash_guard night-on | night-off | status
+  : bash_guard away-on | away-off | status   (night-on / night-off still work)
 The command is always denied; the reason carries the answer. A session whose
 `: bash_guard status` runs instead of being denied does not have the hook.
 A session started with BASH_GUARD_NIGHT=locked in its environment (the duty
-session) is in night mode for good: night-off is refused.
+session) is in away mode for good: away-off is refused.
 
 CLAUDE.md states the same rules in prose. This hook is the part that does not
 depend on the model following them, which matters when nobody is watching.
@@ -46,7 +46,7 @@ NIGHT_MAX_IDLE = 24 * 3600
 # coarse check runs, so the hook stays inside its timeout.
 MAX_PARSE = 100_000
 NIGHT_SSH_ALLOW = {"gakutasu-sb", "localhost", "127.0.0.1", "github.com"}
-CONTROL = re.compile(r"^\s*:\s+bash_guard\s+(night-on|night-off|status)\s*$")
+CONTROL = re.compile(r"^\s*:\s+bash_guard\s+(away-on|away-off|night-on|night-off|status)\s*$")
 LOCK_ENV = "BASH_GUARD_NIGHT"
 # Claude's own configuration, which an unattended session must not change.
 # Skill texts and rules are left out on purpose: the duty session tunes its own.
@@ -175,7 +175,7 @@ COARSE_BUILD = re.compile(r"(?<![\w./-])(colcon\s+build|catkin\s+build|catkin_ma
 REMOTE_PATH = re.compile(r"^(?:[^/:@\s]+@)?([^/:\s]+):")
 
 READ_HINT = "読むだけのコマンド（ls、cat、grep、git status など）は通る"
-NO_CONFIG = "夜間モードでは Claude Code の設定（フック、settings.json、CLAUDE.md、当番の起動と unit、当番のスクリプトと保留レビューの記録）を書き換えない。変えたい時は報告の「ユーザーが決めること」に書く"
+NO_CONFIG = "離席モードでは Claude Code の設定（フック、settings.json、CLAUDE.md、当番の起動と unit、当番のスクリプトと保留レビューの記録）を書き換えない。変えたい時は報告の「ユーザーが決めること」に書く"
 NO_WORKTREE = "git worktree は使わない（CLAUDE.md）。必要なら、作る前にユーザーに聞く"
 
 
@@ -576,10 +576,10 @@ def robot_touch(program, args, words, cwd, home, mounts):
         return None
     for target in write_targets(words):
         if robot_side(resolve(target, cwd, home), home, mounts):
-            return "夜間モードでは実機側のファイルを書き換えない: %s" % target
+            return "離席モードでは実機側のファイルを書き換えない: %s" % target
     if reads_only(program, args):
         return None
-    return "夜間モードでは、実機側 (%s) で書き換えうるコマンドを実行しない。%s: %s" % (
+    return "離席モードでは、実機側 (%s) で書き換えうるコマンドを実行しない。%s: %s" % (
         touched,
         READ_HINT,
         " ".join(words)[:120],
@@ -730,7 +730,7 @@ def inspect(text, cwd, home, mounts, night=False, remote=None, depth=0):
             continue
         words, wrappers = strip_prefix(raw)
         if night and ("sudo" in wrappers or "pkexec" in wrappers):
-            yield "夜間モードでは root 権限のコマンドを実行しない: %s" % " ".join(raw)[:120]
+            yield "離席モードでは root 権限のコマンドを実行しない: %s" % " ".join(raw)[:120]
         if not words:
             continue
         program, args = os.path.basename(words[0]), words[1:]
@@ -750,14 +750,14 @@ def inspect(text, cwd, home, mounts, night=False, remote=None, depth=0):
                 continue
             host, command = ssh_target(args)
             if night and host not in NIGHT_SSH_ALLOW:
-                yield "夜間モードでは %s に ssh しない（通すのは %s だけ）" % (host, ", ".join(sorted(NIGHT_SSH_ALLOW)))
+                yield "離席モードでは %s に ssh しない（通すのは %s だけ）" % (host, ", ".join(sorted(NIGHT_SSH_ALLOW)))
             if command:
                 yield from inspect(command, walk.cwd, home, mounts, night, "ssh 先", depth + 1)
         elif program in ("scp", "rsync", "sftp"):
             hosts = {m.group(1) for m in map(REMOTE_PATH.match, args) if m}
             blocked = sorted(hosts - NIGHT_SSH_ALLOW)
             if night and blocked:
-                yield "夜間モードでは %s へ %s しない" % (", ".join(blocked), program)
+                yield "離席モードでは %s へ %s しない" % (", ".join(blocked), program)
         elif program in ("docker", "podman") and remote:
             command = container_command(args)
             if command:
@@ -779,7 +779,7 @@ def inspect(text, cwd, home, mounts, night=False, remote=None, depth=0):
                 yield NO_WORKTREE
             elif night and rest[:1] == ["push"] and (remote or not duty_push(raw, args, walk.cwd, home)):
                 yield (
-                    "夜間モードでは git push しない（当番だけは、自分の clone %s から "
+                    "離席モードでは git push しない（当番だけは、自分の clone %s から "
                     "`git push -u origin <fix/ などの接頭辞>/<名前>` で自分のブランチを push できる）。"
                     "報告の「ユーザーが決めること」に書く: %s" % (DUTY_REPOS, " ".join(words)[:120])
                 )
@@ -787,17 +787,17 @@ def inspect(text, cwd, home, mounts, night=False, remote=None, depth=0):
             writes = {"curl": curl_writes, "wget": wget_writes}.get(program, httpie_writes)
             if night and writes(args):
                 hint = "メソッドを `%s GET <URL>` と明示すれば通る。" % program if program in HTTPIE else ""
-                yield "夜間モードでは %s で外へ書き込まない（GET と HEAD は通る）。%s報告の「ユーザーが決めること」に書く: %s" % (
+                yield "離席モードでは %s で外へ書き込まない（GET と HEAD は通る）。%s報告の「ユーザーが決めること」に書く: %s" % (
                     program,
                     hint,
                     " ".join(words)[:120],
                 )
         elif program == "claude":
             if night and not (args and set(args) <= CLAUDE_INFO):
-                yield "夜間モードでは claude を入れ子で起動しない（子のセッションは夜間モードにならない）: %s" % " ".join(words)[:120]
+                yield "離席モードでは claude を入れ子で起動しない（子のセッションは離席モードにならない）: %s" % " ".join(words)[:120]
         elif program == "gh":
             if night and gh_writes(args):
-                yield "夜間モードでは書き込む gh コマンドを実行しない。報告の「ユーザーが決めること」に書く: gh %s" % " ".join(
+                yield "離席モードでは書き込む gh コマンドを実行しない。報告の「ユーザーが決めること」に書く: gh %s" % " ".join(
                     args[:3]
                 )
 
@@ -815,7 +815,7 @@ def coarse(text, cwd, home, mounts, night=False):
     if COARSE_BUILD.search(text) and (WORD_SSH.search(text) or "_robot" in text or robot_side(cwd, home, mounts)):
         yield "ビルドは実機側では実行しない（コマンドを解析できなかったので、文字列で判定した）"
     if night:
-        yield "夜間モードでは、解析できないコマンドを実行しない。引用符の対応を直すか、短く分けて書き直す"
+        yield "離席モードでは、解析できないコマンドを実行しない。引用符の対応を直すか、短く分けて書き直す"
 
 
 def decide(command, cwd, home=None, mounts=None, night=False):
@@ -843,7 +843,7 @@ def decide_edit(path, cwd, home=None, mounts=None, night=False):
     full = resolve(path, cwd, home)
     why = robot_side(full, home, mounts)
     if why:
-        return "夜間モードでは実機側のファイルを書き換えない。%s: %s" % (why, path)
+        return "離席モードでは実機側のファイルを書き換えない。%s: %s" % (why, path)
     if config_file(full, home, mounts):
         return "%s: %s" % (NO_CONFIG, path)
     return None
@@ -856,7 +856,7 @@ def night_mcp(tool):
     name = tool.rsplit("__", 1)[-1]
     if name.lower().startswith(MCP_READ_VERBS):
         return None
-    return "夜間モードでは、読むだけの MCP ツール（名前が %s で始まるもの）とタスクボード以外を使わない: %s" % (
+    return "離席モードでは、読むだけの MCP ツール（名前が %s で始まるもの）とタスクボード以外を使わない: %s" % (
         " / ".join(MCP_READ_VERBS),
         tool,
     )
@@ -872,7 +872,7 @@ def night_locked(env=None):
 
 
 def night_mode(session_id, state_dir=None, now=None, touch=False, env=None):
-    """Whether night mode is on. It lapses after a day without a tool call."""
+    """Whether away mode is on. It lapses after a day without a tool call."""
     if night_locked(env):
         return True
     path = flag_path(session_id, state_dir)
@@ -886,19 +886,19 @@ def night_mode(session_id, state_dir=None, now=None, touch=False, env=None):
 
 
 def control(action, data, state_dir=None, env=None):
-    """Switch or report night mode. Returns the text to hand back."""
+    """Switch or report away mode. Returns the text to hand back."""
     session_id = data.get("session_id") or ""
     path = flag_path(session_id, state_dir)
     locked = night_locked(env)
     note = ""
     try:
-        if action == "night-on":
+        if action in ("away-on", "night-on"):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8") as f:
                 f.write(str(int(time.time())))
-        elif action == "night-off":
+        elif action in ("away-off", "night-off"):
             if locked:
-                note = "このセッションは夜間モードに固定されている（%s=locked）。切れない。" % LOCK_ENV
+                note = "このセッションは離席モードに固定されている（%s=locked）。切れない。" % LOCK_ENV
             elif data.get("agent_id"):
                 note = "サブエージェントからは切れない。"
             elif os.path.exists(path):
@@ -907,7 +907,7 @@ def control(action, data, state_dir=None, env=None):
         note = "切り替えに失敗した: %s。" % error
     cwd = data.get("cwd") or os.getcwd()
     side = "robot side" if robot_side(cwd, os.path.expanduser("~"), read_mounts()) else "local"
-    return "制御コマンドを受け取った（実行はしない）。%snight mode: %s, permission mode: %s, cwd: %s" % (
+    return "制御コマンドを受け取った（実行はしない）。%saway mode: %s, permission mode: %s, cwd: %s" % (
         note,
         ("on (locked)" if locked else "on") if night_mode(session_id, state_dir, env=env) else "off",
         data.get("permission_mode") or "unknown",
@@ -949,7 +949,7 @@ def reason_for(data):
         return night_mcp(tool) if night_mode(session_id, touch=True) else None
     if tool in ("Agent", "Task") and tool_input.get("isolation") == "remote":
         if night_mode(session_id, touch=True):
-            return "夜間モードではクラウドのエージェント（isolation: remote）を起動しない。このフックが効かない"
+            return "離席モードではクラウドのエージェント（isolation: remote）を起動しない。このフックが効かない"
         return None
     if tool == "EnterWorktree" or (tool in ("Agent", "Task") and tool_input.get("isolation") == "worktree"):
         return NO_WORKTREE
