@@ -46,6 +46,7 @@ MIN_POLL = 60
 DONE_DAYS = 30
 OVERLAP = timedelta(minutes=15)
 TAKEOVER_WAIT = 15
+SELF = os.path.realpath(__file__)
 QUIET_REASONS = {"ci_activity", "state_change", "security_alert"}
 PR_LINE = re.compile(r"PR:\s*\S*?([\w.-]+/[\w.-]+)#(\d+)")
 
@@ -206,11 +207,36 @@ def poll_heads(state):
 
 
 def is_watcher(pid):
+    """True when the process runs this very script (paths resolved from its cwd)."""
     try:
         cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        cwd = os.readlink(f"/proc/{pid}/cwd")
     except OSError:
         return False
-    return any(arg.endswith(b"duty/watch.py") for arg in cmdline)
+    for arg in cmdline[1:]:
+        if arg.endswith(b"watch.py"):
+            path = os.path.join(cwd, os.fsdecode(arg))
+            if os.path.realpath(path) == SELF:
+                return True
+    return False
+
+
+def stop_watcher(pid):
+    """Send SIGTERM only if pid still runs this script; a pidfd pins the process
+    so a reused pid cannot receive the signal."""
+    try:
+        fd = os.pidfd_open(pid)
+    except (AttributeError, OSError):
+        return False
+    try:
+        if not is_watcher(pid):
+            return False
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def parent_of(pid):
@@ -276,10 +302,7 @@ def take_lock(path, wait=TAKEOVER_WAIT, owner=None):
         if owner and holder_owner == owner:
             lock.close()
             return None, "same"
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
+        stop_watcher(pid)
         deadline = time.time() + wait
         while True:
             try:
@@ -321,6 +344,11 @@ def main(argv=None):
         tmp.unlink(missing_ok=True)
     state = load(STATE_FILE, {})
     errors = Errors(state)
+    # A watcher started right after another one exited still keeps GitHub's
+    # poll interval.
+    wait = state.get("next_poll", 0) - time.time()
+    if wait > 0:
+        time.sleep(min(wait, 300))
     while True:
         poll = MIN_POLL
         try:
@@ -333,6 +361,7 @@ def main(argv=None):
                 poll_heads(state)
             except Exception as exc:
                 errors.report("heads", exc)
+        state["next_poll"] = time.time() + poll
         save(STATE_FILE, state)
         if once and OUT.count:
             return 0

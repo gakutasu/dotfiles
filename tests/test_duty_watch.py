@@ -102,6 +102,10 @@ class LockTest(unittest.TestCase):
         script.parent.mkdir(parents=True, exist_ok=True)
         script.write_text(HOLDER)
         lock = Path(tmp) / "watch.lock"
+        if name.endswith("watch.py"):
+            saved = watch.SELF
+            watch.SELF = os.path.realpath(script)
+            self.addCleanup(setattr, watch, "SELF", saved)
         proc = subprocess.Popen([sys.executable, str(script), str(lock), str(owner)],
                                 stdout=subprocess.PIPE, text=True)
         self.addCleanup(proc.kill)
@@ -138,6 +142,27 @@ class LockTest(unittest.TestCase):
             self.assertEqual(watch.take_lock(lock, wait=1, owner=4242), (None, "busy"))
             self.assertIsNone(proc.poll())
 
+    def test_unrelated_process_with_a_similar_path_is_not_a_watcher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, lock = self.hold(tmp, "notduty/watch.py", owner=1111)
+            watch.SELF = os.path.realpath(Path(tmp) / "duty" / "watch.py")
+            self.assertFalse(watch.is_watcher(proc.pid))
+            self.assertEqual(watch.take_lock(lock, wait=1, owner=4242), (None, "busy"))
+            self.assertIsNone(proc.poll())
+
+    def test_relative_script_path_is_resolved_from_its_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "duty" / "watch.py"
+            script.parent.mkdir()
+            script.write_text("import time; time.sleep(60)")
+            proc = subprocess.Popen([sys.executable, "watch.py"], cwd=script.parent)
+            self.addCleanup(proc.kill)
+            time.sleep(0.3)
+            saved = watch.SELF
+            watch.SELF = os.path.realpath(script)
+            self.addCleanup(setattr, watch, "SELF", saved)
+            self.assertTrue(watch.is_watcher(proc.pid))
+
     def test_check_without_a_watcher(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(watch.check(Path(tmp) / "watch.lock", 4242), "none")
@@ -171,7 +196,7 @@ class OnceTest(unittest.TestCase):
             try:
                 self.assertEqual(watch.main(["--once"]), 0)
                 self.assertEqual(len(calls), 2)
-                self.assertTrue(watch.STATE_FILE.exists())
+                self.assertIn("next_poll", watch.load(watch.STATE_FILE, {}))
             finally:
                 (watch.STATE_DIR, watch.STATE_FILE, watch.LOCK_FILE, watch.poll_notifications,
                  watch.poll_heads, watch.OUT.count, watch.MIN_POLL) = saved
