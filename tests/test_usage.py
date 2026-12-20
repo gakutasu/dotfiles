@@ -158,24 +158,73 @@ class PolicyTest(unittest.TestCase):
 
 
 class WorkersTest(unittest.TestCase):
-    def test_formula(self):
-        # 5h 26% -> 2; weekly 46% with 3 days left -> floor(34 / 3 / 1.5) = 7; min -> 2
-        self.assertEqual(usage.max_workers(claude(), NOW), 2)
-        self.assertEqual(usage.max_workers(claude(session=0, weekly=0), NOW), 4)
-        self.assertEqual(usage.max_workers(claude(session=10, weekly=69), NOW), 2)
-        self.assertEqual(usage.max_workers(claude(session=10, weekly=76), NOW), 0)
-        self.assertEqual(usage.max_workers(claude(session=55, weekly=10), NOW), 0)
-        self.assertEqual(usage.max_workers(claude(session=95, weekly=95), NOW), 0)
+    # claude(): 5h 26% resetting in 1 h, weekly 46% resetting in 3 days; local(0, 22) is off-hours (cap 85)
+    def test_default_rate(self):
+        w = usage.workers(claude(), NOW, local(0, 22), **CAPS)
+        # (85 - 26) / (9 * 1) = 6.6 -> capped at 4
+        self.assertEqual(w["max_workers"], 4)
+        self.assertEqual(w["rate_source"], "default")
+        c = claude(session=60)
+        c["session"]["resets_at"] = NOW + 3 * 3600
+        # (85 - 60) / (9 * 3) = 0.93 -> 0
+        self.assertEqual(usage.workers(c, NOW, local(0, 22), **CAPS)["max_workers"], 0)
+
+    def test_daytime_cap(self):
+        c = claude(session=26)
+        c["session"]["resets_at"] = NOW + 2 * 3600
+        # (50 - 26) / (9 * 2) = 1.33 -> 1
+        self.assertEqual(usage.workers(c, NOW, local(0, 10), **CAPS)["max_workers"], 1)
+
+    def test_measured_rate_per_running_agent(self):
+        c = claude(session=40)
+        c["session"]["resets_at"] = NOW + 2 * 3600
+        r = NOW + 2 * 3600
+        hist = [{"t": NOW - 1800, "s": 30, "s_reset": r, "w": 46, "w_reset": c["weekly_all"]["resets_at"]},
+                {"t": NOW, "s": 40, "s_reset": r, "w": 46, "w_reset": c["weekly_all"]["resets_at"]}]
+        # 20 pt/h over 2 running agents -> 10 per agent; (85 - 40) / (10 * 2) = 2.25 -> 2
+        w = usage.workers(c, NOW, local(0, 22), running=2, history=hist, **CAPS)
+        self.assertEqual(w["rate_source"], "measured")
+        self.assertEqual(w["per_agent_rate"], 10.0)
+        self.assertEqual(w["max_workers"], 2)
+
+    def test_rate_ignores_the_previous_5h_window(self):
+        hist = [{"t": NOW - 1800, "s": 90, "s_reset": NOW - 60},
+                {"t": NOW - 900, "s": 1, "s_reset": NOW + 5 * 3600},
+                {"t": NOW, "s": 3, "s_reset": NOW + 5 * 3600}]
+        self.assertAlmostEqual(usage.burn_rate(hist, NOW), 8.0)
+        self.assertIsNone(usage.burn_rate(hist[:2], NOW))
+
+    def test_weekly_daily_budget(self):
+        c = claude(session=10, weekly=70)
+        wr = c["weekly_all"]["resets_at"]
+        start = usage.day_start(NOW)
+        hist = [{"t": start + 60, "s": 0, "s_reset": None, "w": 67, "w_reset": wr},
+                {"t": NOW, "s": 10, "s_reset": None, "w": 70, "w_reset": wr}]
+        # budget = (80 - 67) / (3 to 4 days left at the day's first sample) = 3.25..4.33 pt
+        w = usage.workers(c, NOW, local(0, 22), running=0, history=hist, **CAPS)
+        self.assertEqual(w["weekly_spent_today"], 3)
+        self.assertEqual(w["max_workers"], 4)
+        hist[-1]["w"] = 72
+        w = usage.workers(claude(session=10, weekly=72), NOW, local(0, 22), history=hist, **CAPS)
+        self.assertEqual(w["weekly_spent_today"], 5)
+        self.assertEqual(w["max_workers"], 0)
+        self.assertEqual(usage.workers(claude(weekly=80), NOW, local(0, 22), **CAPS)["max_workers"], 0)
 
     def test_unknown(self):
-        self.assertIsNone(usage.max_workers(None, NOW))
-        c = claude()
-        del c["weekly_all"]
-        self.assertIsNone(usage.max_workers(c, NOW))
+        self.assertIsNone(usage.workers(None, NOW, local(0, 10))["max_workers"])
+
+    def test_history_roundtrip(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "h.jsonl")
+            usage.append_history(claude(), NOW - 9 * 86400, path)
+            usage.append_history(claude(), NOW, path)
+            rows = usage.load_history(path)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["s"], 26)
 
     def test_in_build(self):
-        data = usage.build(claude(), None, NOW, local(0, 10), CAPS)
-        self.assertEqual(data["policy"]["max_workers"], 2)
+        data = usage.build(claude(), None, NOW, local(0, 22), CAPS)
+        self.assertEqual(data["policy"]["max_workers"], 4)
 
 
 class BuildTest(unittest.TestCase):

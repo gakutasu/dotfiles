@@ -32,11 +32,15 @@ DAY_CAP = 50
 NIGHT_CAP = 85
 WEEKLY_CAP = 80
 DAY_HOURS = (9, 19)
-# Parallel away-mode workers: min(MAX, by 5h headroom, by weekly headroom per day left).
+HISTORY = os.path.expanduser("~/.cache/claude-statusline/usage-history.jsonl")
+HISTORY_KEEP = 8 * 86400
+# Away-mode parallelism. Start no more agents than keep the 5h window under its cap
+# until it resets, at the measured burn per agent; the weekly window is a daily budget.
 WORKERS_MAX = 4
-WORKERS_SESSION_CAP = 60
-WORKERS_SESSION_STEP = 12
-WORKERS_WEEKLY_STEP = 1.5
+AGENT_RATE = 9.0        # 5h points per agent-hour (opus, measured 2026-12-20) until measured
+AGENT_RATE_RANGE = (3.0, 30.0)
+RATE_WINDOW = 3600      # seconds of history used to measure the burn rate
+RATE_MIN_SPAN = 600
 
 
 def number(value):
@@ -227,23 +231,97 @@ def policy(claude, local, fable_cap=FABLE_CAP, day_cap=DAY_CAP, night_cap=NIGHT_
             "reasons": reasons}
 
 
-def max_workers(claude, now, weekly_cap=WEEKLY_CAP):
-    """How many away-mode worker sessions may run at once; None when usage is unknown."""
+def burn_rate(history, now):
+    """5h points per hour over the last RATE_WINDOW, within the current 5h window; or None."""
+    if not history:
+        return None
+    last = history[-1]
+    same = [h for h in history if now - h["t"] <= RATE_WINDOW and h.get("s_reset") == last.get("s_reset")]
+    if len(same) < 2 or same[-1]["t"] - same[0]["t"] < RATE_MIN_SPAN:
+        return None
+    return (same[-1]["s"] - same[0]["s"]) / (same[-1]["t"] - same[0]["t"]) * 3600
+
+
+def day_start(now):
+    lt = time.localtime(now)
+    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+def workers(claude, now, local, running=0, history=None, day_cap=DAY_CAP, night_cap=NIGHT_CAP,
+            weekly_cap=WEEKLY_CAP, **_):
+    """How many away-mode agents may run at once, with the numbers behind it."""
     session = (claude or {}).get("session")
     weekly = (claude or {}).get("weekly_all")
     if session is None or weekly is None:
-        return None
-    by_session = math.floor((WORKERS_SESSION_CAP - session["percent"]) / WORKERS_SESSION_STEP)
-    resets_at = weekly.get("resets_at")
-    days_left = 7.0 if resets_at is None else max((resets_at - now) / 86400, 0.5)
-    by_weekly = math.floor((weekly_cap - weekly["percent"]) / days_left / WORKERS_WEEKLY_STEP)
-    return max(0, min(WORKERS_MAX, by_session, by_weekly))
+        return {"max_workers": None, "reason": "usage unknown"}
+    history = history or []
+    cap = day_cap if is_daytime(local) else night_cap
+    s_reset = session.get("resets_at")
+    hours_left = 5.0 if s_reset is None else max((s_reset - now) / 3600, 0.25)
+    measured = burn_rate(history, now)
+    if running > 0 and measured is not None and measured > 0:
+        rate = min(max(measured / running, AGENT_RATE_RANGE[0]), AGENT_RATE_RANGE[1])
+        source = "measured"
+    else:
+        rate, source = AGENT_RATE, "default"
+    by_session = math.floor((cap - session["percent"]) / (rate * hours_left))
+
+    w_reset = weekly.get("resets_at")
+    start = day_start(now)
+    today = [h for h in history if h["t"] >= start and h.get("w_reset") == w_reset]
+    w0 = today[0]["w"] if today else weekly["percent"]
+    t0 = today[0]["t"] if today else now
+    days_left = 7.0 if w_reset is None else max((w_reset - t0) / 86400, 0.5)
+    budget = (weekly_cap - w0) / days_left
+    spent = weekly["percent"] - w0
+    n = max(0, min(WORKERS_MAX, by_session))
+    reason = f"5h {session['percent']:.0f}% of cap {cap:g}%, {rate:.1f} pt/agent-h ({source}), {hours_left:.1f} h to reset"
+    if weekly["percent"] >= weekly_cap or spent >= budget:
+        n = 0
+        reason += f"; weekly budget today {budget:.1f} pt spent ({spent:.1f})"
+    return {"max_workers": n, "per_agent_rate": round(rate, 2), "rate_source": source,
+            "hours_to_5h_reset": round(hours_left, 2), "weekly_budget_today": round(budget, 2),
+            "weekly_spent_today": round(spent, 2), "reason": reason}
 
 
-def build(claude, codex, now, local, caps, updated_at=None):
+def append_history(claude, now, path=None):
+    path = path or HISTORY
+    session = (claude or {}).get("session")
+    weekly = (claude or {}).get("weekly_all")
+    if session is None or weekly is None:
+        return
+    rows = load_history(path)
+    rows.append({"t": int(now), "s": session["percent"], "s_reset": session.get("resets_at"),
+                 "w": weekly["percent"], "w_reset": weekly.get("resets_at")})
+    rows = [r for r in rows if now - r["t"] <= HISTORY_KEEP]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.writelines(json.dumps(r) + "\n" for r in rows)
+    os.replace(tmp, path)
+
+
+def load_history(path=None):
+    rows = []
+    try:
+        with open(path or HISTORY, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and number(r.get("t")) is not None:
+                    rows.append(r)
+    except OSError:
+        pass
+    return rows
+
+
+def build(claude, codex, now, local, caps, updated_at=None, running=0, history=None):
     claude, codex = expire(claude, codex, now)
     p = policy(claude, local, **caps)
-    p["max_workers"] = max_workers(claude, now, caps.get("weekly_cap", WEEKLY_CAP))
+    p["workers"] = workers(claude, now, local, running, history, **caps)
+    p["max_workers"] = p["workers"]["max_workers"]
     return {"updated_at": int(now if updated_at is None else updated_at), "claude": claude,
             "codex": codex, "policy": p}
 
@@ -323,6 +401,7 @@ def claude_usage(now, max_age, env=os.environ):
         return None, now
     try:
         save_cache(claude, now)
+        append_history(claude, now)
     except OSError:
         pass
     return claude, now
@@ -332,6 +411,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--line", action="store_true")
     parser.add_argument("--workers", action="store_true", help="print only max_workers")
+    parser.add_argument("--running", type=int, default=0, help="agents running now")
     parser.add_argument("--max-age", type=int, default=MAX_AGE)
     parser.add_argument("--fable-cap", type=float, default=FABLE_CAP)
     parser.add_argument("--day-cap", type=float, default=DAY_CAP)
@@ -350,7 +430,8 @@ def main():
     except Exception:
         codex = None
     try:
-        data = build(claude, codex, now, time.localtime(now), caps, updated_at)
+        data = build(claude, codex, now, time.localtime(now), caps, updated_at, args.running,
+                     load_history())
         if args.workers:
             w = data["policy"]["max_workers"]
             print(0 if w is None else w)

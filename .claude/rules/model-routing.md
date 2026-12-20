@@ -38,6 +38,7 @@ python3 ~/.claude/hooks/usage.py --line
 - `light_only` が true（週の枠が 80% 以上）: 当番と離席中の自走は、検出とタスクボードの更新だけ行う
 - 値が取れない時（`policy` の値が null）: `fable` を使わない。当番と離席中の自走は、新しい作業を始めない
 - ユーザーが目の前にいる対話のセッションは、しきい値で止めない。割り当てだけ守る
+- 離席中に同時に動かすエージェントの数: `usage.py --workers --running <n>`（away スキルの 5）
 
 ## Codex
 
