@@ -100,6 +100,9 @@ WRAPPERS = {
     "timeout": ("-k", "-s"),
     "xargs": ("-I", "-n", "-P", "-d", "-L", "-s", "-E"),
     "sshpass": ("-p", "-f", "-d", "-P"),
+    "systemd-run": ("-p", "--property", "-E", "--setenv", "-u", "--unit", "--working-directory",
+                    "--slice", "--description", "--uid", "--gid", "--nice", "-M", "--machine",
+                    "--on-active", "--on-calendar"),
 }
 SHELLS = {"bash", "sh", "zsh", "dash"}
 BUILD_DIR_OPTIONS = {
@@ -794,6 +797,8 @@ def inspect(text, cwd, home, mounts, night=False, remote=None, depth=0):
                     " ".join(words)[:120],
                 )
         elif program == "claude":
+            # Parallel unattended work goes through claude-away-worker.sh, which locks the
+            # child in away mode (BASH_GUARD_NIGHT=locked); a bare nested claude is not locked.
             if night and not (args and set(args) <= CLAUDE_INFO):
                 yield "離席モードでは claude を入れ子で起動しない（子のセッションは離席モードにならない）: %s" % " ".join(words)[:120]
         elif program == "gh":

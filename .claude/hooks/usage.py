@@ -13,6 +13,7 @@ import argparse
 import datetime
 import glob
 import json
+import math
 import os
 import subprocess
 import sys
@@ -31,6 +32,11 @@ DAY_CAP = 50
 NIGHT_CAP = 85
 WEEKLY_CAP = 80
 DAY_HOURS = (9, 19)
+# Parallel away-mode workers: min(MAX, by 5h headroom, by weekly headroom per day left).
+WORKERS_MAX = 4
+WORKERS_SESSION_CAP = 60
+WORKERS_SESSION_STEP = 12
+WORKERS_WEEKLY_STEP = 1.5
 
 
 def number(value):
@@ -221,10 +227,25 @@ def policy(claude, local, fable_cap=FABLE_CAP, day_cap=DAY_CAP, night_cap=NIGHT_
             "reasons": reasons}
 
 
+def max_workers(claude, now, weekly_cap=WEEKLY_CAP):
+    """How many away-mode worker sessions may run at once; None when usage is unknown."""
+    session = (claude or {}).get("session")
+    weekly = (claude or {}).get("weekly_all")
+    if session is None or weekly is None:
+        return None
+    by_session = math.floor((WORKERS_SESSION_CAP - session["percent"]) / WORKERS_SESSION_STEP)
+    resets_at = weekly.get("resets_at")
+    days_left = 7.0 if resets_at is None else max((resets_at - now) / 86400, 0.5)
+    by_weekly = math.floor((weekly_cap - weekly["percent"]) / days_left / WORKERS_WEEKLY_STEP)
+    return max(0, min(WORKERS_MAX, by_session, by_weekly))
+
+
 def build(claude, codex, now, local, caps, updated_at=None):
     claude, codex = expire(claude, codex, now)
+    p = policy(claude, local, **caps)
+    p["max_workers"] = max_workers(claude, now, caps.get("weekly_cap", WEEKLY_CAP))
     return {"updated_at": int(now if updated_at is None else updated_at), "claude": claude,
-            "codex": codex, "policy": policy(claude, local, **caps)}
+            "codex": codex, "policy": p}
 
 
 def reset_at(resets_at, now):
@@ -310,6 +331,7 @@ def claude_usage(now, max_age, env=os.environ):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--line", action="store_true")
+    parser.add_argument("--workers", action="store_true", help="print only max_workers")
     parser.add_argument("--max-age", type=int, default=MAX_AGE)
     parser.add_argument("--fable-cap", type=float, default=FABLE_CAP)
     parser.add_argument("--day-cap", type=float, default=DAY_CAP)
@@ -329,7 +351,11 @@ def main():
         codex = None
     try:
         data = build(claude, codex, now, time.localtime(now), caps, updated_at)
-        print(render_line(data, now) if args.line else json.dumps(data, ensure_ascii=False))
+        if args.workers:
+            w = data["policy"]["max_workers"]
+            print(0 if w is None else w)
+        else:
+            print(render_line(data, now) if args.line else json.dumps(data, ensure_ascii=False))
     except Exception as e:
         print(json.dumps({"updated_at": int(now), "claude": None, "codex": None,
                           "policy": None, "error": f"{type(e).__name__}: {e}"}))

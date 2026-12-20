@@ -157,6 +157,27 @@ class PolicyTest(unittest.TestCase):
         self.assertIn("5h usage unknown", p["reasons"])
 
 
+class WorkersTest(unittest.TestCase):
+    def test_formula(self):
+        # 5h 26% -> 2; weekly 46% with 3 days left -> floor(34 / 3 / 1.5) = 7; min -> 2
+        self.assertEqual(usage.max_workers(claude(), NOW), 2)
+        self.assertEqual(usage.max_workers(claude(session=0, weekly=0), NOW), 4)
+        self.assertEqual(usage.max_workers(claude(session=10, weekly=69), NOW), 2)
+        self.assertEqual(usage.max_workers(claude(session=10, weekly=76), NOW), 0)
+        self.assertEqual(usage.max_workers(claude(session=55, weekly=10), NOW), 0)
+        self.assertEqual(usage.max_workers(claude(session=95, weekly=95), NOW), 0)
+
+    def test_unknown(self):
+        self.assertIsNone(usage.max_workers(None, NOW))
+        c = claude()
+        del c["weekly_all"]
+        self.assertIsNone(usage.max_workers(c, NOW))
+
+    def test_in_build(self):
+        data = usage.build(claude(), None, NOW, local(0, 10), CAPS)
+        self.assertEqual(data["policy"]["max_workers"], 2)
+
+
 class BuildTest(unittest.TestCase):
     def test_expired_windows_are_zero(self):
         c = claude(session=95)

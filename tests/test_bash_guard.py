@@ -755,3 +755,17 @@ class DutyPushTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkerTest(unittest.TestCase):
+    def test_only_the_locking_launcher_starts_a_child_at_night(self):
+        home = os.path.expanduser("~")
+        mounts = [("/", "ext4")]
+        for cmd in ("claude -p hi", "systemd-run --user --unit=x -p MemoryMax=1G claude -p hi",
+                    "BASH_GUARD_NIGHT=locked claude -p hi", "nohup claude -p hi"):
+            self.assertTrue(guard.decide(cmd, home, home, mounts, night=True), cmd)
+        self.assertIsNone(guard.decide(
+            "~/dotfiles/.local/bin/claude-away-worker.sh toy-1 /tmp /tmp/p.md", home, home, mounts, night=True))
+        self.assertIsNone(guard.decide("systemd-run --user --collect -p MemoryMax=8G python3 x.py",
+                                       home, home, mounts, night=True))
+
