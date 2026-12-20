@@ -1,0 +1,15 @@
+# Let bubblewrap create user namespaces when its caller is unconfined.
+# Ubuntu 24.04 restricts unprivileged user namespaces
+# (kernel.apparmor_restrict_unprivileged_userns=1). Codex runs its sandbox
+# through /usr/bin/bwrap; inside VS Code it inherits the vscode profile and
+# works, but from systemd, tmux or ssh it fails with
+# "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted".
+# Same shape as Ubuntu's own /etc/apparmor.d/code. Installed by modules/codex.sh.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap>
+}

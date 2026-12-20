@@ -59,8 +59,26 @@ show_login_status() {
     fi
 }
 
+install_bwrap_profile() {
+    section "Installing the AppArmor profile for bwrap (requires sudo)"
+    src="$DOTFILES_DIR/etc/apparmor.d/bwrap"
+    dest="/etc/apparmor.d/bwrap"
+    if [ ! -x /usr/bin/bwrap ] || [ ! -d /etc/apparmor.d ]; then
+        log_ok "no /usr/bin/bwrap or AppArmor; skipped"
+        return
+    fi
+    if [ -f "$dest" ] && cmp -s "$src" "$dest"; then
+        log_ok "$dest (up to date)"
+        return
+    fi
+    sudo install -m 644 "$src" "$dest"
+    sudo apparmor_parser -r "$dest"
+    log_ok "$dest installed and loaded"
+}
+
 main() {
     install_codex
+    install_bwrap_profile
     link_configs
     sync_from_claude
     show_login_status
