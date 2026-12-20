@@ -13,7 +13,8 @@
 # The script waits until the worker ends. Start it from Claude Code as a
 # background Bash task (run_in_background, description "worker: NAME"): the task
 # shows in the /tasks agent map while the worker runs, and its end notifies the
-# session. Killing the script leaves the worker running.
+# session. systemd-run prints the unit result (e.g. oom-kill) when it ends.
+# Killing the script leaves the worker running.
 set -eu
 
 name=${1:?name}
@@ -34,7 +35,7 @@ cp "$prompt" "$dir/$name.prompt"
 
 # BASH_GUARD_NIGHT=locked keeps the worker in away mode for good: it cannot
 # push, post or switch the guard off. No Slack, mail or Drive tools.
-systemd-run --user --collect --wait --quiet --unit="claude-worker-$name" \
+systemd-run --user --collect --wait --unit="claude-worker-$name" \
     -p MemoryMax="$memory" -p MemorySwapMax=0 \
     --working-directory="$workdir" \
     --setenv=BASH_GUARD_NIGHT=locked \
