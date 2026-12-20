@@ -210,6 +210,23 @@ class WorkersTest(unittest.TestCase):
         self.assertEqual(w["max_workers"], 0)
         self.assertEqual(usage.workers(claude(weekly=80), NOW, local(0, 22), **CAPS)["max_workers"], 0)
 
+    def test_next_check(self):
+        self.assertIsNone(usage.workers(claude(), NOW, local(0, 22), **CAPS)["next_check"])
+        c = claude(session=60)
+        c["session"]["resets_at"] = NOW + 3 * 3600
+        self.assertEqual(usage.workers(c, NOW, local(0, 22), **CAPS)["next_check"], NOW + 3 * 3600)
+        c = claude(weekly=80)
+        self.assertEqual(usage.workers(c, NOW, local(0, 22), **CAPS)["next_check"], c["weekly_all"]["resets_at"])
+        wr = claude()["weekly_all"]["resets_at"]
+        start = usage.day_start(NOW)
+        hist = [{"t": start + 60, "s": 0, "s_reset": None, "w": 67, "w_reset": wr},
+                {"t": NOW, "s": 10, "s_reset": None, "w": 72, "w_reset": wr}]
+        w = usage.workers(claude(session=10, weekly=72), NOW, local(0, 22), history=hist, **CAPS)
+        self.assertEqual(w["next_check"], usage.day_start(start + 30 * 3600))
+        lt = time.localtime(w["next_check"] + 300)
+        self.assertEqual(w["next_check_cron"], f"{lt.tm_min} {lt.tm_hour} {lt.tm_mday} {lt.tm_mon} *")
+        self.assertIsNone(usage.cron_at(None))
+
     def test_unknown(self):
         self.assertIsNone(usage.workers(None, NOW, local(0, 10))["max_workers"])
 
@@ -258,9 +275,11 @@ class CacheTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.path = os.path.join(self.dir.name, "sub", "usage.json")
-        patcher = mock.patch.object(usage, "CACHE", self.path)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # Keep tests away from the real cache and history (a test once wiped the history file).
+        for name, value in (("CACHE", self.path), ("HISTORY", os.path.join(self.dir.name, "history.jsonl"))):
+            patcher = mock.patch.object(usage, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.addCleanup(self.dir.cleanup)
 
     def save(self, at):

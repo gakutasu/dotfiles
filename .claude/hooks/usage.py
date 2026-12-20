@@ -276,12 +276,28 @@ def workers(claude, now, local, running=0, history=None, day_cap=DAY_CAP, night_
     spent = weekly["percent"] - w0
     n = max(0, min(WORKERS_MAX, by_session))
     reason = f"5h {session['percent']:.0f}% of cap {cap:g}%, {rate:.1f} pt/agent-h ({source}), {hours_left:.1f} h to reset"
-    if weekly["percent"] >= weekly_cap or spent >= budget:
-        n = 0
+    # next_check: the earliest time max_workers can rise above 0, so a waiting loop can sleep until then
+    next_check = None
+    if weekly["percent"] >= weekly_cap:
+        n, next_check = 0, w_reset
+        reason += f"; weekly {weekly['percent']:.0f}% at cap {weekly_cap:g}%"
+    elif spent >= budget:
+        n, next_check = 0, day_start(start + 30 * 3600)
         reason += f"; weekly budget today {budget:.1f} pt spent ({spent:.1f})"
+    elif n == 0:
+        next_check = s_reset
     return {"max_workers": n, "per_agent_rate": round(rate, 2), "rate_source": source,
             "hours_to_5h_reset": round(hours_left, 2), "weekly_budget_today": round(budget, 2),
-            "weekly_spent_today": round(spent, 2), "reason": reason}
+            "weekly_spent_today": round(spent, 2), "next_check": next_check,
+            "next_check_cron": cron_at(next_check), "reason": reason}
+
+
+def cron_at(t):
+    """One-shot cron expression (local time) a few minutes after t, or None."""
+    if t is None:
+        return None
+    lt = time.localtime(t + 300)
+    return f"{lt.tm_min} {lt.tm_hour} {lt.tm_mday} {lt.tm_mon} *"
 
 
 def append_history(claude, now, path=None):
