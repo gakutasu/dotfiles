@@ -68,9 +68,10 @@ description: 開発 PC に常駐する当番セッションの手順。GitHub �
    - モデル: `rules/model-routing.md`。ロボットの動作、制御、非常停止、権限に関わる PR は `fable`（`policy.fable_ok` の時だけ）。差分が 100 行未満で、CI や文書だけの PR は `sonnet`。ほかは `opus`
    - 新しいサブエージェント（general-purpose）に任せる。依頼文には、night スキルの 5 の項目（目的と完了条件、夜間モードであること、質問で止まらないこと、3 回で止めること、報告の形）と、下書きの決まり（pr-review スキルの 1〜4、3、または 3b）を書く。レビューでは、下の「保留中のレビュー」の JSON も作らせる
 6. **終わった作業を反映する**: レビューの下書きができたら、GitHub に保留中のレビューを置く（下の「保留中のレビュー」）。そのあと、タスクボードを更新する（`rules/task-board.md`）。`links` の URL が同じタスクを探し、無ければ足す。`next` の先頭に、ユーザーがすることを書く（レビューは「GitHub で保留中のレビューを確かめて Submit review」と PR の URL。保留を置けなかった時と返信・調査メモは、言えばよい言葉。例: 「pochi#91 のレビューを投稿して」）。続けて、下書きの場所と、勧める対応を 1 行で書く。`today` を true にする。失敗で終わった時は、`seen.json` のその対象の回数を 1 増やす
-   - タスクボードの `meta/duty` に生存の印を書く（無ければ `set` で作る。あれば読んで `ifVersion` を付けて `merge`）: `{"last_seen_at": "<UTC の ISO 時刻>", "host": "<hostname>", "state": "idle か working か blocked", "note": "<blocked の時の理由>"}`。ほかの `meta` の文書には触らない。クラウドの routine「タスクボード同期」が、この時刻が 2 時間より古いとスマホに知らせる
+   - タスクボードの `meta/duty` に生存の印を書く（無ければ `set` で作る。あれば読んで `ifVersion` を付けて `merge`）: `{"last_seen_at": "<`date -u +%Y-%m-%dT%H:%M:%SZ` の出力>", "host": "<`hostname` の出力>", "state": "idle か working か blocked", "note": "<blocked の時の理由>"}`。ほかの `meta` の文書には触らない。クラウドの routine「タスクボード同期」が、この時刻が 2 時間より古いとスマホに知らせる
 7. **記録する**: `~/.claude/duty/log.jsonl` に 1 行足す。週次の見直しで数えるので、キーの名前を毎回そろえる
    - `{"ts": "<UTC の ISO 時刻>", "usage": {"session": 40, "weekly": 48, "fable": 92}, "new": {"notifications": 9, "review_requests": 12, "assigned": 3}, "started": {"kind": "review", "target": "<owner>/<repo>#<番号>", "model": "opus"}, "skipped": null, "finished": null}`
+   - 仕分けで対象になったのに、この回で始めなかったもの（1 回 1 件のため、など）は、`seen.json` に `"queued": true` を付けて残す。次の回は、新着が 0 件でも `queued` のものから 5 を行う（新着の数え方で、待っているものを落とさないため）。始めたら `queued` を消す
    - 始めなかった回は `started` を null にし、`skipped` に理由を短く書く（`usage` / `draft_limit` / `nothing_new` / `busy` / `dry_run` / `failed_twice` のどれかと、補足）
    - 作業が終わった回は `finished` に `{"target", "result": "ok" か "failed", "minutes", "tokens"}` を書く
 
