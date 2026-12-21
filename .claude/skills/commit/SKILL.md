@@ -39,13 +39,19 @@ description: 現在のステージング済み・未コミットの変更で Git
   - どれが対象か判断できない場合だけ、ユーザーに確認する
   - `git add -A` / `git add .` は使用しない（秘匿ファイルや意図しないファイルの混入を防ぐため）
 
-## 4. フック（`--no-verify`）の判定
+## 4. フック
 
-グローバルの pre-commit フックは仕事（sbgisen）用のルールなので、remote の owner で付けるかを決める。
+`--no-verify` は付けない。全リポ共通の pre-commit フック（`~/.git_template/hooks/pre-commit`、dotfiles で管理）が、remote の owner を見て自分で決める（2026-12-21 ユーザーの指示）。
 
-- origin の owner が `sbgisen` 以外 → `--no-verify` を付ける
-- origin の owner が `sbgisen` で、`upstream` remote があり、その owner が `sbgisen` 以外 → fork とみなし `--no-verify` を付ける
-- 上記以外 → `--no-verify` を付けず、フックを実行する
+| origin の owner | フックの動作 |
+|---|---|
+| `sbgisen`、`sbgisen-confidential` | 実行する |
+| `gakutasu` | 実行する。リポジトリに独自の設定が無い時は、仕事用の設定から著作権表記の規則（ruff の CPY）だけを外す |
+| 上の 2 つで、`upstream` remote の owner がそれ以外（fork） | スキップする |
+| それ以外、remote 無し | スキップする |
+
+- 個人のリポジトリでも、lint とフォーマッタの指摘は直す。著作権表記は足さない
+- `~/.git_template` が dotfiles へのリンクでないマシンでは、この判定が効かない。その時はユーザーに伝える（`sh ~/dotfiles/modules/git.sh` でリンクされる）
 
 ## 5. コミットメッセージ作成
 
@@ -79,11 +85,10 @@ description: 現在のステージング済み・未コミットの変更で Git
 
 ## 6. コミット実行
 
-承認は取らずに実行する（2 の秘匿情報の警告に当たる場合を除く）。メッセージは 1 行のみ。4 で `--no-verify` を付けると判定した場合のみ付ける。
+承認は取らずに実行する（2 の秘匿情報の警告に当たる場合を除く）。メッセージは 1 行のみ。
 
 ```
 git commit -m "<type>: <subject>"
-git commit --no-verify -m "<type>: <subject>"
 ```
 
 完了後に `git status` で結果を確認し、次の形式で 1 回だけ伝える。
@@ -102,6 +107,6 @@ push はユーザーの許可を得た場合のみ実行する。依頼の時点
 ## 注意事項
 
 - **`git push` はユーザーの許可なしに行わない**。force push は行わない
-- `--no-verify` などフックをスキップするオプションは、4 の判定で付けるとした場合のみ使う
+- `--no-verify` などフックをスキップするオプションは、ユーザーが認めた時だけ使う
 - `--amend` は使用しない（新しいコミットを作成する）
 - フックを実行して pre-commit が失敗した場合は原因を調査・修正し、再ステージングして新しいコミットを作成する
