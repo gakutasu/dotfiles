@@ -40,8 +40,27 @@ launcher=$$
 helper=$!
 trap 'kill $helper 2>/dev/null' EXIT
 
+# Right after boot the network may not be up yet; a session that starts
+# offline stops at its first API error and never schedules its rounds.
+wait_for_network() {
+    waited=0
+    until curl -sS -o /dev/null --max-time 5 https://api.anthropic.com &&
+        curl -sS -o /dev/null --max-time 5 https://api.github.com; do
+        if [ "$waited" -ge 600 ]; then
+            echo "$(date '+%F %T') network still down after ${waited}s, starting anyway" >>"$LOG"
+            return
+        fi
+        sleep 10
+        waited=$((waited + 10))
+    done
+    if [ "$waited" -gt 0 ]; then
+        echo "$(date '+%F %T') network up after ${waited}s" >>"$LOG"
+    fi
+}
+
 delay=120
 while :; do
+    wait_for_network
     started=$(date +%s)
     rm -f "$FRESH"
     date '+%F %T' >"$HOME/.claude/duty/session-started"
