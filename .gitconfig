@@ -3,6 +3,7 @@
 	email = gakutasu@gmail.com
 [core]
 	editor = nano
+	hooksPath = ~/.git_template/hooks
 [filter "lfs"]
 	clean = git-lfs clean -- %f
 	smudge = git-lfs smudge -- %f

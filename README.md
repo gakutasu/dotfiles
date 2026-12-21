@@ -35,7 +35,7 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 │   ├── rtc.sh                      # RTC をローカル時刻に(Windows とのデュアルブート向け)
 │   ├── grub.sh                     # GRUB の初期選択を前回起動したエントリに(Windows とのデュアルブート向け)
 │   ├── network.sh                  # Wi-Fi の省電力を無効化(NetworkManager の conf.d にリンク)
-│   ├── git.sh                      # git / git-lfs、.gitconfig リンク、SSH 鍵生成
+│   ├── git.sh                      # git / git-lfs、.gitconfig と全リポ共通フックのリンク、SSH 鍵生成
 │   ├── cli-tools.sh                # fzf、silversearcher-ag、ifmetric、sshfs、nmap、arp-scan、avahi-utils、nbtscan
 │   ├── terminator.sh               # Terminator と設定リンク
 │   ├── chrome.sh                   # Google Chrome(公式 .deb、apt ソースは .deb が登録)
@@ -53,7 +53,8 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 │   ├── codex.sh                    # Codex CLI、Claude Code 設定の同期
 │   └── solidcraft.sh               # SolidCraft(公式 AppImage を ~/.local/bin に配置、設定プロファイルの配布、デザインフォルダとエージェント接続の設定、アプリ内チャットのアダプタ、Claude Code と Codex に MCP 登録)
 ├── .bashrc
-├── .gitconfig                      # git 設定(user、editor、lfs)
+├── .gitconfig                      # git 設定(user、editor、lfs、hooksPath)
+├── .git_template/hooks/            # 全リポ共通の git フック(pre-commit は origin の owner で実行を決める、ほかは git-lfs)
 ├── ros2_alias.sh                   # ROS 2 用シェル関数
 ├── cyclonedds.xml                  # CycloneDDS 設定
 ├── etc/NetworkManager/conf.d/wifi-powersave-off.conf
@@ -78,7 +79,7 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 
 ## デスクトップアプリ
 
-- `git.sh`: `~/.gitconfig` はこのリポジトリへのシンボリックリンクなので、`git config --global` での変更は `git diff` に現れる。`~/.ssh/id_ed25519` が無ければ `ssh-keygen` を対話実行する(パスフレーズを聞かれる)。
+- `git.sh`: `~/.gitconfig` はこのリポジトリへのシンボリックリンクなので、`git config --global` での変更は `git diff` に現れる。`~/.git_template` もリンクで、全リポが各自の `.git/hooks` の代わりにこのフックを使う。pre-commit は origin が sbgisen か自分の時だけ走り、fork(upstream が他人)と他人のリポでは走らない。`~/.ssh/id_ed25519` が無ければ `ssh-keygen` を対話実行する(パスフレーズを聞かれる)。
 - `chrome.sh`: 公式 .deb を導入する。.deb が `google-chrome.sources` と鍵を登録するので、以後はそのソースから最新版に更新する。
 - `vscode.sh`: Microsoft の apt ソースを deb822 形式(`vscode.sources`)で登録し、ubuntu_setup が書いた旧 `vscode.list` があれば削除する。
 - `slack.sh` / `gitkraken.sh`: 公式 .deb を導入する。Slack はダウンロードページ、GitKraken はダウンロードリンクのリダイレクト先から最新版の番号を読み、導入済みの版が古ければ更新する。Slack の apt ソース(packagecloud)はパッケージを配信しないため、`apt upgrade` では更新されない。

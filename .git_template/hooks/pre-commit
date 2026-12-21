@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Global pre-commit hook (core.hooksPath): run pre-commit only in repositories I own.
+
+- origin owned by the work org: run.
+- origin owned by me: run, without the work copyright rule when the config is the shared work one.
+- origin owned by anyone else, no origin, or a fork (upstream remote owned by someone else): skip.
+"""
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
+WORK_OWNERS = {'sbgisen', 'sbgisen-confidential'}
+PERSONAL_OWNERS = {'gakutasu'}
+HOME_CONFIG = pathlib.Path.home() / '.pre-commit-config.yaml'
+PERSONAL_CONFIG = pathlib.Path.home() / '.cache' / 'git-template-hooks' / 'pre-commit-personal.yaml'
+INSTALL_PYTHON = '/usr/bin/python3'
+
+
+def remote_owner(name: str) -> str:
+    """Return the owner part of a remote URL, or '' when the remote does not exist."""
+    result = subprocess.run(['git', 'remote', 'get-url', name], capture_output=True, text=True)
+    match = re.search(r'[:/]([^/:]+)/[^/]+?/?$', result.stdout.strip())
+    return match.group(1) if result.returncode == 0 and match else ''
+
+
+def find_config() -> pathlib.Path:
+    """Return the nearest config in the repository or its parents, else the one in the home directory."""
+    directory = pathlib.Path.cwd()
+    for candidate in (directory, *directory.parents):
+        if (candidate / '.pre-commit-config.yaml').exists():
+            return candidate / '.pre-commit-config.yaml'
+    return HOME_CONFIG
+
+
+def without_copyright_rule(config: pathlib.Path) -> pathlib.Path:
+    """Write a copy of the config whose ruff hooks ignore the copyright notice rule."""
+    import yaml
+    data = yaml.safe_load(config.read_text())
+    for repo in data.get('repos', []):
+        for hook in repo.get('hooks', []):
+            if hook.get('id') in ('ruff', 'ruff-check'):
+                hook['args'] = [*hook.get('args', []), '--ignore', 'CPY']
+    PERSONAL_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    PERSONAL_CONFIG.write_text(yaml.safe_dump(data, sort_keys=False))
+    return PERSONAL_CONFIG
+
+
+def main() -> None:
+    """Decide from the remotes whether to run pre-commit, then hand over to it."""
+    origin = remote_owner('origin')
+    upstream = remote_owner('upstream')
+    mine = WORK_OWNERS | PERSONAL_OWNERS
+    if origin not in mine or (upstream and upstream not in mine):
+        print(f'pre-commit: skipped (origin: {origin or "none"}, upstream: {upstream or "none"})', file=sys.stderr)
+        return
+
+    config = find_config()
+    own_config = config.parent == pathlib.Path.cwd()
+    if origin in PERSONAL_OWNERS and not own_config and config.exists():
+        config = without_copyright_rule(config)
+
+    if os.access(INSTALL_PYTHON, os.X_OK):
+        command = [INSTALL_PYTHON, '-mpre_commit']
+    elif shutil.which('pre-commit'):
+        command = ['pre-commit']
+    else:
+        raise SystemExit('`pre-commit` not found.')
+    command += [
+        'hook-impl', f'--config={config}', '--hook-type=pre-commit', '--skip-on-missing-config', '--hook-dir',
+        os.path.realpath(os.path.dirname(__file__)), '--', *sys.argv[1:]
+    ]
+    os.execvp(command[0], command)
+
+
+if __name__ == '__main__':
+    main()

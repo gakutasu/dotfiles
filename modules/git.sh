@@ -1,5 +1,6 @@
 #!/bin/sh
-# Git with LFS, ~/.gitconfig linked from this repo, and an ed25519 SSH key.
+# Git with LFS, ~/.gitconfig and the global hooks linked from this repo, and an
+# ed25519 SSH key.
 # Because ~/.gitconfig is a symlink into the repo, later `git config --global`
 # changes show up in `git diff` here. ssh-keygen prompts for a passphrase when
 # the key does not exist yet. Safe to re-run.
@@ -21,6 +22,13 @@ install_packages() {
 link_gitconfig() {
     section "Linking ~/.gitconfig"
     link "$DOTFILES_DIR/.gitconfig" "$HOME/.gitconfig"
+}
+
+# core.hooksPath in .gitconfig points at ~/.git_template/hooks, so every repo
+# on the machine runs these hooks instead of its own .git/hooks.
+link_hooks() {
+    section "Linking ~/.git_template"
+    link "$DOTFILES_DIR/.git_template" "$HOME/.git_template"
 }
 
 # Writes the lfs filter into ~/.gitconfig with the values the repo already
@@ -46,6 +54,7 @@ generate_ssh_key() {
 main() {
     install_packages
     link_gitconfig
+    link_hooks
     setup_lfs
     generate_ssh_key
 }
