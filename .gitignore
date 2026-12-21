@@ -9,3 +9,6 @@
 
 # Python bytecode
 __pycache__/
+
+# superpowers specs and plans stay local
+docs/superpowers/
