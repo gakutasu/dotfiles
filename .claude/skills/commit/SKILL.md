@@ -41,17 +41,11 @@ description: 現在のステージング済み・未コミットの変更で Git
 
 ## 4. フック
 
-`--no-verify` は付けない。全リポ共通の pre-commit フック（`~/.git_template/hooks/pre-commit`、dotfiles で管理）が、remote の owner を見て自分で決める（2026-12-21 ユーザーの指示）。
+`--no-verify` は付けない。全リポ共通の pre-commit フック（`~/dotfiles/.git_template/hooks/pre-commit`）が、remote の owner と fork かどうかを見て、実行するかを自分で決める（2026-12-21 ユーザーの指示）。判定の中身は、フックの冒頭の説明に書いてある。
 
-| origin の owner | フックの動作 |
-|---|---|
-| `sbgisen`、`sbgisen-confidential` | 実行する |
-| `gakutasu` | 実行する。リポジトリに独自の設定が無い時は、仕事用の設定から著作権表記の規則（ruff の CPY）だけを外す |
-| 上の 2 つで、`upstream` remote の owner がそれ以外（fork） | スキップする |
-| それ以外、remote 無し | スキップする |
-
-- 個人のリポジトリでも、lint とフォーマッタの指摘は直す。著作権表記は足さない
-- `~/.git_template` が dotfiles へのリンクでないマシンでは、この判定が効かない。その時はユーザーに伝える（`sh ~/dotfiles/modules/git.sh` でリンクされる）
+- 仕事（sbgisen）と個人（gakutasu）のリポジトリでは、フックが走る。lint とフォーマッタの指摘は直す。個人のリポジトリに著作権表記は足さない
+- fork と他人のリポジトリでは、フックが `pre-commit: skipped` と出して何もしない
+- コミットの出力に、hook の一覧も `pre-commit: skipped` も無い時は、共通フックが効いていない。`git rev-parse --git-path hooks/pre-commit` で使われているフックを確かめ、ユーザーに伝える
 
 ## 5. コミットメッセージ作成
 
