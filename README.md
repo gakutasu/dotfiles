@@ -79,7 +79,7 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 
 ## デスクトップアプリ
 
-- `git.sh`: `~/.gitconfig` はこのリポジトリへのシンボリックリンクなので、`git config --global` での変更は `git diff` に現れる。`~/.git_template` もリンクで、全リポが各自の `.git/hooks` の代わりにこのフックを使う。pre-commit は origin が sbgisen か自分の時だけ走り、fork(upstream が他人)と他人のリポでは走らない。`~/.ssh/id_ed25519` が無ければ `ssh-keygen` を対話実行する(パスフレーズを聞かれる)。
+- `git.sh`: `~/.gitconfig` はこのリポジトリへのシンボリックリンクなので、`git config --global` での変更は `git diff` に現れる。`core.hooksPath` が `.git_template/hooks` を指すので、全リポが各自の `.git/hooks` の代わりにこのフックを使う(`pre-commit install` は不要で、拒否される)。pre-commit は origin が sbgisen か自分の時だけ走り、他人のリポとその fork では走らない。`~/.ssh/id_ed25519` が無ければ `ssh-keygen` を対話実行する(パスフレーズを聞かれる)。
 - `chrome.sh`: 公式 .deb を導入する。.deb が `google-chrome.sources` と鍵を登録するので、以後はそのソースから最新版に更新する。
 - `vscode.sh`: Microsoft の apt ソースを deb822 形式(`vscode.sources`)で登録し、ubuntu_setup が書いた旧 `vscode.list` があれば削除する。
 - `slack.sh` / `gitkraken.sh`: 公式 .deb を導入する。Slack はダウンロードページ、GitKraken はダウンロードリンクのリダイレクト先から最新版の番号を読み、導入済みの版が古ければ更新する。Slack の apt ソース(packagecloud)はパッケージを配信しないため、`apt upgrade` では更新されない。

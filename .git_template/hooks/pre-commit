@@ -1,37 +1,73 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """Global pre-commit hook (core.hooksPath): run pre-commit only in repositories I own.
 
-- origin owned by the work org: run.
-- origin owned by me: run, without the work copyright rule when the config is the shared work one.
-- origin owned by anyone else, no origin, or a fork (upstream remote owned by someone else): skip.
+- Work repository (origin owned by the work org): run. A missing config is an error.
+- Personal repository (origin owned by me): run. Without a config of its own it gets the shared work config minus
+  the copyright rule.
+- Anything else: skip. That covers other owners, no origin, and forks of someone else's repository: an upstream
+  remote owned by someone else, or without an upstream remote, a GitHub parent owned by someone else.
+
+The GitHub parent is asked once through gh and kept in the repository as hooks.forkparent ('-' for a non-fork).
+Set that key by hand to override the answer.
 """
+import importlib.util
 import os
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 WORK_OWNERS = {'sbgisen', 'sbgisen-confidential'}
 PERSONAL_OWNERS = {'gakutasu'}
-HOME_CONFIG = pathlib.Path.home() / '.pre-commit-config.yaml'
+MINE = WORK_OWNERS | PERSONAL_OWNERS
+CONFIG_NAME = '.pre-commit-config.yaml'
+HOME_CONFIG = pathlib.Path.home() / CONFIG_NAME
 PERSONAL_CONFIG = pathlib.Path.home() / '.cache' / 'git-template-hooks' / 'pre-commit-personal.yaml'
-INSTALL_PYTHON = '/usr/bin/python3'
+UNKNOWN = '?'
+NOT_A_FORK = '-'
 
 
-def remote_owner(name: str) -> str:
-    """Return the owner part of a remote URL, or '' when the remote does not exist."""
-    result = subprocess.run(['git', 'remote', 'get-url', name], capture_output=True, text=True)
-    match = re.search(r'[:/]([^/:]+)/[^/]+?/?$', result.stdout.strip())
-    return match.group(1) if result.returncode == 0 and match else ''
+def git(*args: str) -> str | None:
+    """Return the output of a git command, or None when it fails."""
+    result = subprocess.run(['git', *args], capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
 
 
-def find_config() -> pathlib.Path:
-    """Return the nearest config in the repository or its parents, else the one in the home directory."""
-    directory = pathlib.Path.cwd()
-    for candidate in (directory, *directory.parents):
-        if (candidate / '.pre-commit-config.yaml').exists():
-            return candidate / '.pre-commit-config.yaml'
+def remote_slug(name: str) -> tuple[str, str] | None:
+    """Return (owner, repository) of a remote in lower case, or None when the remote does not exist."""
+    url = git('remote', 'get-url', name)
+    if url is None:
+        return None
+    match = re.search(r'[:/]([^/:]+)/([^/]+?)(?:\.git)?/?$', url)
+    return (match.group(1).lower(), match.group(2).lower()) if match else (UNKNOWN, UNKNOWN)
+
+
+def github_parent(owner: str, repository: str) -> str:
+    """Return the owner of the repository a GitHub fork was made from, or '' for a non-fork or when unknown."""
+    parent = git('config', '--local', 'hooks.forkparent')
+    if parent is None:
+        try:
+            result = subprocess.run(
+                ['gh', 'api', f'repos/{owner}/{repository}', '--jq', f'.parent.owner.login // "{NOT_A_FORK}"'],
+                capture_output=True,
+                text=True,
+                timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return ''
+        parent = result.stdout.strip()
+        if result.returncode != 0 or not parent:
+            return ''
+        git('config', '--local', 'hooks.forkparent', parent)
+    return '' if parent == NOT_A_FORK else parent.lower()
+
+
+def work_config() -> pathlib.Path:
+    """Return the nearest config in the parent directories, else the one in the home directory."""
+    for directory in pathlib.Path.cwd().parents:
+        if (directory / CONFIG_NAME).is_file():
+            return directory / CONFIG_NAME
     return HOME_CONFIG
 
 
@@ -44,34 +80,43 @@ def without_copyright_rule(config: pathlib.Path) -> pathlib.Path:
             if hook.get('id') in ('ruff', 'ruff-check'):
                 hook['args'] = [*hook.get('args', []), '--ignore', 'CPY']
     PERSONAL_CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    PERSONAL_CONFIG.write_text(yaml.safe_dump(data, sort_keys=False))
+    with tempfile.NamedTemporaryFile('w', dir=PERSONAL_CONFIG.parent, delete=False) as file:
+        yaml.safe_dump(data, file, sort_keys=False)
+    os.replace(file.name, PERSONAL_CONFIG)
     return PERSONAL_CONFIG
 
 
 def main() -> None:
     """Decide from the remotes whether to run pre-commit, then hand over to it."""
-    origin = remote_owner('origin')
-    upstream = remote_owner('upstream')
-    mine = WORK_OWNERS | PERSONAL_OWNERS
-    if origin not in mine or (upstream and upstream not in mine):
-        print(f'pre-commit: skipped (origin: {origin or "none"}, upstream: {upstream or "none"})', file=sys.stderr)
+    origin = remote_slug('origin')
+    upstream = remote_slug('upstream')
+    owner = origin[0] if origin else ''
+    parent = ''
+    if owner in MINE:
+        parent = upstream[0] if upstream else github_parent(*origin)
+    if owner not in MINE or (parent and parent not in MINE):
+        print(f'pre-commit: skipped (origin: {owner or "none"}, forked from: {parent or "none"})', file=sys.stderr)
         return
 
-    config = find_config()
-    own_config = config.parent == pathlib.Path.cwd()
-    if origin in PERSONAL_OWNERS and not own_config and config.exists():
-        config = without_copyright_rule(config)
+    work = owner in WORK_OWNERS or parent in WORK_OWNERS
+    config = pathlib.Path.cwd() / CONFIG_NAME
+    if not config.is_file():
+        config = work_config() if work else HOME_CONFIG
+        if not work and config.is_file():
+            config = without_copyright_rule(config)
+    if work and not config.is_file():
+        raise SystemExit(f'pre-commit: no config for a work repository (looked for {CONFIG_NAME} up to {HOME_CONFIG})')
 
-    if os.access(INSTALL_PYTHON, os.X_OK):
-        command = [INSTALL_PYTHON, '-mpre_commit']
+    if importlib.util.find_spec('pre_commit'):
+        command = [sys.executable, '-mpre_commit']
     elif shutil.which('pre-commit'):
         command = ['pre-commit']
     else:
-        raise SystemExit('`pre-commit` not found.')
-    command += [
-        'hook-impl', f'--config={config}', '--hook-type=pre-commit', '--skip-on-missing-config', '--hook-dir',
-        os.path.realpath(os.path.dirname(__file__)), '--', *sys.argv[1:]
-    ]
+        raise SystemExit('pre-commit: `pre-commit` is not installed')
+    command += ['hook-impl', f'--config={config}', '--hook-type=pre-commit']
+    if not work:
+        command.append('--skip-on-missing-config')
+    command += ['--hook-dir', os.path.realpath(os.path.dirname(__file__)), '--', *sys.argv[1:]]
     os.execvp(command[0], command)
 
 

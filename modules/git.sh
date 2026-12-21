@@ -24,8 +24,9 @@ link_gitconfig() {
     link "$DOTFILES_DIR/.gitconfig" "$HOME/.gitconfig"
 }
 
-# core.hooksPath in .gitconfig points at ~/.git_template/hooks, so every repo
-# on the machine runs these hooks instead of its own .git/hooks.
+# core.hooksPath in .gitconfig points at the hooks in this repo, so every repo
+# on the machine runs them instead of its own .git/hooks. The link is for repos
+# whose own config still names ~/.git_template/hooks.
 link_hooks() {
     section "Linking ~/.git_template"
     link "$DOTFILES_DIR/.git_template" "$HOME/.git_template"
