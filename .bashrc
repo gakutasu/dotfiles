@@ -168,3 +168,6 @@ source ~/ros2_alias.sh
 
 # secrets
 source ~/.secrets/.secrets
+
+# machine-local overrides (untracked)
+[ -f ~/.bashrc.local ] && source ~/.bashrc.local
