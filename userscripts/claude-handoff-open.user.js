@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
 // @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      6
+// @version      7
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
@@ -59,7 +59,9 @@
       --chb-border:var(--borderColor-default,#d1d9e0); }
     .chb-severe { --chb-fg:var(--fgColor-severe,#bc4c00); --chb-bg:var(--bgColor-severe-muted,#fff1e5);
       --chb-border:var(--borderColor-severe-muted,rgba(251,143,68,.4)); }
-    .chb-row { margin-left:0; margin-right:12px; }
+    .chb-slot { display:inline-flex; justify-content:flex-start; flex:none; width:11.5em; margin-right:12px; }
+    .chb-slot .chb { margin-left:0; }
+    .chb-reason { flex:none; min-width:8.5em; text-align:right; justify-content:flex-end; }
     .chb-muted { --chb-fg:var(--fgColor-muted,#59636e); --chb-bg:transparent;
       --chb-border:var(--borderColor-muted,#d1d9e0b3); border-style:dashed; opacity:.75; }
     @keyframes chb-pulse { 50% { opacity:.25; } }
@@ -108,6 +110,23 @@
   const reasonOf = (row) => [...row.querySelectorAll('span, div, p')].reverse()
     .find((el) => !el.closest('.claude-handoff-btn') && REASON.test(el.textContent.trim()));
 
+  // Put the label in a fixed-width slot just left of the reason column, whatever the
+  // direction of the flex container GitHub lays that column out in.
+  const place = (row, reason, b) => {
+    let cell = reason;
+    while (cell.parentElement && cell.parentElement !== row) {
+      const parent = cell.parentElement;
+      if (getComputedStyle(parent).display.includes('flex') && parent.children.length > 1) break;
+      cell = parent;
+    }
+    cell.classList.add('chb-reason');
+    const slot = document.createElement('span');
+    slot.className = 'chb-slot';
+    slot.appendChild(b);
+    const reverse = getComputedStyle(cell.parentElement).flexDirection === 'row-reverse';
+    cell.insertAdjacentElement(reverse ? 'afterend' : 'beforebegin', slot);
+  };
+
   const decorate = () => {
     style();
     // Notification rows.
@@ -117,14 +136,13 @@
       const key = s ? JSON.stringify(s) : '';
       const old = row.querySelector('.claude-handoff-btn');
       if (old && old.dataset.key === key) continue;
-      old?.remove();
+      (old?.closest('.chb-slot') || old)?.remove();
       if (!s) continue;
       const b = badge(s);
       b.dataset.key = key;
       const reason = reasonOf(row);
       if (reason) {
-        b.classList.add('chb-row');
-        reason.insertAdjacentElement('beforebegin', b);
+        place(row, reason, b);
       } else {
         (repoLine(row) || link.parentElement).appendChild(b);
       }
