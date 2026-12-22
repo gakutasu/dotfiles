@@ -217,9 +217,10 @@ def status(wanted: list[str] = ()) -> dict:
         rec = load_json(f, {})
         if rec.get('github'):
             busy = session_busy(rec)
+            doing = '下書きを読んでいる' if rec.get('memo') else '下書きを作っている'
             put(rec['github'],
                 'working' if busy else 'ready',
-                reason='セッションが下書きを読んでいる' if busy else '質問を出して待っている',
+                reason=doing if busy else '質問を出して待っている',
                 session=rec['name'],
                 url=rec['url'])
 
