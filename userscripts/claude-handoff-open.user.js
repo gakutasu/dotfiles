@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
 // @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      13
+// @version      14
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
@@ -63,7 +63,8 @@
       --chb-border:var(--borderColor-severe-muted,rgba(251,143,68,.4)); }
     .chb-slot { display:inline-flex; justify-content:flex-start; flex:none; width:11.5em; margin-right:12px; }
     .chb-slot .chb { margin-left:0; }
-    .chb-reason { flex:none; width:10em; min-width:10em; text-align:right; justify-content:flex-end; }
+    .chb-reason { flex:none; width:11em; min-width:11em; text-align:right; justify-content:flex-end; white-space:nowrap; }
+    .chb-reason * { white-space:nowrap; }
     .chb-muted { --chb-fg:var(--fgColor-muted,#59636e); --chb-bg:transparent;
       --chb-border:var(--borderColor-muted,#d1d9e0b3); border-style:dashed; opacity:.75; }
     .chb-group { display:inline-flex; align-items:center; gap:4px; vertical-align:middle; }
