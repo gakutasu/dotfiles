@@ -75,7 +75,7 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
     ├── agents/                     # Claude Code 専用サブエージェント(今は空)
     ├── hooks/                      # 安全のガード(bash_guard)、メモリと引き継ぎメモの同期、ステータス行と利用率、セッションタイトル、履歴の移行
     ├── rules/                      # Claude Code 専用ルール(Codex には渡さない)
-    └── skills/                     # /commit, /pr, /issue, pr-review, codex-consult, duty, away
+    └── skills/                     # /commit, /pr, /issue, pr-review, codex-consult, patrol, away
 ```
 
 ## デスクトップアプリ
@@ -110,7 +110,7 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 
 ## Claude Code
 
-全体の構成(当番、フック、メモリ、Codex のつながり)は、図と表で [.claude/README.md](.claude/README.md) にまとめてある。
+全体の構成(パトロール、フック、メモリ、Codex のつながり)は、図と表で [.claude/README.md](.claude/README.md) にまとめてある。
 
 `modules/claude.sh` が以下を行う。
 

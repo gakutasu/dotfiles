@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """PreToolUse guard for Bash, Monitor, Edit, Write, MCP and the worktree tools.
 
+It also watches PostToolUse (AskUserQuestion) and UserPromptSubmit, to see the
+user answer a session that waits for them (below).
+
 Always:
   deny  a build on the robot side: inside an ssh command line, on a remote
         mount (sshfs and the like), or under a robot mount point (~/*_robot,
@@ -13,17 +16,33 @@ unattended (see the away skill; the mode was called night mode before), also:
         are not GET or HEAD, ssh / scp / rsync to any host not listed in
         NIGHT_SSH_ALLOW, sudo / pkexec, anything but reading on the robot side,
         changes to Claude's own configuration (CONFIG_PATHS), MCP tools that
-        are not on the read list (night_mcp), and command lines this hook
-        cannot parse
+        are not on the read list (night_mcp), tmux commands that type into a
+        pane (send-keys, paste-buffer and the like; typed text counts as the
+        user's), and command lines this hook cannot parse
 
 Night mode is switched by a no-op command that this hook intercepts:
   : bash_guard away-on | away-off | status   (night-on / night-off still work)
 The command is always denied; the reason carries the answer. A session whose
 `: bash_guard status` runs instead of being denied does not have the hook.
-A session started with BASH_GUARD_NIGHT=locked in its environment (the duty
-session) is in away mode for good: away-off is refused.
-A session started with BASH_GUARD_NIGHT=until-user (claude-handoff-notify) is in
-away mode until it runs away-off, which it does once the user has answered.
+A session started with BASH_GUARD_NIGHT=locked in its environment (the patrol
+session) is in away mode for good: away-off is refused. It may run
+pending_review.py only to show or delete a pending review, not to create one.
+
+A session that waits for the user is in away mode until the user acts, whatever
+its environment, in tmux or resumed in VS Code. claude-handoff-notify marks it:
+it picks the session id, creates UNTIL_DIR/<id> and starts
+`claude --session-id <id>` (BASH_GUARD_NIGHT=until-user still works). away-off
+is refused there; only this hook releases it (writes <id>.released), on
+  PostToolUse of AskUserQuestion with answers, once the transcript shows the
+    call and the model did not fill the answers in itself
+  UserPromptSubmit after the first one (the first is notify's own prompt); the
+    prompt id is kept in <id>.pending and counts once the transcript shows the
+    prompt came from a person (origin human), since scheduled wakeups, task
+    notifications and messages from other sessions fire UserPromptSubmit too
+Only such a session may push its own branch from a patrol clone (patrol_push).
+Released sessions older than UNTIL_MAX_AGE are removed from UNTIL_DIR, at most
+once per CLEAN_EVERY; a session not released keeps its file, since removing it
+would release it. For these two events the hook prints nothing.
 
 CLAUDE.md states the same rules in prose. This hook is the part that does not
 depend on the model following them, which matters when nobody is watching.
@@ -44,6 +63,17 @@ import time
 
 STATE_DIR = os.path.expanduser("~/.cache/claude-bash-guard/night")
 NIGHT_MAX_IDLE = 24 * 3600
+UNTIL_DIR = os.path.expanduser("~/.cache/claude-bash-guard/until-user")
+UNTIL_MAX_AGE = 7 * 24 * 3600
+CLEAN_EVERY = 3600
+# Only the end of the transcript is searched for a prompt or a question.
+TRANSCRIPT_TAIL = 8 << 20
+PENDING_MAX = 20
+# A faked prompt in the transcript would release a session that waits for the user.
+TRANSCRIPT = re.compile(r"(^|/)\.claude/projects/[^/]+/[^/]+\.jsonl$")
+PATROL_REVIEW_READ = {"show", "delete"}
+# Set from the hook input, for patrol_push.
+SESSION_ID = ""
 # shlex is quadratic in the length of one token; past this size only the
 # coarse check runs, so the hook stays inside its timeout.
 MAX_PARSE = 100_000
@@ -52,15 +82,19 @@ CONTROL = re.compile(r"^\s*:\s+bash_guard\s+(away-on|away-off|night-on|night-off
 LOCK_ENV = "BASH_GUARD_NIGHT"
 UNTIL_USER = "until-user"
 # Claude's own configuration, which an unattended session must not change.
-# Skill texts and rules are left out on purpose: the duty session tunes its own.
+# Skill texts and rules are left out on purpose: the patrol session tunes its own.
 CONFIG_PATHS = (
     "~/.claude/hooks/", "~/.claude/settings.json", "~/.claude/settings.local.json", "~/.claude/CLAUDE.md",
     "~/dotfiles/.claude/hooks/", "~/dotfiles/.claude/settings.json", "~/dotfiles/.claude/CLAUDE.md",
-    "~/dotfiles/.local/bin/claude-duty.sh", "~/dotfiles/.config/systemd/user/",
-    "~/.local/bin/claude-duty.sh", "~/.config/systemd/user/", "~/.cache/claude-bash-guard/",
-    # The duty session's scripts: pending_review.py is the only way it writes to GitHub.
-    "~/dotfiles/.claude/skills/duty/pending_review.py", "~/dotfiles/.claude/skills/duty/watch.py",
-    "~/.claude/skills/duty/pending_review.py", "~/.claude/skills/duty/watch.py", "~/.claude/duty/pending.json",
+    "~/dotfiles/.local/bin/claude-patrol.sh", "~/dotfiles/.config/systemd/user/",
+    "~/.local/bin/claude-patrol.sh", "~/.config/systemd/user/", "~/.cache/claude-bash-guard/",
+    # The patrol session's scripts: pending_review.py is the only way it writes to GitHub.
+    "~/dotfiles/.claude/skills/patrol/pending_review.py", "~/dotfiles/.claude/skills/patrol/watch.py",
+    "~/.claude/skills/patrol/pending_review.py", "~/.claude/skills/patrol/watch.py", "~/.claude/patrol/pending.json",
+    # What starts and marks a session that waits for the user.
+    "~/.local/bin/claude-handoff-notify", "~/.local/bin/claude-handoff-open",
+    "~/dotfiles/.local/bin/claude-handoff-notify", "~/dotfiles/.local/bin/claude-handoff-open",
+    "~/dotfiles/userscripts/", "~/.config/claude-handoff/", "~/.claude/handoff/",
 )  # fmt: skip
 # Project settings can switch hooks off too.
 CONFIG_ANYWHERE = re.compile(r"(^|/)\.claude/settings(\.local)?\.json$")
@@ -124,11 +158,18 @@ GIT_READ = {
     "blame", "describe", "cat-file", "grep", "shortlog", "reflog",
 }  # fmt: skip
 GH_OPTIONS_WITH_ARG = {"-R", "--repo", "--hostname"}
-# The duty session may push a branch of its own from its private clones.
-DUTY_REPOS = "~/.claude/duty/repos/"
-DUTY_BRANCHES = os.path.expanduser("~/.cache/claude-bash-guard/duty-branches.json")
+# tmux commands that type into a pane. tmux takes any unambiguous prefix of a name.
+TMUX_INPUT = ("send-keys", "paste-buffer", "load-buffer", "set-buffer")
+TMUX_INPUT_ALIASES = {"send", "pasteb", "loadb", "setb"}
+TMUX_OTHER_ALIASES = {"set"}
+TMUX_GLOBAL_WITH_ARG = set("cfLST")
+# A session the patrol started (one that waits for the user) may push a branch of its own from the patrol clones.
+PATROL_REPOS = "~/.claude/patrol/repos/"
+PATROL_BRANCHES = os.path.expanduser("~/.cache/claude-bash-guard/patrol-branches.json")
 PUSH_OPTIONS = {"-u", "--set-upstream", "-v", "--verbose", "-q", "--quiet", "-n", "--dry-run", "--porcelain", "--progress"}
-DUTY_BRANCH = re.compile(r"^(feature|fix|hotfix|bugfix|docs|chore|ci|refactor|test)/\w[\w.-]*(/[\w.-]+)*$")
+# The hook gets 5 s (settings.json); past that Claude Code runs the command anyway.
+PUSH_BUDGET = 3.5
+PATROL_BRANCH = re.compile(r"^(feature|fix|hotfix|bugfix|docs|chore|ci|refactor|test)/\w[\w.-]*(/[\w.-]+)*$")
 # Settings that send a push somewhere other than the named branch of origin.
 PUSH_CONFIG = r"^(remote\.origin\.(push|pushurl|mirror)|push\.(recursesubmodules|followtags|pushoption))$"
 GH_READ = {
@@ -182,7 +223,8 @@ COARSE_BUILD = re.compile(r"(?<![\w./-])(colcon\s+build|catkin\s+build|catkin_ma
 REMOTE_PATH = re.compile(r"^(?:[^/:@\s]+@)?([^/:\s]+):")
 
 READ_HINT = "読むだけのコマンド（ls、cat、grep、git status など）は通る"
-NO_CONFIG = "離席モードでは Claude Code の設定（フック、settings.json、CLAUDE.md、当番の起動と unit、当番のスクリプトと保留レビューの記録）を書き換えない。変えたい時は報告の「ユーザーが決めること」に書く"
+NO_CONFIG = "離席モードでは Claude Code の設定（フック、settings.json、CLAUDE.md、パトロールの起動と unit、パトロールのスクリプトと保留レビューの記録、裏のセッションの起動スクリプトと状態）を書き換えない。変えたい時は報告の「ユーザーが決めること」に書く"
+NO_TMUX_INPUT = "離席モードでは tmux で端末に文字を送らない（send-keys、paste-buffer など。送った文字はユーザーの入力として記録される）: %s"
 NO_WORKTREE = "git worktree は使わない（CLAUDE.md）。必要なら、作る前にユーザーに聞く"
 
 
@@ -381,6 +423,49 @@ def gh_writes(args):
     return not (len(rest) > 1 and rest[1] in GH_READ.get(group, ()))
 
 
+def tmux_input_command(name):
+    """Whether tmux would read `name` as a command that types into a pane."""
+    if name in TMUX_INPUT_ALIASES:
+        return True
+    if not name or name.startswith("-") or name in TMUX_OTHER_ALIASES:
+        return False
+    return any(command.startswith(name) for command in TMUX_INPUT)
+
+
+def tmux_types(args, depth=0):
+    """Whether a tmux command line (the words after `tmux`) types into a pane."""
+    i, nested = 0, []
+    while i < len(args) and args[i].startswith("-") and len(args[i]) > 1:
+        arg = args[i]
+        i += 1
+        if arg == "--":
+            break
+        for j, letter in enumerate(arg[1:], 2):
+            if letter in TMUX_GLOBAL_WITH_ARG:
+                nested.append(arg[j:] or (args[i] if i < len(args) else ""))
+                i += 0 if arg[j:] else 1
+                break
+    expect = True
+    for arg in args[i:]:
+        if expect and tmux_input_command(arg.rstrip(";")):
+            return True
+        expect = arg.endswith(";")
+        nested.append(arg)
+    # Commands inside an argument: if-shell, bind-key, run-shell, new-window and -c take them.
+    for text in nested:
+        if depth >= 3 or not any(c.isspace() for c in text):
+            continue
+        try:
+            words = shlex.split(text)
+        except ValueError:
+            continue
+        if tmux_types(words, depth + 1):
+            return True
+        if any(os.path.basename(w) == "tmux" and tmux_types(words[k + 1 :], depth + 1) for k, w in enumerate(words)):
+            return True
+    return False
+
+
 def without_redirects(words):
     """`words` minus output redirections such as `2>&1` and `>/tmp/log`."""
     out, skip = [], False
@@ -396,30 +481,54 @@ def without_redirects(words):
     return out
 
 
-def git_out(clone, *args):
+def run_git(clone, args, deadline):
+    """The finished git process, or None when it failed to run or the time is up."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return None
     try:
-        done = subprocess.run(["git", "-C", clone, *args], capture_output=True, text=True, timeout=5)
+        return subprocess.run(
+            ["git", "-C", clone, *args], capture_output=True, text=True, timeout=left,
+            stdin=subprocess.DEVNULL, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"),
+        )  # fmt: skip
     except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def git_out(clone, *args, deadline=None):
+    done = run_git(clone, args, deadline or time.monotonic() + PUSH_BUDGET)
+    if done is None:
         return None
     return done.stdout if done.returncode == 0 else ("" if done.returncode == 1 else None)
 
 
-def load_duty_branches(path=None):
+def remote_branch(clone, branch, deadline=None):
+    """Whether origin has the branch: True, False, or None when that is not known."""
+    done = run_git(
+        clone, ("ls-remote", "--exit-code", "--heads", "origin", "refs/heads/" + branch),
+        deadline or time.monotonic() + PUSH_BUDGET,
+    )  # fmt: skip
+    return None if done is None else {0: True, 2: False}.get(done.returncode)
+
+
+def load_patrol_branches(path=None):
     try:
-        with open(path or DUTY_BRANCHES) as f:
+        with open(path or PATROL_BRANCHES) as f:
             return json.load(f)
     except (OSError, ValueError):
         return {}
 
 
-def duty_push(raw, args, cwd, home, path=None):
-    """Whether this `git push` is the duty session pushing a branch of its own.
+def patrol_push(raw, args, cwd, home, path=None):
+    """Whether this `git push` is a session the patrol started pushing a branch of its own.
 
     Only `git [-C dir]... push [-u|-v|-q|-n...] origin <prefix>/<name>` from a clone under
-    DUTY_REPOS whose origin is github.com/<owner>/<repo> passes, and only for a branch that
-    origin does not have yet or that this rule let through before.
+    PATROL_REPOS whose origin is github.com/<owner>/<repo> passes, with nothing before `git`
+    (a wrapper such as `env -C` would run it somewhere else), and only for a branch that origin
+    does not have yet or that this rule let through before. Anything not known denies.
     """
-    if not night_locked() or any(re.match(r"^GIT_\w*=", w) for w in raw):
+    deadline = time.monotonic() + PUSH_BUDGET
+    if night_locked() or not waiting_for_user(SESSION_ID) or without_redirects(raw)[:1] != ["git"]:
         return False
     words = without_redirects(args)
     if "push" not in words:
@@ -433,30 +542,32 @@ def duty_push(raw, args, cwd, home, path=None):
     if any(o not in PUSH_OPTIONS and not re.fullmatch(r"-[uvqn]+", o) for o in options):
         return False
     rest = [w for w in tail if not w.startswith("-")]
-    if len(rest) != 2 or rest[0] != "origin" or not DUTY_BRANCH.match(rest[1]) or ".." in rest[1]:
+    if len(rest) != 2 or rest[0] != "origin" or not PATROL_BRANCH.match(rest[1]) or ".." in rest[1]:
         return False
     branch = rest[1]
-    repos = os.path.realpath(home + DUTY_REPOS[1:].rstrip("/"))
+    repos = os.path.realpath(home + PATROL_REPOS[1:].rstrip("/"))
     clone = os.path.realpath(cwd)
     parts = os.path.relpath(clone, repos).split(os.sep)
     if len(parts) != 2 or parts[0] in (".", ".."):
         return False
     owner, repo = parts
-    url = git_out(clone, "remote", "get-url", "--push", "--all", "origin")
-    if not url or not re.fullmatch(r"(git@github\.com:|ssh://git@github\.com/|https://github\.com/)%s/%s(\.git)?\n"
-                                    % (re.escape(owner), re.escape(repo)), url):
-        return False
-    if git_out(clone, "config", "--get-regexp", PUSH_CONFIG) != "":
+    # The fetch URL too: ls-remote below asks that one.
+    for which in (("--push",), ()):
+        url = git_out(clone, "remote", "get-url", *which, "--all", "origin", deadline=deadline)
+        if not url or not re.fullmatch(r"(git@github\.com:|ssh://git@github\.com/|https://github\.com/)%s/%s(\.git)?\n"
+                                        % (re.escape(owner), re.escape(repo)), url):
+            return False
+    if git_out(clone, "config", "--get-regexp", PUSH_CONFIG, deadline=deadline) != "":
         return False
     key = "%s/%s:%s" % (owner, repo, branch)
-    known = load_duty_branches(path)
-    exists = git_out(clone, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/" + branch)
-    if exists and key not in known:
+    known = load_patrol_branches(path)
+    exists = remote_branch(clone, branch, deadline)
+    if exists is None or (exists and key not in known):
         return False
     known[key] = time.strftime("%Y-%m-%dT%H:%M:%S")
     try:
-        os.makedirs(os.path.dirname(path or DUTY_BRANCHES), exist_ok=True)
-        with open(path or DUTY_BRANCHES, "w") as f:
+        os.makedirs(os.path.dirname(path or PATROL_BRANCHES), exist_ok=True)
+        with open(path or PATROL_BRANCHES, "w") as f:
             json.dump(known, f, indent=1, sort_keys=True)
     except OSError:
         return False
@@ -611,7 +722,7 @@ def config_file(path, home, mounts, ancestors=False):
         return False
     entries = config_entries(home)
     for candidate in {path, os.path.realpath(path)}:
-        if CONFIG_ANYWHERE.search(candidate):
+        if CONFIG_ANYWHERE.search(candidate) or TRANSCRIPT.search(candidate):
             return True
         for entry, is_dir in entries:
             if candidate == entry or (is_dir and candidate.startswith(entry + "/")):
@@ -685,6 +796,45 @@ def config_touch(program, args, words, cwd, home, mounts):
     return None
 
 
+def patrol_review(program, args):
+    """In the patrol session: why this runs pending_review.py for more than show or delete, or None."""
+    deny = "パトロールは保留中のレビューを置かない（pending_review.py は show と delete だけ）。置き直しは裏のセッションに頼む"
+    if re.fullmatch(r"python(\d+(\.\d+)*)?", program):
+        script, i = None, 0
+        while i < len(args) and script is None:
+            arg = args[i]
+            i += 1
+            if arg == "--":
+                script = args[i] if i < len(args) else "-"
+                i += 1
+            elif arg.startswith("--"):
+                continue
+            elif arg.startswith("-") and len(arg) > 1:
+                for j, letter in enumerate(arg[1:], 2):
+                    if letter in "cmWX":
+                        value = arg[j:] or (args[i] if i < len(args) else "")
+                        i += 0 if arg[j:] else 1
+                        if letter == "c":
+                            return None
+                        if letter == "m":
+                            script = value.rsplit(".", 1)[-1] + ".py"
+                        break
+            else:
+                script = arg
+        if script is None and not any(a in ("-V", "--version", "-h", "--help") for a in args):
+            script = "-"
+        if script == "-":
+            return "パトロールは標準入力から Python のスクリプトを実行しない（pending_review.py を通す道になる）。スクリプトはファイルに書いて実行する"
+        if script is None:
+            return None
+        program, args = os.path.basename(script), args[i:]
+    if program != "pending_review.py":
+        return None
+    if args[:1] and args[0] in PATROL_REVIEW_READ:
+        return None
+    return deny
+
+
 class Walk:
     """Working-directory tracking across cd, pushd / popd and subshells."""
 
@@ -731,6 +881,8 @@ def inspect(text, cwd, home, mounts, night=False, remote=None, depth=0):
             yield from inspect(body, cwd, home, mounts, night, remote, depth + 1)
 
     walk = Walk(cwd, home)
+    # The `\;` that separates tmux commands splits the line here too.
+    after_tmux = False
     for raw in simple_commands(text):
         if raw in ("(", ")"):
             walk.paren(raw)
@@ -742,7 +894,13 @@ def inspect(text, cwd, home, mounts, night=False, remote=None, depth=0):
             continue
         program, args = os.path.basename(words[0]), words[1:]
 
-        if program in ("cd", "pushd", "popd"):
+        if program == "tmux":
+            after_tmux = True
+            if night and tmux_types(args):
+                yield NO_TMUX_INPUT % " ".join(words)[:120]
+        elif night and after_tmux and tmux_input_command(words[0]):
+            yield NO_TMUX_INPUT % " ".join(words)[:120]
+        elif program in ("cd", "pushd", "popd"):
             if not remote:
                 walk.step(program, args)
         elif program in SHELLS:
@@ -784,11 +942,11 @@ def inspect(text, cwd, home, mounts, night=False, remote=None, depth=0):
             rest = positional(args, GIT_OPTIONS_WITH_ARG)
             if rest[:2] == ["worktree", "add"]:
                 yield NO_WORKTREE
-            elif night and rest[:1] == ["push"] and (remote or not duty_push(raw, args, walk.cwd, home)):
+            elif night and rest[:1] == ["push"] and (remote or not patrol_push(raw, args, walk.cwd, home)):
                 yield (
-                    "離席モードでは git push しない（当番だけは、自分の clone %s から "
+                    "離席モードでは git push しない（パトロールが起動した裏のセッションだけは、パトロールの clone %s から "
                     "`git push -u origin <fix/ などの接頭辞>/<名前>` で自分のブランチを push できる）。"
-                    "報告の「ユーザーが決めること」に書く: %s" % (DUTY_REPOS, " ".join(words)[:120])
+                    "報告の「ユーザーが決めること」に書く: %s" % (PATROL_REPOS, " ".join(words)[:120])
                 )
         elif program in ("curl", "wget") or program in HTTPIE:
             writes = {"curl": curl_writes, "wget": wget_writes}.get(program, httpie_writes)
@@ -810,6 +968,10 @@ def inspect(text, cwd, home, mounts, night=False, remote=None, depth=0):
                     args[:3]
                 )
 
+        if not remote and night_locked():
+            why = patrol_review(program, args)
+            if why:
+                yield why
         if night and not remote:
             why = robot_touch(program, args, words, walk.cwd, home, mounts)
             if why:
@@ -884,13 +1046,170 @@ def until_user(env=None):
     return (os.environ if env is None else env).get(LOCK_ENV) == UNTIL_USER
 
 
-def night_mode(session_id, state_dir=None, now=None, touch=False, env=None):
+def waiting_for_user(session_id, until_dir=None, transcript=None, env=None, state_dir=None):
+    """Whether the session waits for the user: it has an until-user file (or env) and is not released."""
+    path = flag_path(session_id, until_dir or UNTIL_DIR)
+    if os.path.exists(path + ".released"):
+        return False
+    if not os.path.exists(path):
+        # The environment of an older notify; its away-off left the marker in STATE_DIR.
+        if not until_user(env) or os.path.exists(flag_path(session_id, state_dir) + ".released"):
+            return False
+    return not (transcript and confirm_pending(path, transcript))
+
+
+def release(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".released", "w", encoding="utf-8") as f:
+        f.write(str(int(time.time())))
+    try:
+        os.remove(path + ".pending")
+    except OSError:
+        pass
+
+
+def transcript_entries(transcript, needles):
+    """Entries at the end of the transcript whose line contains one of `needles`."""
+    try:
+        with open(transcript, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - TRANSCRIPT_TAIL))
+            data = f.read()
+    except (OSError, TypeError):
+        return []
+    needles = [n.encode() for n in needles if n]
+    found = []
+    for line in data.splitlines():
+        if any(n in line for n in needles):
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                found.append(entry)
+    return found
+
+
+def prompt_entry(entry):
+    """Whether a transcript entry is the prompt of a turn, not a tool result."""
+    content = (entry.get("message") or {}).get("content")
+    return entry.get("type") == "user" and not (
+        isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+    )
+
+
+def person_prompt(entry):
+    """Whether a prompt entry came from a person, not a wakeup, notification or another session."""
+    if entry.get("isMeta") or entry.get("isCompactSummary"):
+        return False
+    # Compaction summaries and interruptions carry no origin.
+    origin = entry.get("origin")
+    return isinstance(origin, dict) and origin.get("kind") == "human"
+
+
+def confirm_pending(path, transcript):
+    """Release the session if a pending prompt came from a person. Returns whether it did."""
+    try:
+        with open(path + ".pending", encoding="utf-8") as f:
+            ids = f.read().split()
+    except OSError:
+        return False
+    if not ids:
+        return False
+    decided = set()
+    for entry in transcript_entries(transcript, ['"%s"' % i for i in ids]):
+        if entry.get("promptId") not in ids or not prompt_entry(entry):
+            continue
+        if person_prompt(entry):
+            release(path)
+            return True
+        decided.add(entry["promptId"])
+    if decided:
+        with open(path + ".pending", "w", encoding="utf-8") as f:
+            f.write("".join(i + "\n" for i in ids if i not in decided))
+    return False
+
+
+def prefilled(transcript, tool_use_id):
+    """Whether the answers of this AskUserQuestion may not be the user's.
+
+    True when the model wrote them into its own call, and when the call is not in the transcript.
+    """
+    if not tool_use_id:
+        return True
+    for entry in transcript_entries(transcript, ['"%s"' % tool_use_id]):
+        content = (entry.get("message") or {}).get("content")
+        for block in content if isinstance(content, list) else ():
+            if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id") == tool_use_id:
+                return bool((block.get("input") or {}).get("answers"))
+    return True
+
+
+def observe(data, until_dir=None, env=None):
+    """PostToolUse and UserPromptSubmit: release a session that waits for the user once the user acts."""
+    session_id = data.get("session_id") or ""
+    if not session_id or not waiting_for_user(session_id, until_dir, env=env):
+        return
+    path = flag_path(session_id, until_dir or UNTIL_DIR)
+    transcript = data.get("transcript_path")
+    event = data.get("hook_event_name")
+    if event == "PostToolUse" and data.get("tool_name") == "AskUserQuestion":
+        response = data.get("tool_response")
+        if isinstance(response, dict) and response.get("answers") and not prefilled(transcript, data.get("tool_use_id")):
+            release(path)
+    elif event == "UserPromptSubmit" and not data.get("agent_id"):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if not os.path.exists(path + ".seen"):
+            open(path + ".seen", "w", encoding="utf-8").close()
+            return
+        if confirm_pending(path, transcript):
+            return
+        prompt_id = data.get("prompt_id")
+        if prompt_id:
+            try:
+                with open(path + ".pending", encoding="utf-8") as f:
+                    ids = f.read().split()
+            except OSError:
+                ids = []
+            ids = (ids + [prompt_id])[-PENDING_MAX:]
+            with open(path + ".pending", "w", encoding="utf-8") as f:
+                f.write("".join(i + "\n" for i in ids))
+
+
+def clean_until(until_dir=None, now=None):
+    """Remove the files of sessions released more than UNTIL_MAX_AGE ago, at most once per CLEAN_EVERY."""
+    until_dir = until_dir or UNTIL_DIR
+    now = now or time.time()
+    stamp = os.path.join(until_dir, ".cleaned")
+    try:
+        if now - os.path.getmtime(stamp) < CLEAN_EVERY:
+            return
+    except OSError:
+        if not os.path.isdir(until_dir):
+            return
+    open(stamp, "w", encoding="utf-8").close()
+    for name in os.listdir(until_dir):
+        if name.startswith(".") or not name.endswith(".released"):
+            continue
+        base = os.path.join(until_dir, name[: -len(".released")])
+        try:
+            if now - os.path.getmtime(base + ".released") <= UNTIL_MAX_AGE:
+                continue
+        except OSError:
+            continue
+        # .released goes last: a session left with its flag and no marker waits again.
+        for suffix in ("", ".seen", ".pending", ".released"):
+            try:
+                os.remove(base + suffix)
+            except OSError:
+                pass
+
+
+def night_mode(session_id, state_dir=None, now=None, touch=False, env=None, until_dir=None, transcript=None):
     """Whether away mode is on. It lapses after a day without a tool call."""
-    if night_locked(env):
+    if night_locked(env) or waiting_for_user(session_id, until_dir, transcript, env, state_dir):
         return True
     path = flag_path(session_id, state_dir)
-    if until_user(env) and not os.path.exists(path + ".released"):
-        return True
     try:
         active = (now or time.time()) - os.path.getmtime(path) < NIGHT_MAX_IDLE
         if active and touch:
@@ -900,11 +1219,13 @@ def night_mode(session_id, state_dir=None, now=None, touch=False, env=None):
     return active
 
 
-def control(action, data, state_dir=None, env=None):
+def control(action, data, state_dir=None, env=None, until_dir=None):
     """Switch or report away mode. Returns the text to hand back."""
     session_id = data.get("session_id") or ""
     path = flag_path(session_id, state_dir)
     locked = night_locked(env)
+    transcript = data.get("transcript_path")
+    waiting = False
     note = ""
     try:
         if action in ("away-on", "night-on"):
@@ -916,19 +1237,24 @@ def control(action, data, state_dir=None, env=None):
                 note = "このセッションは離席モードに固定されている（%s=locked）。切れない。" % LOCK_ENV
             elif data.get("agent_id"):
                 note = "サブエージェントからは切れない。"
-            else:
-                if until_user(env):
-                    os.makedirs(os.path.dirname(path), exist_ok=True)
-                    open(path + ".released", "w", encoding="utf-8").close()
-                if os.path.exists(path):
-                    os.remove(path)
+            elif waiting_for_user(session_id, until_dir, transcript, env, state_dir):
+                note = "このセッションはユーザーの返事を待っている。away-off では切れない。ユーザーが質問に答えるか発言すると、フックが切る。"
+            elif os.path.exists(path):
+                os.remove(path)
+        waiting = waiting_for_user(session_id, until_dir, transcript, env, state_dir)
     except OSError as error:
         note = "切り替えに失敗した: %s。" % error
     cwd = data.get("cwd") or os.getcwd()
     side = "robot side" if robot_side(cwd, os.path.expanduser("~"), read_mounts()) else "local"
+    if locked:
+        mode = "on (locked)"
+    elif waiting:
+        mode = "on (until user)"
+    else:
+        mode = "on" if night_mode(session_id, state_dir, env=env, until_dir=until_dir) else "off"
     return "制御コマンドを受け取った（実行はしない）。%saway mode: %s, permission mode: %s, cwd: %s" % (
         note,
-        ("on (locked)" if locked else "on") if night_mode(session_id, state_dir, env=env) else "off",
+        mode,
         data.get("permission_mode") or "unknown",
         side,
     )
@@ -952,7 +1278,9 @@ def reason_for(data):
     tool_input = data.get("tool_input")
     tool_input = tool_input if isinstance(tool_input, dict) else {}
     cwd = data.get("cwd") or os.getcwd()
-    session_id = data.get("session_id") or ""
+    global SESSION_ID
+    session_id = SESSION_ID = data.get("session_id") or ""
+    away = functools.partial(night_mode, session_id, touch=True, transcript=data.get("transcript_path"))
     if tool in ("Bash", "Monitor"):
         command = tool_input.get("command") or ""
         match = CONTROL.match(command)
@@ -960,14 +1288,14 @@ def reason_for(data):
             return control(match.group(1), data)
         if sloppy_control(command):
             return "bash_guard の制御コマンドは、ほかのコマンドやコメントを付けず、単独で実行する（例: `: bash_guard status`）"
-        return decide(command, cwd, night=night_mode(session_id, touch=True))
+        return decide(command, cwd, night=away())
     if tool in ("Edit", "Write", "NotebookEdit"):
         path = tool_input.get("file_path") or tool_input.get("notebook_path")
-        return decide_edit(path, cwd, night=night_mode(session_id, touch=True))
+        return decide_edit(path, cwd, night=away())
     if isinstance(tool, str) and tool.startswith("mcp__"):
-        return night_mcp(tool) if night_mode(session_id, touch=True) else None
+        return night_mcp(tool) if away() else None
     if tool in ("Agent", "Task") and tool_input.get("isolation") == "remote":
-        if night_mode(session_id, touch=True):
+        if away():
             return "離席モードではクラウドのエージェント（isolation: remote）を起動しない。このフックが効かない"
         return None
     if tool == "EnterWorktree" or (tool in ("Agent", "Task") and tool_input.get("isolation") == "worktree"):
@@ -977,7 +1305,15 @@ def reason_for(data):
 
 def main():
     try:
-        reason = reason_for(json.loads(sys.stdin.buffer.read().decode("utf-8", "replace")))
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))
+        try:
+            clean_until()
+        except OSError:
+            pass
+        if data.get("hook_event_name") in ("PostToolUse", "UserPromptSubmit"):
+            observe(data)
+            return 0
+        reason = reason_for(data)
         if reason:
             json.dump(
                 {

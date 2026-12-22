@@ -9,13 +9,13 @@ import unittest
 from pathlib import Path
 
 SPEC = importlib.util.spec_from_file_location(
-    "duty_watch", Path(__file__).resolve().parents[1] / ".claude" / "skills" / "duty" / "watch.py"
+    "patrol_watch", Path(__file__).resolve().parents[1] / ".claude" / "skills" / "patrol" / "watch.py"
 )
 watch = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(watch)
 
-FULL_A = "e2cb49e42f3abd64b15e40f53a6db0bd49333873"
-FULL_B = "abcdef1234567890abcdef1234567890abcdef12"
+FULL_A = "e2cb49e42f3abd64b15e40f53a6db0bd49333873"  # pragma: allowlist secret
+FULL_B = "abcdef1234567890abcdef1234567890abcdef12"  # pragma: allowlist secret
 
 
 def note(tid, updated, reason="review_requested", number="91", title="Fuse odom"):
@@ -73,7 +73,7 @@ class DraftRefsTest(unittest.TestCase):
             old = h / "done" / "b-pr2-review.md"
             old.write_text("- PR: sbgisen/orion#2\n")
             os.utime(old, (time.time() - 60 * 86400,) * 2)
-            (h / "dotfiles-duty.md").write_text("- PR: sbgisen/other#9\n")
+            (h / "dotfiles-patrol.md").write_text("- PR: sbgisen/other#9\n")
             (h / "c-pr5-review.md").write_text("no pr line\n")
             refs = watch.draft_refs(h, time.time())
         self.assertEqual(refs, {"sbgisen/pochi#91", "sbgisen-confidential/albion_x_area#4"})
@@ -121,7 +121,7 @@ class LockTest(unittest.TestCase):
 
     def test_watcher_of_an_ended_session_is_stopped_and_replaced(self):
         with tempfile.TemporaryDirectory() as tmp:
-            proc, lock = self.hold(tmp, "duty/watch.py", owner=1111)
+            proc, lock = self.hold(tmp, "patrol/watch.py", owner=1111)
             held, status = watch.take_lock(lock, wait=5, owner=4242)
             self.assertEqual(status, "ok")
             self.assertIsNotNone(proc.wait(timeout=5))
@@ -130,7 +130,7 @@ class LockTest(unittest.TestCase):
 
     def test_watcher_of_the_same_session_is_left_running(self):
         with tempfile.TemporaryDirectory() as tmp:
-            proc, lock = self.hold(tmp, "duty/watch.py", owner=4242)
+            proc, lock = self.hold(tmp, "patrol/watch.py", owner=4242)
             self.assertEqual(watch.take_lock(lock, wait=1, owner=4242), (None, "same"))
             self.assertIsNone(proc.poll())
             self.assertEqual(watch.check(lock, 4242), "running")
@@ -144,15 +144,15 @@ class LockTest(unittest.TestCase):
 
     def test_unrelated_process_with_a_similar_path_is_not_a_watcher(self):
         with tempfile.TemporaryDirectory() as tmp:
-            proc, lock = self.hold(tmp, "notduty/watch.py", owner=1111)
-            watch.SELF = os.path.realpath(Path(tmp) / "duty" / "watch.py")
+            proc, lock = self.hold(tmp, "notpatrol/watch.py", owner=1111)
+            watch.SELF = os.path.realpath(Path(tmp) / "patrol" / "watch.py")
             self.assertFalse(watch.is_watcher(proc.pid))
             self.assertEqual(watch.take_lock(lock, wait=1, owner=4242), (None, "busy"))
             self.assertIsNone(proc.poll())
 
     def test_relative_script_path_is_resolved_from_its_cwd(self):
         with tempfile.TemporaryDirectory() as tmp:
-            script = Path(tmp) / "duty" / "watch.py"
+            script = Path(tmp) / "patrol" / "watch.py"
             script.parent.mkdir()
             script.write_text("import time; time.sleep(60)")
             proc = subprocess.Popen([sys.executable, "watch.py"], cwd=script.parent)

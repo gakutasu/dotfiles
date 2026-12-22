@@ -1,3 +1,4 @@
+import fcntl
 import importlib.util
 import os
 import subprocess
@@ -6,12 +7,12 @@ import unittest
 from pathlib import Path
 
 SPEC = importlib.util.spec_from_file_location(
-    "pending_review", Path(__file__).resolve().parents[1] / ".claude" / "skills" / "duty" / "pending_review.py"
+    "pending_review", Path(__file__).resolve().parents[1] / ".claude" / "skills" / "patrol" / "pending_review.py"
 )
 pr = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(pr)
 
-HEAD = "e2cb49e42f3abd64b15e40f53a6db0bd49333873"
+HEAD = "e2cb49e42f3abd64b15e40f53a6db0bd49333873"  # pragma: allowlist secret
 
 
 def review(**extra):
@@ -20,8 +21,12 @@ def review(**extra):
     return r
 
 
-def pending(rid):
-    return {"id": rid, "state": "PENDING", "user": {"login": "me"}}
+def pending(rid, body="summary"):
+    return {"id": rid, "state": "PENDING", "user": {"login": "me"}, "body": body}
+
+
+def record(rid, comments, body="summary"):
+    return {"id": rid, "body": pr.digest(body), "snapshot": pr.snapshot(comments)}
 
 
 class FakeGitHub:
@@ -31,6 +36,7 @@ class FakeGitHub:
         self.comments = comments or {}
         self.fail_post, self.error = fail_post, error
         self.calls = []
+        self.on_post = None
 
     def lists(self, path):
         self.calls.append((("--paginate", path), None))
@@ -50,13 +56,17 @@ class FakeGitHub:
         if "--method" in args and "POST" in args:
             if self.fail_post:
                 raise subprocess.CalledProcessError(1, "gh", stderr="gh: Unprocessable (HTTP 422)")
-            self.reviews.append(pending(99))
+            if self.on_post:
+                self.on_post()
+            self.reviews.append(pending(99, payload.get("body")))
             self.comments[99] = [{"id": 1, "body": "x"}]
-            return {"id": 99, "state": "PENDING", "html_url": "u"}
+            return {"id": 99, "state": "PENDING", "html_url": "u", "body": payload.get("body")}
         if "/reviews/" in path:
             if self.error:
                 raise subprocess.CalledProcessError(1, "gh", stderr=self.error)
-            return {"state": "COMMENTED", "submitted_at": "t", "body": "b"}
+            rid = int(path.rsplit("/", 1)[1])
+            found = [r for r in self.reviews if r["id"] == rid]
+            return found[0] if found else {"state": "COMMENTED", "submitted_at": "t", "body": "b"}
         return {"state": self.state, "head": {"sha": self.head}}
 
 
@@ -93,9 +103,7 @@ class PendingReviewTest(unittest.TestCase):
         self.assertEqual(out["id"], 99)
         payload = [p for a, p in fake.calls if p is not None][0]
         self.assertNotIn("event", payload)
-        record = pr.load_state(self.state)["o/r#5"]
-        self.assertEqual(record["id"], 99)
-        self.assertEqual(record["snapshot"], pr.snapshot([{"id": 1, "body": "x"}]))
+        self.assertEqual(pr.load_state(self.state)["o/r#5"], record(99, [{"id": 1, "body": "x"}]))
 
     def test_create_refuses_when_head_moved(self):
         self.use(FakeGitHub(head="f" * 40))
@@ -108,9 +116,24 @@ class PendingReviewTest(unittest.TestCase):
             pr.create("o/r", "5", review(), replace=True, state_path=self.state)
         self.assertEqual(self.deletes(fake), [])
 
-    def test_duty_review_edited_by_the_user_is_not_replaced(self):
-        pr.save_state({"o/r#5": {"id": 7, "snapshot": pr.snapshot([{"id": 1, "body": "x"}])}}, self.state)
+    def test_patrol_review_edited_by_the_user_is_not_replaced(self):
+        pr.save_state({"o/r#5": record(7, [{"id": 1, "body": "x"}])}, self.state)
         fake = self.use(FakeGitHub(reviews=[pending(7)], comments={7: [{"id": 1, "body": "edited"}]}))
+        self.assertRefusedToTouch(fake)
+
+    def test_patrol_review_whose_summary_the_user_edited_is_not_replaced(self):
+        pr.save_state({"o/r#5": record(7, [{"id": 1, "body": "x"}])}, self.state)
+        fake = self.use(FakeGitHub(reviews=[pending(7, "summary, edited")], comments={7: [{"id": 1, "body": "x"}]}))
+        self.assertRefusedToTouch(fake)
+        self.assertTrue(pr.show("o/r", "5", state_path=self.state)["edited"])
+
+    def test_old_record_without_body_is_not_untouched(self):
+        pr.save_state({"o/r#5": {"id": 7, "snapshot": pr.snapshot([{"id": 1, "body": "x"}])}}, self.state)
+        fake = self.use(FakeGitHub(reviews=[pending(7)], comments={7: [{"id": 1, "body": "x"}]}))
+        self.assertRefusedToTouch(fake)
+        self.assertTrue(pr.show("o/r", "5", state_path=self.state)["edited"])
+
+    def assertRefusedToTouch(self, fake):
         with self.assertRaises(pr.Refused):
             pr.create("o/r", "5", review(), replace=True, state_path=self.state)
         with self.assertRaises(pr.Refused):
@@ -118,14 +141,45 @@ class PendingReviewTest(unittest.TestCase):
         self.assertEqual(self.deletes(fake), [])
 
     def test_replace_deletes_only_the_untouched_recorded_review(self):
-        pr.save_state({"o/r#5": {"id": 7, "snapshot": pr.snapshot([{"id": 1, "body": "x"}])}}, self.state)
+        pr.save_state({"o/r#5": record(7, [{"id": 1, "body": "x"}])}, self.state)
         fake = self.use(FakeGitHub(reviews=[pending(7)], comments={7: [{"id": 1, "body": "x"}]}))
         pr.create("o/r", "5", review(), replace=True, state_path=self.state)
         self.assertEqual(self.deletes(fake), ["repos/o/r/pulls/5/reviews/7"])
         self.assertEqual(pr.load_state(self.state)["o/r#5"]["id"], 99)
 
+    def test_delete_removes_the_untouched_recorded_review(self):
+        pr.save_state({"o/r#5": record(7, [{"id": 1, "body": "x"}]), "o/r#6": record(8, [])}, self.state)
+        fake = self.use(FakeGitHub(reviews=[pending(7)], comments={7: [{"id": 1, "body": "x"}]}))
+        self.assertEqual(pr.delete("o/r", "5", state_path=self.state), {"deleted": 7})
+        self.assertEqual(self.deletes(fake), ["repos/o/r/pulls/5/reviews/7"])
+        self.assertEqual(list(pr.load_state(self.state)), ["o/r#6"])
+
+    def test_state_is_locked_from_read_to_write_back(self):
+        fake = self.use(FakeGitHub())
+        held = []
+
+        def try_lock():
+            with open(self.state + ".lock") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held.append(False)
+                except BlockingIOError:
+                    held.append(True)
+
+        fake.on_post = try_lock
+        pr.create("o/r", "5", review(), state_path=self.state)
+        self.assertEqual(held, [True])
+
+    def test_two_updates_in_a_row_keep_both_records(self):
+        self.use(FakeGitHub())
+        pr.create("o/r", "5", review(), state_path=self.state)
+        self.use(FakeGitHub())
+        pr.create("o/r", "6", review(), state_path=self.state)
+        self.assertEqual(sorted(pr.load_state(self.state)), ["o/r#5", "o/r#6"])
+        self.assertEqual(sorted(os.listdir(self.tmp.name)), ["pending.json", "pending.json.lock"])
+
     def test_failed_post_after_delete_drops_the_record(self):
-        pr.save_state({"o/r#5": {"id": 7, "snapshot": pr.snapshot([])}}, self.state)
+        pr.save_state({"o/r#5": record(7, [])}, self.state)
         self.use(FakeGitHub(reviews=[pending(7)], fail_post=True))
         with self.assertRaises(subprocess.CalledProcessError):
             pr.create("o/r", "5", review(), replace=True, state_path=self.state)
@@ -140,7 +194,7 @@ class PendingReviewTest(unittest.TestCase):
             pr.show("o/r", "5", state_path=self.state)
 
     def test_show_returns_submitted_comments(self):
-        pr.save_state({"o/r#5": {"id": 7, "snapshot": pr.snapshot([{"id": 1, "body": "x"}])}}, self.state)
+        pr.save_state({"o/r#5": record(7, [{"id": 1, "body": "x"}], body="b")}, self.state)
         self.use(FakeGitHub(comments={7: [{"id": 1, "body": "x", "path": "a.py", "line": None, "original_line": 3}]}))
         out = pr.show("o/r", "5", state_path=self.state)
         self.assertEqual(out["state"], "COMMENTED")

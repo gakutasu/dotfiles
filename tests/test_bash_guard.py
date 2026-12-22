@@ -14,6 +14,7 @@ SPEC = importlib.util.spec_from_file_location(
 )
 guard = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(guard)
+REMOTE_BRANCH = guard.remote_branch
 
 HOME = "/home/u"
 MOUNTS = [("/", "ext4"), ("/home/u/albion_robot", "fuse.sshfs"), ("/mnt/share", "nfs4")]
@@ -30,7 +31,7 @@ def at_night(command, cwd=LOCAL):
 
 
 class Unlocked(unittest.TestCase):
-    """Runs as a day session even when the test runner is the duty session."""
+    """Runs as a day session even when the test runner is the patrol session."""
 
     def setUp(self):
         patcher = mock.patch.dict("os.environ")
@@ -314,6 +315,55 @@ class NightTest(Case):
         self.assertIsNone(guard.decide_edit("/home/u/albion/src/a.py", LOCAL, HOME, MOUNTS, night=True))
 
 
+class TmuxTest(Case):
+    def test_typing_into_a_pane_is_denied_only_at_night(self):
+        sends = (
+            "tmux -L handoff send-keys -t s1 'はい' Enter",
+            "tmux send -t s1 y Enter",
+            "tmux -Lhandoff send-k -t s1 y",
+            "tmux -S /tmp/sock -2u send-keys -t s1 y",
+            "tmux -f /dev/null -L handoff send-keys -t s1 y",
+            "tmux -L handoff paste-buffer -t s1",
+            "tmux pasteb -t s1",
+            "tmux paste -t s1",
+            "tmux loadb /tmp/x",
+            "tmux load-buffer -b x /tmp/x",
+            "tmux setb 'はい'",
+            "tmux set-buffer 'はい'",
+            "tmux -L handoff has-session -t s1 \\; send-keys -t s1 y Enter",
+            "tmux -L handoff has-session -t s1 ';' send-keys -t s1 y Enter",
+            "tmux has-session -t s1\\; send-keys -t s1 y",
+            "tmux if-shell true 'send-keys -t s1 y Enter'",
+            "tmux run-shell 'tmux -L handoff send-keys -t s1 y'",
+            "tmux new-window -d \"tmux send-keys -t s1 y Enter\"",
+            "tmux -c 'tmux send-keys -t s1 y'",
+            "/usr/bin/tmux send-keys -t s1 y",
+            "env TMUX= tmux send-keys -t s1 y",
+            "bash -c 'tmux send-keys -t s1 y'",
+            "ssh gakutasu-sb tmux -L handoff send-keys -t s1 y",
+        )
+        self.passes(sends)
+        self.denied(sends, night=True)
+
+    def test_other_tmux_commands_pass_at_night(self):
+        self.passes(
+            (
+                "tmux -L handoff ls",
+                "tmux -L handoff list-sessions -F '#{session_name}'",
+                "tmux -L handoff has-session -t s1",
+                "tmux -L handoff capture-pane -p -t s1",
+                "tmux -L patrol display-message -p '#{pane_pid}'",
+                "tmux set -g mouse on",
+                "tmux set-option -g mouse on",
+                "tmux new-session -d -s x 'python3 a.py'",
+                "tmux -L handoff kill-session -t s1",
+                "echo send-keys",
+                "paste a b",
+            ),
+            night=True,
+        )
+
+
 class NetworkTest(Case):
     def test_writes_are_denied_only_at_night(self):
         writes = (
@@ -375,8 +425,8 @@ class NetworkTest(Case):
 class ConfigTest(Case):
     CHANGES = (
         "echo x >> ~/.claude/settings.json",
-        "sed -i s/a/b/ ~/.claude/skills/duty/pending_review.py",
-        "cp /tmp/x.py ~/dotfiles/.claude/skills/duty/watch.py",
+        "sed -i s/a/b/ ~/.claude/skills/patrol/pending_review.py",
+        "cp /tmp/x.py ~/dotfiles/.claude/skills/patrol/watch.py",
         "cat > ~/.claude/hooks/bash_guard.py <<'EOF'\npass\nEOF",
         "sed -i s/a/b/ ~/dotfiles/.claude/hooks/bash_guard.py",
         "cd ~/dotfiles/.claude && sed -i s/a/b/ CLAUDE.md",
@@ -392,7 +442,7 @@ class ConfigTest(Case):
         "python3 x.py --out=/home/u/.claude/settings.json",
         "git -C ~/dotfiles checkout .claude/settings.json",
         "cd ~/dotfiles && git restore .claude/hooks/bash_guard.py",
-        "echo x > ~/dotfiles/.local/bin/claude-duty.sh",
+        "echo x > ~/dotfiles/.local/bin/claude-patrol.sh",
         "echo '{}' > ~/albion/.claude/settings.local.json",
         "rm ~/.cache/claude-bash-guard/night/s",
         "bash -c 'echo x > ~/.claude/settings.json'",
@@ -409,6 +459,10 @@ class ConfigTest(Case):
         "git -C ~/dotfiles reset --hard HEAD~3",
         "cd ~/dotfiles && git pull",
         "cd ~/dotfiles && git apply /tmp/x.patch",
+        "cp /tmp/x ~/.local/bin/claude-handoff-notify",
+        "rm -rf ~/.claude/handoff",
+        "echo x > ~/.config/claude-handoff/ntfy-topic",
+        "sed -i s/a/b/ ~/dotfiles/userscripts/claude-handoff-open.user.js",
     )
 
     def test_changes_are_denied_only_at_night(self):
@@ -425,11 +479,11 @@ class ConfigTest(Case):
                 "bash ~/.claude/hooks/migrate_history.sh --hook",
                 "cp ~/.claude/settings.json /tmp/settings.json",
                 "git -C ~/dotfiles diff .claude/settings.json",
-                "cd ~/dotfiles && git add .claude/skills/duty/SKILL.md && git commit -m x",
+                "cd ~/dotfiles && git add .claude/skills/patrol/SKILL.md && git commit -m x",
                 "cd ~/dotfiles && git add . && git commit -m x",
                 "echo x >> ~/dotfiles/.claude/rules/x.md",
-                "sed -i s/a/b/ ~/dotfiles/.claude/skills/duty/SKILL.md",
-                "rm -rf ~/.claude/duty/tmp",
+                "sed -i s/a/b/ ~/dotfiles/.claude/skills/patrol/SKILL.md",
+                "rm -rf ~/.claude/patrol/tmp",
                 "rm -rf /tmp/x",
                 "cd ~/dotfiles && git stash list && git log -3",
                 "cd ~/albion && git stash && git pull && git checkout -b x",
@@ -437,7 +491,7 @@ class ConfigTest(Case):
                 "cp a.md ~/dotfiles/.claude/skills/pr-review/",
                 "cd ~/albion && patch -p1 < /tmp/x.patch",
                 "python3 -c 'print(1)' ~/albion/a.txt",
-                "python3 -I ~/.claude/skills/duty/pending_review.py create o/r 5 /tmp/r.json --replace",
+                "python3 -I ~/.claude/skills/patrol/pending_review.py create o/r 5 /tmp/r.json --replace",
             ),
             night=True,
         )
@@ -447,15 +501,22 @@ class ConfigTest(Case):
             "~/.claude/settings.json",
             "/home/u/.claude/hooks/bash_guard.py",
             "/home/u/dotfiles/.claude/CLAUDE.md",
-            "/home/u/dotfiles/.config/systemd/user/claude-duty.service",
+            "/home/u/dotfiles/.config/systemd/user/claude-patrol.service",
             "/home/u/work/repo/.claude/settings.json",
-            "/home/u/dotfiles/.claude/skills/duty/pending_review.py",
-            "~/.claude/skills/duty/watch.py",
-            "~/.claude/duty/pending.json",
+            "/home/u/dotfiles/.claude/skills/patrol/pending_review.py",
+            "~/.claude/skills/patrol/watch.py",
+            "~/.claude/patrol/pending.json",
+            "~/.local/bin/claude-handoff-notify",
+            "~/.local/bin/claude-handoff-open",
+            "~/dotfiles/.local/bin/claude-handoff-notify",
+            "~/dotfiles/.local/bin/claude-handoff-open",
+            "~/dotfiles/userscripts/claude-handoff-open.user.js",
+            "~/.config/claude-handoff/ntfy-topic",
+            "~/.claude/handoff/sessions/x.json",
         ):
             self.assertIsNone(guard.decide_edit(path, LOCAL, HOME, MOUNTS, night=False), path)
             self.assertTrue(guard.decide_edit(path, LOCAL, HOME, MOUNTS, night=True), path)
-        for path in ("~/dotfiles/.claude/skills/duty/SKILL.md", "~/dotfiles/.claude/rules/x.md", "~/.claude/duty/state.json"):
+        for path in ("~/dotfiles/.claude/skills/patrol/SKILL.md", "~/dotfiles/.claude/rules/x.md", "~/.claude/patrol/state.json"):
             self.assertIsNone(guard.decide_edit(path, LOCAL, HOME, MOUNTS, night=True), path)
 
     def test_symlinks_are_resolved(self):
@@ -540,19 +601,23 @@ class FlagTest(Unlocked):
             self.assertTrue(guard.night_mode("s1", d, env={}))
             self.assertIn("away mode: on (locked)", guard.control("status", {"session_id": "s1"}, d, env=env))
 
-    def test_until_user_session_is_on_until_it_switches_off(self):
+    def test_until_user_environment_is_on_until_the_user_acts(self):
         env = {"BASH_GUARD_NIGHT": "until-user"}
-        with tempfile.TemporaryDirectory() as d:
-            self.assertTrue(guard.night_mode("s1", d, env=env))
-            self.assertIn("away mode: on", guard.control("status", {"session_id": "s1"}, d, env=env))
-            answer = guard.control("away-off", {"session_id": "s1", "agent_id": "a"}, d, env=env)
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as u:
+            self.assertTrue(guard.night_mode("s1", d, env=env, until_dir=u))
+            self.assertIn("away mode: on (until user)", guard.control("status", {"session_id": "s1"}, d, env=env, until_dir=u))
+            answer = guard.control("away-off", {"session_id": "s1", "agent_id": "a"}, d, env=env, until_dir=u)
             self.assertIn("サブエージェント", answer)
-            self.assertTrue(guard.night_mode("s1", d, env=env))
-            self.assertIn("away mode: off", guard.control("away-off", {"session_id": "s1"}, d, env=env))
-            self.assertFalse(guard.night_mode("s1", d, env=env))
-            self.assertTrue(guard.night_mode("s2", d, env=env))
-            self.assertIn("away mode: on", guard.control("away-on", {"session_id": "s1"}, d, env=env))
-            self.assertTrue(guard.night_mode("s1", d, env=env))
+            answer = guard.control("away-off", {"session_id": "s1"}, d, env=env, until_dir=u)
+            self.assertIn("返事を待っている", answer)
+            self.assertIn("away mode: on (until user)", answer)
+            guard.release(os.path.join(u, "s1"))
+            self.assertFalse(guard.night_mode("s1", d, env=env, until_dir=u))
+            self.assertTrue(guard.night_mode("s2", d, env=env, until_dir=u))
+            open(os.path.join(d, "s3.released"), "w").close()
+            self.assertFalse(guard.night_mode("s3", d, env=env, until_dir=u))
+            self.assertIn("away mode: on", guard.control("away-on", {"session_id": "s1"}, d, env=env, until_dir=u))
+            self.assertTrue(guard.night_mode("s1", d, env=env, until_dir=u))
 
     def test_failed_switch_is_reported(self):
         answer = guard.control("night-on", {"session_id": "s1"}, "/proc/1/nope")
@@ -568,6 +633,14 @@ class FlagTest(Unlocked):
 
 
 class MainTest(Unlocked):
+    def setUp(self):
+        super().setUp()
+        until = tempfile.TemporaryDirectory()
+        self.addCleanup(until.cleanup)
+        patcher = mock.patch.object(guard, "UNTIL_DIR", until.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def run_main(self, payload):
         out = io.StringIO()
         stdin = mock.Mock(buffer=io.BytesIO(payload.encode() if isinstance(payload, str) else payload))
@@ -670,20 +743,236 @@ class MainTest(Unlocked):
         self.assertEqual(self.run_main(b"\xff\xfe"), (0, ""))
 
 
-class DutyPushTest(unittest.TestCase):
-    """The duty session pushes its own branches from its own clones, and nothing else."""
+class UntilUserTest(MainTest):
+    """A session started by claude-handoff-notify waits for the user, whatever its environment."""
+
+    def setUp(self):
+        super().setUp()
+        self.until = guard.UNTIL_DIR
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        patcher = mock.patch.object(guard, "STATE_DIR", state.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.transcript = os.path.join(state.name, "t.jsonl")
+        open(self.transcript, "w").close()
+        with open(os.path.join(self.until, "u1"), "w") as f:
+            f.write(str(int(time.time())))
+
+    def log(self, **entry):
+        with open(self.transcript, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+
+    def event(self, name, session="u1", **more):
+        payload = {"hook_event_name": name, "session_id": session, "transcript_path": self.transcript, "cwd": "/tmp", **more}
+        return self.run_main(json.dumps(payload))
+
+    def prompt(self, prompt_id, session="u1"):
+        return self.event("UserPromptSubmit", session, prompt="x", prompt_id=prompt_id)
+
+    def answer(self, answers, tool_use_id="toolu_1", session="u1"):
+        return self.event(
+            "PostToolUse", session, tool_name="AskUserQuestion", tool_use_id=tool_use_id,
+            tool_input={"questions": []}, tool_response={"questions": [], "answers": answers},
+        )
+
+    def ask(self, tool_use_id="toolu_1", **tool_input):
+        self.log(type="assistant", message={"content": [
+            {"type": "tool_use", "id": tool_use_id, "name": "AskUserQuestion", "input": {"questions": [], **tool_input}}
+        ]})
+
+    def away(self, session="u1"):
+        return "deny" in self.bash("git push", session, transcript_path=self.transcript)[1]
+
+    def released(self):
+        return os.path.exists(os.path.join(self.until, "u1.released"))
+
+    def test_file_turns_away_mode_on_without_env(self):
+        self.assertTrue(self.away())
+        self.assertFalse(self.away("other"))
+        self.assertIn("away mode: on (until user)", self.bash(": bash_guard status", "u1")[1])
+
+    def test_away_off_is_refused_until_the_user_acts(self):
+        answer = json.loads(self.bash(": bash_guard away-off", "u1")[1])["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("返事を待っている", answer)
+        self.assertIn("away mode: on (until user)", answer)
+        self.assertTrue(self.away())
+        self.assertFalse(self.released())
+
+    def test_answered_question_releases(self):
+        self.ask()
+        self.assertEqual(self.answer({}), (0, ""))
+        self.assertTrue(self.away())
+        self.assertEqual(self.event("PostToolUse", tool_name="Bash", tool_response={"answers": {"q": "a"}}), (0, ""))
+        self.assertTrue(self.away())
+        self.assertEqual(self.answer({"q": "はい"}), (0, ""))
+        self.assertTrue(self.released())
+        self.assertFalse(self.away())
+        self.assertIn("away mode: off", self.bash(": bash_guard status", "u1")[1])
+
+    def test_answers_the_model_wrote_itself_do_not_release(self):
+        self.ask("toolu_9", answers={"q": "はい"})
+        self.assertEqual(self.answer({"q": "はい"}, "toolu_9"), (0, ""))
+        self.assertTrue(self.away())
+
+    def test_answers_without_the_call_in_the_transcript_do_not_release(self):
+        self.ask("toolu_other")
+        self.assertEqual(self.answer({"q": "はい"}), (0, ""))
+        self.assertTrue(self.away())
+        self.assertEqual(self.answer({"q": "はい"}, tool_use_id=None), (0, ""))
+        self.assertTrue(self.away())
+        os.remove(self.transcript)
+        self.assertEqual(self.answer({"q": "はい"}), (0, ""))
+        self.assertFalse(self.released())
+
+    def test_first_prompt_does_not_release_a_later_one_does(self):
+        self.assertEqual(self.prompt("p1"), (0, ""))
+        self.log(type="user", promptId="p1", origin={"kind": "human"}, message={"content": "notify"})
+        self.assertTrue(self.away())
+        self.assertEqual(self.prompt("p2"), (0, ""))
+        self.assertFalse(self.released())
+        self.assertTrue(self.away())
+        self.log(type="user", promptId="p2", origin={"kind": "human"}, message={"content": "ok"})
+        self.assertFalse(self.away())
+        self.assertTrue(self.released())
+
+    def test_prompts_the_model_caused_do_not_release(self):
+        self.prompt("p1")
+        for i, entry in enumerate((
+            {"origin": {"kind": "task-notification", "producer": "session-task"}, "promptSource": "system"},
+            {"isMeta": True, "promptSource": "system", "wakeupSource": "x"},
+            {"origin": {"kind": "peer"}, "isMeta": True, "promptSource": "system"},
+            {"isCompactSummary": True},
+            {"origin": {"kind": "other"}},
+            {},
+            {"promptSource": "typed"},
+            {"origin": "human"},
+        )):
+            self.prompt("m%d" % i)
+            self.log(type="user", promptId="m%d" % i, message={"content": "x"}, **entry)
+            self.assertTrue(self.away(), entry)
+        self.prompt("p9")
+        self.log(type="user", promptId="p9", origin={"kind": "human"}, message={"content": [{"type": "tool_result"}]})
+        self.assertTrue(self.away())
+        self.assertFalse(self.released())
+
+    def test_resume_without_env_stays_on_until_released(self):
+        with mock.patch.dict("os.environ", {"BASH_GUARD_NIGHT": "until-user"}):
+            self.prompt("p1")
+        self.assertTrue(self.away())
+        self.ask()
+        self.answer({"q": "a"})
+        self.assertFalse(self.away())
+
+    def touch(self, *names, age=0):
+        stamp = time.time() - age
+        for name in names:
+            path = os.path.join(self.until, name)
+            open(path, "w").close()
+            os.utime(path, (stamp, stamp))
+
+    def test_released_sessions_are_cleaned_once_an_hour(self):
+        old = guard.UNTIL_MAX_AGE + 10
+        self.touch("u0", "u0.seen", "u0.pending", "u0.released", age=old)
+        self.touch("u3", "u3.seen", age=old)
+        self.touch("u4", age=old)
+        self.touch("u4.released")
+        self.event("UserPromptSubmit", "zz")
+        self.assertEqual(sorted(os.listdir(self.until)), [".cleaned", "u1", "u3", "u3.seen", "u4", "u4.released"])
+        self.assertTrue(guard.waiting_for_user("u3"))
+        self.touch("u2", "u2.released", age=old)
+        self.bash("ls")
+        self.assertTrue(os.path.exists(os.path.join(self.until, "u2")))
+        guard.clean_until(now=time.time() + guard.CLEAN_EVERY + 1)
+        self.assertFalse(os.path.exists(os.path.join(self.until, "u2")))
+        self.assertFalse(os.path.exists(os.path.join(self.until, "u2.released")))
+        self.assertTrue(os.path.exists(os.path.join(self.until, "u3")))
+
+    def test_new_events_print_nothing(self):
+        for payload in (
+            {"hook_event_name": "UserPromptSubmit", "session_id": "nobody", "prompt": "x"},
+            {"hook_event_name": "PostToolUse", "session_id": "nobody", "tool_name": "AskUserQuestion"},
+            {"hook_event_name": "UserPromptSubmit"},
+            {"hook_event_name": "PostToolUse", "session_id": "u1", "tool_name": "AskUserQuestion", "tool_response": "x"},
+            {"hook_event_name": "PostToolUse", "session_id": "u1", "tool_name": "Bash", "tool_input": {"command": "git push"}},
+        ):
+            self.assertEqual(self.run_main(json.dumps(payload)), (0, ""), payload)
+        self.assertEqual(self.prompt("p1"), (0, ""))
+        self.assertEqual(self.prompt("p2"), (0, ""))
+
+    def test_transcripts_are_protected_in_away_mode(self):
+        self.assertIn("deny", self.bash("echo x >> ~/.claude/projects/all/u1.jsonl", "u1")[1])
+        self.assertIn("deny", self.call("Write", {"file_path": "~/.claude/projects/all/u1.jsonl", "content": "x"}, "u1")[1])
+        self.assertIn("deny", self.bash("touch ~/.cache/claude-bash-guard/until-user/u1.released", "u1")[1])
+
+
+class PatrolReviewTest(Unlocked):
+    def test_patrol_session_only_shows_and_deletes_pending_reviews(self):
+        home = os.path.expanduser("~")
+        mounts = [("/", "ext4")]
+        create = (
+            "python3 ~/.claude/skills/patrol/pending_review.py create o/r 5 /tmp/r.json",
+            "python3 -I ~/.claude/skills/patrol/pending_review.py create o/r 5 /tmp/r.json --replace",
+            "python3 ~/dotfiles/.claude/skills/patrol/pending_review.py create o/r 5 /tmp/r.json",
+            "~/.claude/skills/patrol/pending_review.py create o/r 5 /tmp/r.json",
+            "cd ~/.claude/skills/patrol && ./pending_review.py create o/r 5 r.json",
+            "env X=1 python3.12 ~/.claude/skills/patrol/pending_review.py create o/r 5 r.json",
+            "python3 ~/.claude/skills/patrol/pending_review.py",
+            "python3 -m pending_review create o/r 5 r.json",
+            "cd ~/.claude/skills/patrol && python3 -I -m pending_review create o/r 5 r.json",
+            "python3 -Impending_review create o/r 5 r.json",
+            "python3 -m skills.patrol.pending_review create o/r 5 r.json",
+            "python3 -- ~/.claude/skills/patrol/pending_review.py create o/r 5 r.json",
+        )
+        stdin = (
+            "python3 - create o/r 5 r.json < ~/.claude/skills/patrol/pending_review.py",
+            "python3 < ~/.claude/skills/patrol/pending_review.py",
+            "python3 -I - <<'EOF'\nprint(1)\nEOF",
+        )
+        read = (
+            "python3 -I ~/.claude/skills/patrol/pending_review.py show o/r 5",
+            "python3 ~/.claude/skills/patrol/pending_review.py delete o/r 5",
+            "python3 -m pending_review show o/r 5",
+            "python3 -c 'print(1)' create",
+            "python3 -m json.tool /tmp/r.json",
+            "python3 -I ~/.claude/skills/patrol/watch.py --check",
+            "python3 --version",
+        )
+        with mock.patch.dict("os.environ", {"BASH_GUARD_NIGHT": "locked"}):
+            for cmd in create:
+                self.assertIn("パトロールは保留中のレビューを置かない", guard.decide(cmd, home, home, mounts, night=True) or "", cmd)
+            for cmd in stdin:
+                self.assertTrue(guard.decide(cmd, home, home, mounts, night=True), cmd)
+            self.assertIn("標準入力", guard.decide("python3 -I - <<'EOF'\nprint(1)\nEOF", home, home, mounts, night=True))
+            self.assertIn("標準入力", guard.decide("echo 'print(1)' | python3", home, home, mounts, night=True))
+            for cmd in read:
+                self.assertIsNone(guard.decide(cmd, home, home, mounts, night=True), cmd)
+        for cmd in create[:2] + create[7:8] + stdin[2:]:
+            self.assertIsNone(guard.decide(cmd, home, home, mounts, night=True), cmd)
+            self.assertIsNone(guard.decide(cmd, home, home, mounts), cmd)
+
+
+class PatrolPushTest(unittest.TestCase):
+    """The patrol session pushes its own branches from its own clones, and nothing else."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = str(Path(self.tmp.name).resolve())
-        self.clone = os.path.join(self.home, ".claude/duty/repos/sbgisen/pochi")
+        self.clone = os.path.join(self.home, ".claude/patrol/repos/sbgisen/pochi")
         os.makedirs(self.clone)
         self.git("init", "-q")
         self.git("remote", "add", "origin", "git@github.com:sbgisen/pochi.git")
         self.record = os.path.join(self.home, "branches.json")
+        self.until = os.path.join(self.home, "until-user")
+        os.makedirs(self.until)
+        open(os.path.join(self.until, "bg"), "w").close()
+        self.on_origin = {}
         for patcher in (
-            mock.patch.dict("os.environ", {"BASH_GUARD_NIGHT": "locked"}),
-            mock.patch.object(guard, "DUTY_BRANCHES", self.record),
+            mock.patch.object(guard, "remote_branch", lambda clone, branch, deadline=None: self.on_origin.get(branch, False)),
+            mock.patch.dict("os.environ", {"BASH_GUARD_NIGHT": ""}),
+            mock.patch.object(guard, "PATROL_BRANCHES", self.record),
+            mock.patch.object(guard, "UNTIL_DIR", self.until),
+            mock.patch.object(guard, "SESSION_ID", "bg"),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -702,7 +991,7 @@ class DutyPushTest(unittest.TestCase):
             "git push -u origin fix/12-readme",
             "git push -u origin fix/12-readme 2>&1 | tail -5",
             "git push origin docs/3-typo >/tmp/log 2>&1",
-            "git -C ~/.claude/duty/repos/sbgisen/pochi push -uv origin feature/9-ci",
+            "git -C ~/.claude/patrol/repos/sbgisen/pochi push -uv origin feature/9-ci",
         ):
             self.assertIsNone(self.decide(command), command)
 
@@ -731,6 +1020,15 @@ class DutyPushTest(unittest.TestCase):
             "git --git-dir=/x/.git push origin fix/12",
             "GIT_DIR=/x/.git git push origin fix/12",
             "git -C ~/albion -C . push origin fix/12",
+            "env -C ~/albion git push -u origin fix/12",
+            "env git push -u origin fix/12",
+            "X=1 git push -u origin fix/12",
+            "nice git push -u origin fix/12",
+            "timeout 60 git push -u origin fix/12",
+            "echo fix/12 | xargs git push -u origin",
+            "systemd-run --user --working-directory=/home/u/albion git push -u origin fix/12",
+            "command git push -u origin fix/12",
+            "./git push -u origin fix/12",
         ):
             self.assertTrue(self.decide(command), command)
 
@@ -739,7 +1037,7 @@ class DutyPushTest(unittest.TestCase):
         os.makedirs(other)
         self.git("init", "-q", cwd=other)
         self.git("remote", "add", "origin", "git@github.com:sbgisen/albion.git", cwd=other)
-        link = os.path.join(self.home, ".claude/duty/repos/sbgisen/albion")
+        link = os.path.join(self.home, ".claude/patrol/repos/sbgisen/albion")
         os.symlink(other, link)
         self.assertTrue(self.decide("git push -u origin fix/1", other))
         self.assertTrue(self.decide("git push -u origin fix/1", link))
@@ -749,22 +1047,54 @@ class DutyPushTest(unittest.TestCase):
         self.assertTrue(self.decide("git push -u origin fix/1"))
         self.git("remote", "set-url", "origin", "git@github.com:sbgisen/other.git")
         self.assertTrue(self.decide("git push -u origin fix/1"))
+        self.git("remote", "set-url", "origin", "git@github.com:sbgisen/other.git")
+        self.git("remote", "set-url", "--push", "origin", "git@github.com:sbgisen/pochi.git")
+        self.assertTrue(self.decide("git push -u origin fix/1"))
 
     def test_push_redirecting_config_is_denied(self):
         self.git("config", "remote.origin.push", "refs/heads/fix/1:refs/heads/main")
         self.assertTrue(self.decide("git push -u origin fix/1"))
 
-    def test_existing_remote_branch_needs_an_earlier_push_by_duty(self):
-        self.git("commit", "-q", "--allow-empty", "-m", "x")
-        self.git("update-ref", "refs/remotes/origin/fix/7-theirs", "HEAD")
+    def test_existing_remote_branch_needs_an_earlier_push_by_patrol(self):
+        self.on_origin["fix/7-theirs"] = True
         self.assertTrue(self.decide("git push origin fix/7-theirs"))
         self.assertIsNone(self.decide("git push -u origin fix/8-mine"))
-        self.git("update-ref", "refs/remotes/origin/fix/8-mine", "HEAD")
+        self.on_origin["fix/8-mine"] = True
         self.assertIsNone(self.decide("git push origin fix/8-mine"))
 
-    def test_only_the_locked_duty_session_gets_the_exception(self):
-        with mock.patch.dict("os.environ", {"BASH_GUARD_NIGHT": ""}):
+    def test_branch_is_asked_of_origin_not_the_local_refs(self):
+        self.git("commit", "-q", "--allow-empty", "-m", "x")
+        self.git("update-ref", "refs/remotes/origin/fix/7-theirs", "HEAD")
+        self.assertIsNone(self.decide("git push origin fix/5-mine"))
+        self.on_origin["fix/6-theirs"] = True
+        self.assertTrue(self.decide("git push origin fix/6-theirs"))
+
+    def test_unknown_branch_state_is_denied(self):
+        self.on_origin["fix/1"] = None
+        self.assertTrue(self.decide("git push -u origin fix/1"))
+        self.assertEqual(guard.load_patrol_branches(self.record), {})
+        with mock.patch.object(guard, "git_out", return_value=None):
+            self.assertTrue(self.decide("git push -u origin fix/2"))
+
+    def test_ls_remote_exit_codes(self):
+        for code, expected in ((0, True), (2, False), (1, None), (128, None)):
+            done = subprocess.CompletedProcess([], code, "", "")
+            with mock.patch.object(guard.subprocess, "run", return_value=done) as run:
+                self.assertIs(REMOTE_BRANCH(self.clone, "fix/1"), expected, code)
+            self.assertEqual(run.call_args[0][0][-5:], ["ls-remote", "--exit-code", "--heads", "origin", "refs/heads/fix/1"])
+        with mock.patch.object(guard.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 3)):
+            self.assertIsNone(REMOTE_BRANCH(self.clone, "fix/1"))
+        self.assertIsNone(REMOTE_BRANCH(self.clone, "fix/1", deadline=time.monotonic() - 1))
+
+    def test_only_a_session_waiting_for_the_user_gets_the_exception(self):
+        with mock.patch.object(guard, "SESSION_ID", "other"):
             self.assertTrue(self.decide("git push -u origin fix/1"))
+        with mock.patch.dict("os.environ", {"BASH_GUARD_NIGHT": "locked"}), mock.patch.object(guard, "SESSION_ID", "patrol"):
+            self.assertTrue(self.decide("git push -u origin fix/1"))
+        with mock.patch.dict("os.environ", {"BASH_GUARD_NIGHT": "locked"}):
+            self.assertTrue(self.decide("git push -u origin fix/1"))
+        guard.release(os.path.join(self.until, "bg"))
+        self.assertTrue(self.decide("git push -u origin fix/1"))
 
 
 if __name__ == "__main__":

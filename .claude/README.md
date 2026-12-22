@@ -15,7 +15,8 @@ flowchart LR
     MEM["~/ai-memory<br>メモリ・引き継ぎメモ"]
   end
   subgraph DEV["開発 PC だけ"]
-    DUTY["当番のセッション<br>（常駐）"]
+    PATROL["パトロールのセッション<br>（常駐、見回りと割り振り）"]
+    BG["裏のセッション<br>（下書きごと）"]
   end
   subgraph CLOUD["クラウド"]
     GH["GitHub"]
@@ -25,10 +26,13 @@ flowchart LR
   end
   CC -- 相談 --> CX
   CC -- フックが同期 --> MEM
-  DUTY -- フックが同期 --> MEM
+  PATROL -- フックが同期 --> MEM
   MEM <-->|git| AIM
-  DUTY -- 見回り・下書き --> GH
-  DUTY --> BOARD
+  PATROL -- 見回り --> GH
+  PATROL -- 割り振り --> BG
+  BG -- "下書き・保留中のレビュー" --> GH
+  BG --> BOARD
+  PATROL -- 朝のまとめ --> BOARD
   CC --> BOARD
   RT -- "毎時、GitHub と Slack を反映" --> BOARD
 ```
@@ -38,7 +42,7 @@ flowchart LR
 | もの | どこで動くか | 役割 | 詳しく |
 |---|---|---|---|
 | 対話のセッション | 各 PC の VS Code | ユーザーと一緒に作業する | `CLAUDE.md`、`rules/` |
-| 当番 | 開発 PC（systemd → tmux） | GitHub を見回り、レビューや返信の下書きを作る | `skills/duty/` |
+| パトロール | 開発 PC（systemd → tmux） | GitHub を見回り、下書きを裏のセッションに割り振る | `skills/patrol/` |
 | 離席中の自走 | 対話のセッション | ユーザーがいない間、頼まれた作業を進める | `skills/away/` |
 | ワーカー | VS Code の外（systemd） | 離席中の作業を別のセッションで並列に進める | `.local/bin/claude-away-worker.sh` |
 | Codex | 各 PC | 相談役（読むだけ）。設定は Claude から写す | `skills/codex-consult/`、`lib/codex_sync.py` |
@@ -46,30 +50,32 @@ flowchart LR
 | タスクボード | claude.ai の Artifact | ユーザーのタスクの一覧。朝に見る | `rules/task-board.md` |
 | routine | claude.ai のクラウド | 平日 8〜22 時の毎時、GitHub と Slack の変化をボードに写す | `rules/task-board.md` |
 
-## 当番の 1 日
+## パトロールの 1 日
 
 ```mermaid
 flowchart TD
-  S["systemd: claude-duty.service"] --> T["tmux -L duty"] --> L["claude-duty.sh<br>落ちたら起動し直す"] --> C["claude /duty<br>（sonnet、離席モード固定）"]
+  S["systemd: claude-patrol.service"] --> T["tmux -L patrol"] --> L["claude-patrol.sh<br>落ちたら起動し直す"] --> C["claude /patrol<br>（sonnet、離席モード固定）"]
   C -- 起動 --> W["watch.py<br>LLM を使わない監視役"]
   W -- "通知 60 秒ごと<br>PR の head 10 分ごと" --> GH["GitHub"]
   W -- 変化があれば終わる --> C
-  C -- 見回り --> D["下書きを作る<br>handoff/*-review.md<br>保留中のレビュー"]
-  D --> B["タスクボード"]
+  C -- "割り振り<br>claude-handoff-notify" --> N["裏のセッション<br>（Fable か Opus）"]
+  N --> D["下書き<br>handoff/*-review.md<br>保留中のレビュー"]
+  N --> B["タスクボード"]
+  N -- ntfy --> P["スマホ"]
 ```
 
 | いつ | すること |
 |---|---|
-| 変化があった時 | 監視役が当番を起こす。当番は下書きを作る |
+| 変化があった時 | 監視役がパトロールを起こす。パトロールは裏のセッションに下書きを頼む |
 | 毎時（既定は 13 分） | 予約の見回り。取りこぼしを拾う |
 | 平日 7:20 | 朝のまとめをボードに書く |
 | 月曜 6:20 | 週次の見直し（パラメータの調整、週報） |
 | 1 日 1 回 | 手が空いた時に、まっさらなセッションで起動し直す |
 
-当番は下書きまで。投稿（レビューの Submit、PR の作成）は、ユーザーが見て決める。
+パトロールは見回りと割り振りだけ。下書きと保留中のレビューは裏のセッション（`skills/patrol/draft-session.md`）。投稿（レビューの Submit、PR の作成）は、ユーザーが見て決める。
 
-- パラメータ（間隔、上限）と週報は、運用メモ `~/ai-memory/handoff/dotfiles-duty.md` にある。当番の動きを追う時は、ここを最初に読む
-- `claude-duty.service` は `setup.sh` では有効にならない。常に電源の入っている 1 台（開発 PC）でだけ、手で `systemctl --user enable --now claude-duty` する
+- パラメータ（間隔、上限）と週報は、運用メモ `~/ai-memory/handoff/dotfiles-patrol.md` にある。パトロールの動きを追う時は、ここを最初に読む
+- `claude-patrol.service` は `setup.sh` では有効にならない。常に電源の入っている 1 台（開発 PC）でだけ、手で `systemctl --user enable --now claude-patrol` する
 
 ## フック
 
@@ -87,7 +93,7 @@ flowchart TD
 
 | | ふだん | 離席モード |
 |---|---|---|
-| 入り方 | — | `: bash_guard away-on`（当番は最初から固定） |
+| 入り方 | — | `: bash_guard away-on`（パトロールは最初から固定） |
 | push、書き込む `gh` | 承認して実行 | 拒否 |
 | root（`pkexec`、`sudo`） | 承認して実行 | 拒否 |
 | ssh | 自由 | 開発 PC、GitHub、localhost だけ |
@@ -111,7 +117,7 @@ flowchart TD
 
 | スキル（`skills/`） | 使う時 |
 |---|---|
-| `duty` | 当番のセッション |
+| `patrol` | パトロールのセッション |
 | `away` | 「外出するから自走しといて」など |
 | `pr-review` | ほかの人の PR のレビュー |
 | `pr`、`issue`、`commit` | PR、issue、コミットを作る |
@@ -123,24 +129,24 @@ flowchart TD
 |---|---|
 | `fable` | 設計の判断、安全に関わるレビュー、原因の分からない不具合 |
 | `opus` | 実装、通常のレビュー、調査（迷ったらこれ） |
-| `sonnet` | 見回り、検索、要約、ボードの記入（当番のメインもこれ） |
+| `sonnet` | 見回り、検索、要約、ボードの記入（パトロールのメインもこれ） |
 | `haiku` | 一覧の取得、形式の変換 |
 
 セッションの既定のモデルは、PC 全体の設定 `etc/claude-code/managed-settings.d/50-defaults.json`（`fable`）が `settings.json`（`opus`）より優先される。前者は `modules/claude.sh` が root で入れる。
 
-利用率は `python3 ~/.claude/hooks/usage.py --line` で読む。枠が埋まってくると、当番と離席中の自走は新しい作業を始めない（`rules/model-routing.md`）。
+利用率は `python3 ~/.claude/hooks/usage.py --line` で読む。枠が埋まってくると、パトロールと離席中の自走は新しい作業を始めない（`rules/model-routing.md`）。
 
 ## 自分で直す仕組み
 
 | 仕組み | いつ | 何を直すか | 詳しく |
 |---|---|---|---|
 | ルールを育てる | 対話中、ユーザーに直された時、同じ失敗を 2 回した時 | CLAUDE.md、ルール、スキルにその場で書き足してコミットする | `rules/growing-rules.md` |
-| 当番の週次の見直し | 月曜 6:20 | 記録を数えて律速を 1 つ挙げ、パラメータを変える | `skills/duty/` の 5 |
+| パトロールの週次の見直し | 月曜 6:20 | 記録を数えて律速を 1 つ挙げ、パラメータを変える | `skills/patrol/` の 5 |
 | 期限付きの試行 | 決めた期限まで | 例: 実装の後のレビューを Codex と Claude で比べる（12/27 に決める） | `rules/implementation.md` |
 
 ```
 記録を数える ─▶ 律速を 1 つ挙げる ─▶ 変える ─▶ 1 週間試す ─▶ 次の週報で採るか戻すか
-                                    ├─ 自分で変える: パラメータ、duty と model-routing の文
+                                    ├─ 自分で変える: パラメータ、patrol と model-routing の文
                                     └─ ユーザーに聞く: フック、settings.json、常駐の追加、費用が増えること
 ```
 
@@ -154,14 +160,14 @@ Claude ──run.py──▶ codex exec（読むだけ、サンドボックス�
 ```
 
 - 相談は必ず `skills/codex-consult/run.py` を通す。読むだけの設定とモデルの許可リストを強制する
-- サンドボックスは bwrap を使う。VS Code の外（当番など）で動かすには、AppArmor の設定 `etc/apparmor.d/bwrap` が要る（`modules/codex.sh` が入れる）
+- サンドボックスは bwrap を使う。VS Code の外（パトロールなど）で動かすには、AppArmor の設定 `etc/apparmor.d/bwrap` が要る（`modules/codex.sh` が入れる）
 
 ## 困った時
 
 | 症状 | 見る所 |
 |---|---|
-| 当番が動いていない | `systemctl --user status claude-duty`、`tmux -L duty attach`、`~/.claude/duty/launcher.log` |
-| 当番が何をしたか | `~/.claude/duty/log.jsonl`、タスクボード |
+| パトロールが動いていない | `systemctl --user status claude-patrol`、`tmux -L patrol attach`、`~/.claude/patrol/launcher.log` |
+| パトロールが何をしたか | `~/.claude/patrol/log.jsonl`、タスクボード |
 | メモリが届かない | `~/.claude/state/memory-sync/sync.log`、`python3 ~/.claude/hooks/memory_sync.py sync` |
 | フックが効いているか | `: bash_guard status` を単独で打つ（拒否されて状態が出れば効いている） |
 | ワーカーの様子 | `claude-workers-status -v` |

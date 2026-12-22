@@ -19,7 +19,7 @@
 
 - 書く前に対象の文書を読み、`if_version` を付ける。ユーザーの編集を上書きしない
 - `updated_at` に現在時刻（UTC の ISO 8601）、`updated_by` に `claude` を入れる
-- `updated_by` が `me` のタスクの `priority`、`today`、`title` は、ユーザーに言われたとき以外は変えない。例外: Claude が下書きを作り、ユーザーの確認を待つタスクは、`today` を true にしてよい（朝に最初に見てもらうため。duty スキル）
+- `updated_by` が `me` のタスクの `priority`、`today`、`title` は、ユーザーに言われたとき以外は変えない。例外: Claude が下書きを作り、ユーザーの確認を待つタスクは、`today` を true にしてよい（朝に最初に見てもらうため。patrol スキル）
 - `status` が `dropped` のタスクはユーザーが削除したもの。復活させない
 - 数回のツール呼び出しで済むので、サブエージェントには委譲しない
 

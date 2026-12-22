@@ -95,6 +95,11 @@
             "type": "command",
             "command": "python3 ~/.claude/hooks/memory_sync.py prompt",
             "timeout": 8
+          },
+          {
+            "type": "command",
+            "command": "[ -f ~/.claude/hooks/bash_guard.py ] && python3 ~/.claude/hooks/bash_guard.py || true",
+            "timeout": 5
           }
         ]
       }
@@ -139,6 +144,16 @@
             "type": "command",
             "command": "python3 ~/.claude/hooks/memory_sync.py post-tool",
             "if": "Read(~/ai-memory/handoff/**)",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f ~/.claude/hooks/bash_guard.py ] && python3 ~/.claude/hooks/bash_guard.py || true",
             "timeout": 5
           }
         ]

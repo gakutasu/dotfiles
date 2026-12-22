@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Wake the duty session on GitHub events without spending model tokens.
+"""Wake the patrol session on GitHub events without spending model tokens.
 
 Run in the background with --once: the watcher prints the events of one poll
 and exits, and its exit wakes the session, which starts it again. Without
@@ -36,7 +36,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-STATE_DIR = Path.home() / ".claude" / "duty"
+STATE_DIR = Path.home() / ".claude" / "patrol"
 STATE_FILE = STATE_DIR / "watch.json"
 LOCK_FILE = STATE_DIR / "watch.lock"
 HANDOFF = Path(os.environ.get("AI_MEMORY_REPO", Path.home() / "ai-memory")) / "handoff"

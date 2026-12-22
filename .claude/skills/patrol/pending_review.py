@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create, replace, show or delete the duty session's pending PR review.
+"""Create, replace, show or delete the patrol session's pending PR review.
 
 A pending review is visible only to its author. The user reads it on GitHub,
 edits or deletes comments, and submits it; this script never submits.
@@ -10,6 +10,8 @@ edits or deletes comments, and submits it; this script never submits.
 
 Exit codes: 0 done, 1 gh failed (try again later), 2 usage, 3 refused.
 """
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -18,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 
-STATE = os.path.expanduser("~/.claude/duty/pending.json")
+STATE = os.path.expanduser("~/.claude/patrol/pending.json")
 REVIEW_KEYS = {"commit_id", "body", "comments"}
 COMMENT_KEYS = {"path", "line", "side", "start_line", "start_side", "body"}
 REPO = re.compile(r"^[\w.-]+/[\w.-]+$")
@@ -69,10 +71,27 @@ def load_state(path=STATE):
 
 def save_state(state, path=STATE):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(state, f, indent=1, sort_keys=True)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".pending-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(state, f, indent=1, sort_keys=True)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+@contextlib.contextmanager
+def locked(path=STATE):
+    """Hold an exclusive lock from reading the state until writing it back."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def validate(review):
@@ -98,9 +117,18 @@ def comments_of(repo, number, review_id):
     return gh_list("repos/%s/pulls/%s/reviews/%s/comments?per_page=100" % (repo, number, review_id))
 
 
+def digest(text):
+    return hashlib.sha256((text or "").encode()).hexdigest()[:16]
+
+
 def snapshot(comments):
     """What the user may have changed: which comments exist and their text."""
-    return sorted("%s:%s" % (c["id"], hashlib.sha256((c.get("body") or "").encode()).hexdigest()[:16]) for c in comments)
+    return sorted("%s:%s" % (c["id"], digest(c.get("body"))) for c in comments)
+
+
+def unchanged(record, comments, body):
+    """Records made before the review body was tracked never count as unchanged."""
+    return "body" in record and digest(body) == record["body"] and snapshot(comments) == record.get("snapshot")
 
 
 def my_pending(repo, number, me):
@@ -109,10 +137,11 @@ def my_pending(repo, number, me):
 
 
 def untouched(repo, number, review, record):
-    """Whether `review` is the one duty made and nobody has edited it since."""
-    if not record or review["id"] != record.get("id"):
+    """Whether `review` is the one patrol made and nobody has edited it since."""
+    if not record or review["id"] != record.get("id") or "body" not in record:
         return False
-    return snapshot(comments_of(repo, number, review["id"])) == record.get("snapshot")
+    current = gh("repos/%s/pulls/%s/reviews/%s" % (repo, number, review["id"]))
+    return unchanged(record, comments_of(repo, number, review["id"]), current.get("body"))
 
 
 def create(repo, number, review, replace=False, state_path=STATE):
@@ -124,20 +153,25 @@ def create(repo, number, review, replace=False, state_path=STATE):
     if pr["head"]["sha"] != review["commit_id"]:
         raise Refused("head moved: draft %s, now %s" % (review["commit_id"][:7], pr["head"]["sha"][:7]))
     me = gh("user")["login"]
-    state = load_state(state_path)
-    for r in my_pending(repo, number, me):
-        if not replace:
-            raise Refused("a pending review %s already exists" % r["id"])
-        if not untouched(repo, number, r, state.get(key)):
-            raise Refused("pending review %s was made or edited by the user; leaving it alone" % r["id"])
-        gh("repos/%s/pulls/%s/reviews/%s" % (repo, number, r["id"]), "--method", "DELETE")
-        state.pop(key, None)
+    with locked(state_path):
+        state = load_state(state_path)
+        for r in my_pending(repo, number, me):
+            if not replace:
+                raise Refused("a pending review %s already exists" % r["id"])
+            if not untouched(repo, number, r, state.get(key)):
+                raise Refused("pending review %s was made or edited by the user; leaving it alone" % r["id"])
+            gh("repos/%s/pulls/%s/reviews/%s" % (repo, number, r["id"]), "--method", "DELETE")
+            state.pop(key, None)
+            save_state(state, state_path)
+        made = gh("repos/%s/pulls/%s/reviews" % (repo, number), "--method", "POST", payload=review)
+        if made.get("state") != "PENDING":
+            raise Refused("GitHub returned state %s for review %s; check it now" % (made.get("state"), made.get("id")))
+        state[key] = {
+            "id": made["id"],
+            "body": digest(made.get("body")),
+            "snapshot": snapshot(comments_of(repo, number, made["id"])),
+        }
         save_state(state, state_path)
-    made = gh("repos/%s/pulls/%s/reviews" % (repo, number), "--method", "POST", payload=review)
-    if made.get("state") != "PENDING":
-        raise Refused("GitHub returned state %s for review %s; check it now" % (made.get("state"), made.get("id")))
-    state[key] = {"id": made["id"], "snapshot": snapshot(comments_of(repo, number, made["id"]))}
-    save_state(state, state_path)
     return {"id": made["id"], "url": made.get("html_url"), "comments": len(review.get("comments", []))}
 
 
@@ -158,7 +192,7 @@ def show(repo, number, state_path=STATE):
         "state": r.get("state"),
         "submitted_at": r.get("submitted_at"),
         "body": r.get("body"),
-        "edited": snapshot(comments) != record.get("snapshot"),
+        "edited": not unchanged(record, comments, r.get("body")),
         "comments": [
             {k: c.get(k) for k in ("path", "line", "original_line", "side", "body")} for c in comments
         ],
@@ -167,14 +201,15 @@ def show(repo, number, state_path=STATE):
 
 def delete(repo, number, state_path=STATE):
     key = "%s#%s" % (repo, number)
-    state = load_state(state_path)
     me = gh("user")["login"]
-    mine = [r for r in my_pending(repo, number, me) if untouched(repo, number, r, state.get(key))]
-    if not mine:
-        raise Refused("no untouched pending review made by duty on %s" % key)
-    gh("repos/%s/pulls/%s/reviews/%s" % (repo, number, mine[0]["id"]), "--method", "DELETE")
-    state.pop(key, None)
-    save_state(state, state_path)
+    with locked(state_path):
+        state = load_state(state_path)
+        mine = [r for r in my_pending(repo, number, me) if untouched(repo, number, r, state.get(key))]
+        if not mine:
+            raise Refused("no untouched pending review made by patrol on %s" % key)
+        gh("repos/%s/pulls/%s/reviews/%s" % (repo, number, mine[0]["id"]), "--method", "DELETE")
+        state.pop(key, None)
+        save_state(state, state_path)
     return {"deleted": mine[0]["id"]}
 
 

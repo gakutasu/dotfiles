@@ -1,7 +1,7 @@
 #!/bin/sh
-# Keep one Claude Code duty session running; start it again if it exits.
-# Started inside tmux by claude-duty.service. The session keeps its state in
-# files (see .claude/skills/duty), so a fresh start picks up where it left off.
+# Keep one Claude Code patrol session running; start it again if it exits.
+# Started inside tmux by claude-patrol.service. The session keeps its state in
+# files (see .claude/skills/patrol), so a fresh start picks up where it left off.
 set -u
 
 export LANG="${LANG:-C.UTF-8}"
@@ -15,10 +15,10 @@ export BASH_GUARD_NIGHT=locked
 export GIT_TERMINAL_PROMPT=0
 export GIT_SSH_COMMAND="ssh -o BatchMode=yes"
 
-LOG="$HOME/.claude/duty/launcher.log"
+LOG="$HOME/.claude/patrol/launcher.log"
 # The session asks for a fresh start (once a day, while idle) by creating this
 # file; a long session rereads its whole history on every wake-up.
-FRESH="$HOME/.claude/duty/restart-requested"
+FRESH="$HOME/.claude/patrol/restart-requested"
 mkdir -p "$(dirname "$LOG")"
 cd "$HOME/dotfiles" || exit 1
 
@@ -63,9 +63,9 @@ while :; do
     wait_for_network
     started=$(date +%s)
     rm -f "$FRESH"
-    date '+%F %T' >"$HOME/.claude/duty/session-started"
+    date '+%F %T' >"$HOME/.claude/patrol/session-started"
     echo "$(date '+%F %T') start" >>"$LOG"
-    claude --model sonnet --permission-mode auto --name duty "/duty"
+    claude --model sonnet --permission-mode auto --name patrol "/patrol"
     ran=$(($(date +%s) - started))
     echo "$(date '+%F %T') exit after ${ran}s" >>"$LOG"
     if [ -e "$FRESH.done" ]; then

@@ -1,0 +1,15 @@
+[Unit]
+Description=Claude Code patrol session (tmux, see .claude/skills/patrol)
+
+# Not enabled by modules/systemd.sh: enable it by hand on the one machine that
+# stays on. A dedicated tmux server (-L patrol) keeps the service's processes in
+# its own cgroup, apart from any tmux the user runs.
+[Service]
+Type=forking
+ExecStart=/usr/bin/tmux -L patrol -u new-session -d -s patrol %h/.local/bin/claude-patrol.sh
+ExecStop=/usr/bin/tmux -L patrol kill-server
+Restart=on-failure
+RestartSec=120
+
+[Install]
+WantedBy=default.target
