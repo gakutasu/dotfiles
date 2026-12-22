@@ -34,7 +34,7 @@ GITHUB_TTL = 60
 GITHUB_FIELDS = """__typename
 ... on PullRequest {
   state author { login } reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } } } }
-  reviews(last: 1) { nodes { author { login } submittedAt } }
+  reviews(last: 1) { nodes { author { login } submittedAt } } latestReviews(first: 50) { nodes { author { login } } }
   comments(last: 1) { nodes { author { login } createdAt } }
   commits(last: 1) { nodes { commit { committedDate } } } participants(first: 50) { nodes { login } } }
 ... on Issue {
@@ -131,6 +131,11 @@ def github_state(item: dict, me: str) -> dict:
         requested = {(n['requestedReviewer'] or {}).get('login') for n in item['reviewRequests']['nodes']}
         if me in requested:
             return {**base, 'state': 'todo', 'reason': 'レビュー依頼'}
+        # On someone else's pull request only a review request is my turn, whatever was pushed since.
+        if not base['mine']:
+            if me in {(n.get('author') or {}).get('login') for n in item['latestReviews']['nodes']}:
+                return {**base, 'state': 'waiting', 'reason': 'レビュー済み（再依頼待ち）', 'final': True}
+            return {**base, 'state': 'skip', 'reason': 'レビュー依頼なし', 'final': True}
     assigned = base['kind'] == 'issue' and me in {n['login'] for n in item['assignees']['nodes']}
     last = max(events)[1] if events else author
     if last == me:
@@ -275,6 +280,9 @@ def status(wanted: list[str] = ()) -> dict:
         if entry['state'] == 'done':
             targets[target] = entry
     for target, entry in from_github.items():
+        # Waiting for the duty is only for a review requested from me.
+        if entry.pop('final', False) and targets.get(target, {}).get('state') == 'queued':
+            del targets[target]
         if target in targets:
             continue
         if entry['state'] == 'todo' and target in skipped:
