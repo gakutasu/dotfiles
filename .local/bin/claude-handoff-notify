@@ -45,8 +45,12 @@ NTFY = 'https://ntfy.sh'
 TMUX = ['tmux', '-L', 'handoff']
 KEEP_ENV = ('HOME', 'USER', 'LOGNAME', 'PATH', 'LANG', 'SHELL', 'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR',
             'DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_PROJECT_DIR_NAME')
+# Unattended sessions get no Slack, mail or Drive tools (as claude-patrol.sh).
+SESSION_ENV = ('TERM=xterm-256color', 'ENABLE_CLAUDEAI_MCP_SERVERS=false')
 MAX_AGE = 3 * 24 * 3600
 ORPHAN_AGE = 300
+FRESH_AGE = 60
+FLAG_SUFFIXES = ('.released', '.seen', '.pending')
 FABLE_LIMIT = 90
 TARGET = re.compile(r'[\w.-]+/[\w.-]+#\d+')
 GITHUB_URL = re.compile(r'https://github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/(\d+)')
@@ -356,13 +360,19 @@ def notify(title: str, url: str, message: str = 'タップして開く') -> None
     urllib.request.urlopen(req, timeout=20).read()
 
 
-def tmux_sessions() -> dict:
-    """Map each tmux session on the handoff server to its creation time."""
-    out = subprocess.run(TMUX + ['list-sessions', '-F', '#{session_name} #{session_created}'],
-                         capture_output=True,
-                         text=True).stdout
+def tmux_sessions() -> dict | None:
+    """Map each tmux session on the handoff server to its creation time; None when tmux could not tell."""
+    try:
+        out = subprocess.run(TMUX + ['list-sessions', '-F', '#{session_name} #{session_created}'],
+                             capture_output=True,
+                             text=True)
+    except OSError:
+        return None
+    if out.returncode != 0:
+        no_server = 'no server running' in out.stderr or 'error connecting to' in out.stderr
+        return {} if no_server else None
     result = {}
-    for line in out.splitlines():
+    for line in out.stdout.splitlines():
         name, _, created = line.rpartition(' ')
         if name:
             result[name] = int(created) if created.isdigit() else 0
@@ -375,6 +385,11 @@ def tmux_alive(name: str) -> bool:
 
 def kill_tmux(name: str) -> None:
     subprocess.run(TMUX + ['kill-session', '-t', f'={name}'], capture_output=True)
+
+
+def session_env() -> list[str]:
+    """Build the environment of the session (`env -i`): what it needs from ours, then SESSION_ENV."""
+    return [f'{k}={os.environ[k]}' for k in KEEP_ENV if k in os.environ] + list(SESSION_ENV)
 
 
 def until_user_path(session: str) -> pathlib.Path:
@@ -390,13 +405,24 @@ def answered(rec: dict) -> bool:
     return questions(transcript(session, pathlib.Path(rec.get('cwd') or HOME)))[1]
 
 
+def write_json(path: pathlib.Path, value: object) -> None:
+    tmp = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=1))
+    os.replace(tmp, path)
+
+
 def records() -> list[tuple[pathlib.Path, dict]]:
     result = []
     for f in STATE.glob('*.json'):
         try:
             rec = json.loads(f.read_text())
         except (OSError, ValueError):
-            f.unlink(missing_ok=True)
+            try:
+                stale = time.time() - f.stat().st_mtime > FRESH_AGE
+            except OSError:
+                continue
+            if stale:
+                f.unlink(missing_ok=True)
             continue
         if isinstance(rec, dict):
             result.append((f, rec))
@@ -411,23 +437,43 @@ def safe_name(text: str) -> str:
     return re.sub(r'[^\w-]', '_', text)
 
 
+def drop_released(flag: pathlib.Path) -> None:
+    """Remove an away mode flag the user has released, with its markers.
+
+    A flag without .released stays: removing it would take the session out of away mode.
+    """
+    if not flag.with_name(flag.name + '.released').exists():
+        return
+    flag.unlink(missing_ok=True)
+    for suffix in FLAG_SUFFIXES:
+        flag.with_name(flag.name + suffix).unlink(missing_ok=True)
+
+
 def forget(f: pathlib.Path, rec: dict) -> None:
-    """Remove the record of a session that no longer runs, with its away mode flags."""
+    """Remove the record of a session that no longer runs, and its flag once released."""
     f.unlink(missing_ok=True)
     if rec.get('session'):
-        flag = until_user_path(rec['session'])
-        flag.unlink(missing_ok=True)
-        flag.with_name(flag.name + '.released').unlink(missing_ok=True)
+        drop_released(until_user_path(rec['session']))
+
+
+def gone(rec: dict, alive: dict, now: float) -> bool:
+    """Whether the record's tmux session has ended. A new record or a session started after the listing is not."""
+    if rec.get('tmux') in alive or now - rec.get('started', 0) < ORPHAN_AGE:
+        return False
+    return not tmux_alive(rec.get('tmux') or '')
 
 
 def existing(github: str | None, tmux_name: str) -> str | None:
     """Deal with a live session of the same target or name. Returns why to stop, or None to go on."""
     alive = tmux_sessions()
+    if alive is None:
+        return 'could not list the tmux sessions; left them alone'
+    now = time.time()
     for f, rec in records():
         same = rec.get('tmux') == tmux_name or (github and (rec.get('github') or '').lower() == github.lower())
         if not same:
             continue
-        if rec.get('tmux') not in alive:
+        if gone(rec, alive, now):
             forget(f, rec)
             continue
         if live_status(rec.get('pid') or 0) == 'busy':
@@ -479,30 +525,24 @@ def gc() -> None:
     for f, rec in records():
         memo = pathlib.Path(rec['memo']) if rec.get('memo') else None
         done = memo is not None and (not memo.exists() or frontmatter(memo).get('status') == 'done')
-        if done or now - rec.get('started', 0) > MAX_AGE or rec.get('tmux') not in alive:
+        if done or now - rec.get('started', 0) > MAX_AGE or (alive is not None and gone(rec, alive, now)):
             kill_tmux(rec.get('tmux') or '')
             forget(f, rec)
             print(f"removed {rec.get('name')}")
         else:
             known.add(rec.get('tmux'))
-    for name, created in alive.items():
+    for name, created in (alive or {}).items():
         if name not in known and now - created > ORPHAN_AGE:
             kill_tmux(name)
             print(f'removed orphan {name}')
-    for flag in UNTIL_USER.glob('*') if UNTIL_USER.is_dir() else []:
-        if flag.name.endswith('.released'):
-            continue
-        released = flag.with_name(flag.name + '.released')
-        try:
-            old = now - flag.stat().st_mtime > MAX_AGE
-        except OSError:
-            continue
-        if released.exists() or old:
-            flag.unlink(missing_ok=True)
-            released.unlink(missing_ok=True)
-    for released in UNTIL_USER.glob('*.released') if UNTIL_USER.is_dir() else []:
-        if not released.with_name(released.name[:-len('.released')]).exists():
-            released.unlink(missing_ok=True)
+    flags = sorted(UNTIL_USER.glob('*')) if UNTIL_USER.is_dir() else []
+    for flag in flags:
+        if not flag.name.startswith('.') and not flag.name.endswith(FLAG_SUFFIXES):
+            drop_released(flag)
+    for marker in flags:
+        suffix = next((s for s in FLAG_SUFFIXES if marker.name.endswith(s)), None)
+        if suffix and not marker.with_name(marker.name[:-len(suffix)]).exists():
+            marker.unlink(missing_ok=True)
 
 
 def main() -> None:
@@ -561,9 +601,8 @@ def main() -> None:
             session = str(uuid.uuid4())
             UNTIL_USER.mkdir(parents=True, exist_ok=True)
             until_user_path(session).write_text(str(int(time.time())))
-            env = [f'{k}={os.environ[k]}' for k in KEEP_ENV if k in os.environ] + ['TERM=xterm-256color']
             cmd = [
-                'env', '-i', *env, claude, '--remote-control', name, '--name', name, '--session-id', session,
+                'env', '-i', *session_env(), claude, '--remote-control', name, '--name', name, '--session-id', session,
                 *model_args(fable_percent(read_usage())), '--permission-mode', 'auto', prompt
             ]
             try:
@@ -573,27 +612,24 @@ def main() -> None:
                     check=True)
                 pid, rec = session_record(session, tmux_name)
             except (SystemExit, subprocess.CalledProcessError):
+                # The flag stays: should the session have outlived kill_tmux, it keeps it in away mode.
                 kill_tmux(tmux_name)
-                until_user_path(session).unlink(missing_ok=True)
                 raise
             url = f"https://claude.ai/code/{rec['bridgeSessionId']}"
             STATE.mkdir(parents=True, exist_ok=True)
             record_file = STATE / f"{rec['bridgeSessionId']}.json"
-            record_file.write_text(
-                json.dumps(
-                    {
-                        'name': name,
-                        'memo': str(memo) if memo else None,
-                        'github': github,
-                        'tmux': tmux_name,
-                        'cwd': rec.get('cwd') or str(cwd),
-                        'session': session,
-                        'pid': pid,
-                        'url': url,
-                        'started': time.time(),
-                    },
-                    ensure_ascii=False,
-                    indent=1))
+            write_json(
+                record_file, {
+                    'name': name,
+                    'memo': str(memo) if memo else None,
+                    'github': github,
+                    'tmux': tmux_name,
+                    'cwd': rec.get('cwd') or str(cwd),
+                    'session': session,
+                    'pid': pid,
+                    'url': url,
+                    'started': time.time(),
+                })
             if github:
                 # The daemon's "starting" marker; the session record stands in for it now.
                 requested_path(github).unlink(missing_ok=True)
