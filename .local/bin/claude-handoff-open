@@ -188,6 +188,8 @@ def duty_blocked() -> dict | None:
         # The Fable limit only changes the model, it does not stop drafts.
         if m:
             reasons.append(f"{'週の枠' if m.group(1) == 'weekly' else '5 時間枠'} {m.group(2)}%（上限 {m.group(3)}%）")
+        elif 'unavailable' in r:
+            reasons.append('利用率が取れない')
     return {
         'duty': '止まっている: ' + '、'.join(reasons or ['利用枠']),
         'resume': time.strftime('%-m/%-d %H:%M', time.localtime(until)) if until else '',
