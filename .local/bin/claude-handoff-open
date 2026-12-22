@@ -1,39 +1,58 @@
 #!/usr/bin/env python3
-"""Local endpoint that moves a handoff session from its tmux to VS Code.
+"""Local endpoint for the handoff userscript.
 
-The userscript (userscripts/claude-handoff-open.user.js) asks /has?id=<id> when
-claude.ai/code/<id> opens in the browser, and goes to /open?id=<id> when this PC
-knows the session. /open stops the tmux session and resumes it in VS Code.
+It labels GitHub targets, starts draft sessions, and moves a handoff session from
+its tmux to VS Code.
+
+The userscript (userscripts/claude-handoff-open.user.js) calls it with
+GM_xmlhttpRequest and the header X-Claude-Handoff: 1:
+  GET  /status?targets=a/b#1,...  states of the targets
+  GET  /has?id=session_...        200 when this PC can move the session
+  POST /open?id=session_...       stop the tmux session and resume it in VS Code
+  POST /start?github=a/b#1        have a session read an existing draft
+  POST /draft?github=a/b#1        have a session write a draft (only when status() asks for one)
+  GET  /claude-handoff-open.user.js  the userscript itself (no header needed)
+Every request must carry Host 127.0.0.1:PORT or localhost:PORT (no DNS rebinding).
 Listens on 127.0.0.1 only. Run by claude-handoff-open.service.
 """
 import http.server
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import threading
 import time
+import types
 import urllib.parse
 
 PORT = int(os.environ.get('CLAUDE_HANDOFF_PORT', '47613'))
 STATE = pathlib.Path.home() / '.claude' / 'handoff' / 'sessions'
 TMUX = ['tmux', '-L', 'handoff']
 ID = re.compile(r'session_[A-Za-z0-9]+')
-USERSCRIPT = (pathlib.Path(__file__).resolve().parent.parent.parent / 'userscripts' / 'claude-handoff-open.user.js')
+BIN = pathlib.Path(__file__).resolve().parent
+USERSCRIPT = BIN.parent.parent / 'userscripts' / 'claude-handoff-open.user.js'
 RESUME_PROMPT = 'さっきの質問をもう一度出して'
+HEADER = 'X-Claude-Handoff'
+POST_PATHS = ('/open', '/start', '/draft')
+GET_PATHS = ('/status', '/has')
 
 HOME = pathlib.Path.home()
-DUTY = HOME / '.claude' / 'duty'
-MEMOS = HOME / 'ai-memory' / 'handoff'
-GITHUB_REF = re.compile(r'https://github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/(\d+)')
+PATROL = HOME / '.claude' / 'patrol'
 TARGET = re.compile(r'[\w.-]+/[\w.-]+#\d+')
 WORKING_MAX = 3 * 3600
 REQUESTED = HOME / '.claude' / 'handoff' / 'requested'
 GITHUB_TTL = 60
+TEAMS_TTL = 3600
+TEAMS_RETRY = 300
+PATROL_TTL = 60
+TEAM_FRAGMENT = ' ... on Team { slug organization { login } }'
 GITHUB_FIELDS = """__typename
 ... on PullRequest {
-  state author { login } reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } } } }
+  state author { login } reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login }%s } } }
   reviews(last: 1) { nodes { author { login } submittedAt } } latestReviews(first: 50) { nodes { author { login } } }
   comments(last: 1) { nodes { author { login } createdAt } }
   commits(last: 1) { nodes { commit { committedDate } } } participants(first: 50) { nodes { login } } }
@@ -42,24 +61,43 @@ GITHUB_FIELDS = """__typename
   assignees(first: 10) { nodes { login } } participants(first: 50) { nodes { login } } }"""
 github_cache: dict = {}
 github_lock = threading.Lock()
+open_lock = threading.Lock()
+patrol_lock = threading.Lock()
+patrol_cache: dict = {}
+team_fields = {'ok': True}
 
-PAGE = """<!DOCTYPE html><meta charset="utf-8"><title>{title}</title>
-<body style="font-family:sans-serif;padding:2em"><p>{text}</p>
-<script>setTimeout(() => window.close(), 1500)</script>"""
+
+def load_notify() -> types.ModuleType:
+    """claude-handoff-notify as a module, for the memo <-> target mapping."""
+    path = BIN / 'claude-handoff-notify'
+    loader = importlib.machinery.SourceFileLoader('claude_handoff_notify', str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+notify_mod = load_notify()
 
 
 def record(sid: str | None) -> dict | None:
     if not sid or not ID.fullmatch(sid):
         return None
     f = STATE / f'{sid}.json'
-    return json.loads(f.read_text()) if f.exists() else None
+    return load_json(f, None) if f.exists() else None
 
 
-def stop_tmux(rec: dict) -> None:
+def pid_alive(pid: object) -> bool:
+    return bool(pid) and pathlib.Path(f'/proc/{pid}').exists()
+
+
+def stop_tmux(rec: dict) -> bool:
+    """Stop the tmux session; True once its claude process has gone."""
     subprocess.run(TMUX + ['kill-session', '-t', f"={rec['tmux']}"], capture_output=True)
     deadline = time.time() + 10
-    while time.time() < deadline and pathlib.Path(f"/proc/{rec['pid']}").exists():
+    while time.time() < deadline and pid_alive(rec.get('pid')):
         time.sleep(0.2)
+    return not pid_alive(rec.get('pid'))
 
 
 def open_in_vscode(cwd: str, **params: str) -> None:
@@ -76,45 +114,95 @@ def load_json(path: pathlib.Path, default: object) -> object:
         return default
 
 
+def live_session(rec: dict) -> dict | None:
+    """~/.claude/sessions/<pid>.json of the session, or None when it has ended."""
+    live = load_json(HOME / '.claude' / 'sessions' / f"{rec.get('pid')}.json", None)
+    return live if isinstance(live, dict) else None
+
+
 def session_busy(rec: dict) -> bool:
-    live = load_json(HOME / '.claude' / 'sessions' / f"{rec['pid']}.json", {})
-    return live.get('status') == 'busy'
+    return (live_session(rec) or {}).get('status') == 'busy'
 
 
 def open_memos() -> dict:
-    """Open handoff memos by the first GitHub target they mention."""
-    memos = {}
-    for memo in MEMOS.glob('*.md'):
-        text = memo.read_text()
-        m = GITHUB_REF.search(text)
-        if m and re.search(r'^status:\s*open', text, re.M):
-            memos.setdefault(f'{m.group(1)}#{m.group(2)}'.lower(), memo)
-    return memos
+    return notify_mod.open_memos(notify_mod.MEMOS)
+
+
+def requested_path(target: str) -> pathlib.Path:
+    return REQUESTED / (re.sub(r'[^\w-]', '_', target.lower()) + '.json')
+
+
+def requested_recently(target: str) -> bool:
+    req = load_json(requested_path(target), {})
+    return isinstance(req, dict) and time.time() - req.get('at', 0) < WORKING_MAX
+
+
+def session_for(target: str) -> dict | None:
+    for f in STATE.glob('*.json'):
+        rec = load_json(f, {})
+        if isinstance(rec, dict) and (rec.get('github') or '').lower() == target.lower() and live_session(rec):
+            return rec
+    return None
 
 
 def start(target: str) -> str | None:
     """Have a session read an existing draft and ask about it."""
     if not TARGET.fullmatch(target):
         return None
+    running = session_for(target)
+    if running:
+        return running.get('name')
+    if requested_recently(target):
+        return target
     memo = open_memos().get(target.lower())
     if memo:
         spawn_session(target, str(memo))
         return memo.name
-    if target in load_json(DUTY / 'pending.json', {}):
+    if target in load_json(PATROL / 'pending.json', {}):
         info = github_cache.get(target.lower(), (0, None))[1] or {}
-        spawn_session(target, '--task', target, '--kind', info.get('kind') or 'pr')
+        spawn_session(target, *task_args(target, info))
         return target
     return None
 
 
+def task_args(target: str, info: dict) -> list[str]:
+    return ['--task', target, '--kind', info.get('kind') or 'pr'] + (['--mine'] if info.get('mine') else [])
+
+
 def gh_login() -> str:
-    if 'login' not in github_cache:
+    if not github_cache.get('login'):
         out = subprocess.run(['gh', 'api', 'user', '--jq', '.login'], capture_output=True, text=True)
-        github_cache['login'] = out.stdout.strip()
-    return github_cache['login']
+        if out.returncode == 0 and out.stdout.strip():
+            github_cache['login'] = out.stdout.strip()
+    return github_cache.get('login') or ''
 
 
-def github_state(item: dict, me: str) -> dict:
+def my_teams() -> frozenset:
+    """owner/slug of my teams (lower case). Empty without the read:org scope."""
+    at, teams = github_cache.get('teams', (0, frozenset()))
+    if time.time() < at:
+        return teams
+    out = subprocess.run(['gh', 'api', 'user/teams', '--paginate', '--jq', '.[] | .organization.login + "/" + .slug'],
+                         capture_output=True,
+                         text=True)
+    if out.returncode == 0:
+        teams = frozenset(line.strip().lower() for line in out.stdout.splitlines() if line.strip())
+        github_cache['teams'] = (time.time() + TEAMS_TTL, teams)
+    else:
+        github_cache['teams'] = (time.time() + TEAMS_RETRY, teams)
+    return teams
+
+
+def reviewer_of(node: dict) -> str | None:
+    r = (node or {}).get('requestedReviewer') or {}
+    if r.get('login'):
+        return r['login']
+    if r.get('slug'):
+        return f"team:{((r.get('organization') or {}).get('login') or '').lower()}/{r['slug'].lower()}"
+    return None
+
+
+def github_state(item: dict, me: str, teams: frozenset = frozenset()) -> dict:
     """Whose turn it is on an issue or pull request."""
     author = (item.get('author') or {}).get('login')
     base = {'kind': 'pr' if item['__typename'] == 'PullRequest' else 'issue', 'mine': author == me}
@@ -128,9 +216,12 @@ def github_state(item: dict, me: str) -> dict:
             events.append((r['submittedAt'] or '', (r.get('author') or {}).get('login')))
         for c in item['commits']['nodes']:
             events.append((c['commit']['committedDate'], author))
-        requested = {(n['requestedReviewer'] or {}).get('login') for n in item['reviewRequests']['nodes']}
+        requested = {reviewer_of(n) for n in item['reviewRequests']['nodes']}
         if me in requested:
             return {**base, 'state': 'todo', 'reason': 'レビュー依頼'}
+        team = next((r[5:] for r in sorted(filter(None, requested)) if r.startswith('team:') and r[5:] in teams), None)
+        if team:
+            return {**base, 'state': 'todo', 'reason': f'チームにレビュー依頼（{team}）'}
         # On someone else's pull request only a review request is my turn, whatever was pushed since.
         if not base['mine']:
             if me in {(n.get('author') or {}).get('login') for n in item['latestReviews']['nodes']}:
@@ -145,80 +236,129 @@ def github_state(item: dict, me: str) -> dict:
     return {**base, 'state': 'skip', 'reason': '関わっていない'}
 
 
+def graphql(targets: list[str]) -> dict:
+    parts = []
+    fields = GITHUB_FIELDS % (TEAM_FRAGMENT if team_fields['ok'] else '')
+    for i, t in enumerate(targets):
+        repo, num = t.split('#')
+        owner, name = repo.split('/')
+        parts.append(f'r{i}: repository(owner: "{owner}", name: "{name}") '
+                     f'{{ issueOrPullRequest(number: {int(num)}) {{ {fields} }} }}')
+    out = subprocess.run(
+        ['gh', 'api', 'graphql', '-f', 'query=query { %s }' % '\n'.join(parts)], capture_output=True, text=True)
+    try:
+        return json.loads(out.stdout or '{}')
+    except ValueError:
+        return {}
+
+
 def github_status(targets: list[str]) -> dict:
-    """States from GitHub for the targets, cached for GITHUB_TTL seconds."""
+    """States from GitHub for the targets, cached for GITHUB_TTL seconds. Returns copies."""
     now, result = time.time(), {}
     with github_lock:
         missing = [t for t in targets if now - github_cache.get(t, (0, None))[0] > GITHUB_TTL]
         if missing:
-            parts = []
-            for i, t in enumerate(missing):
-                repo, num = t.split('#')
-                owner, name = repo.split('/')
-                parts.append(f'r{i}: repository(owner: "{owner}", name: "{name}") '
-                             f'{{ issueOrPullRequest(number: {int(num)}) {{ {GITHUB_FIELDS} }} }}')
-            out = subprocess.run(
-                ['gh', 'api', 'graphql', '-f', 'query=query { %s }' % '\n'.join(parts)],
-                capture_output=True,
-                text=True)
-            data = (json.loads(out.stdout or '{}').get('data') or {})
+            reply = graphql(missing)
+            scope_error = any(e.get('type') == 'INSUFFICIENT_SCOPES' for e in reply.get('errors') or [])
+            if scope_error and team_fields['ok']:
+                # No read:org: team review requests cannot be read, personal ones still can.
+                team_fields['ok'] = False
+                reply = graphql(missing)
+            data = reply.get('data') or {}
             me = gh_login()
+            teams = my_teams() if team_fields['ok'] else frozenset()
             for i, t in enumerate(missing):
                 item = (data.get(f'r{i}') or {}).get('issueOrPullRequest')
-                github_cache[t] = (now, github_state(item, me) if item else None)
+                github_cache[t] = (now, github_state(item, me, teams) if item and me else None)
         for t in targets:
             if github_cache.get(t, (0, None))[1]:
-                result[t] = github_cache[t][1]
+                result[t] = dict(github_cache[t][1])
     return result
 
 
-def duty_blocked() -> dict | None:
-    """When the duty session may not start drafts: the reasons and when it may again."""
-    out = subprocess.run(['python3', str(HOME / '.claude' / 'hooks' / 'usage.py')], capture_output=True, text=True)
-    try:
-        policy = json.loads(out.stdout).get('policy') or {}
-    except ValueError:
-        return None
-    if policy.get('autonomous_ok', True) and not policy.get('light_only'):
-        return None
-    until = (policy.get('workers') or {}).get('next_check')
+def blocked_reasons(policy: dict) -> list[str]:
     reasons = []
     for r in policy.get('reasons') or []:
-        m = re.match(r'(weekly|5h) (\d+)% >= (\d+)%', r)
+        m = re.match(r'(weekly|5h) (\d+)% >= (?:[\w-]+ cap )?(\d+)%', r)
+        name = {'weekly': '週間利用枠', '5h': '5 時間枠'}
         # The Fable limit only changes the model, it does not stop drafts.
         if m:
-            name = '週間利用枠' if m.group(1) == 'weekly' else '5 時間枠'
-            reasons.append(f'{name}超過（{m.group(2)}%、上限 {m.group(3)}%）')
+            reasons.append(f'{name[m.group(1)]}超過（{m.group(2)}%、上限 {m.group(3)}%）')
+        elif re.match(r'(weekly|5h) usage unknown', r):
+            reasons.append(f'{name[r.split()[0]]}が取れない')
         elif 'unavailable' in r:
             reasons.append('利用率が取れない')
-    return {
-        'duty': '、'.join(reasons or ['利用枠']),
-        'resume': time.strftime('%-m/%-d %H:%M', time.localtime(until)) if until else '',
-    }
+    return reasons
 
 
-def requested_path(target: str) -> pathlib.Path:
-    return REQUESTED / (re.sub(r'[^\w-]', '_', target.lower()) + '.json')
+def patrol_blocked() -> dict | None:
+    """When the patrol session may not start drafts: the reasons and when it may again. Cached PATROL_TTL s."""
+    with patrol_lock:
+        if time.time() - patrol_cache.get('at', 0) < PATROL_TTL:
+            return patrol_cache['value']
+        out = subprocess.run(['python3', str(HOME / '.claude' / 'hooks' / 'usage.py')], capture_output=True, text=True)
+        try:
+            policy = json.loads(out.stdout).get('policy') or {}
+        except (ValueError, AttributeError):
+            policy = None
+        value = None
+        if policy is not None and not (policy.get('autonomous_ok', True) and not policy.get('light_only')):
+            until = (policy.get('workers') or {}).get('next_check')
+            value = {
+                'patrol': '、'.join(blocked_reasons(policy) or ['利用枠']),
+                'resume': time.strftime('%-m/%-d %H:%M', time.localtime(until)) if until else '',
+            }
+        patrol_cache.update(at=time.time(), value=value)
+        return value
 
 
 def spawn_session(target: str, *args: str) -> None:
     """Start claude-handoff-notify in the background; its session shows up as working."""
     REQUESTED.mkdir(parents=True, exist_ok=True)
-    requested_path(target).write_text(json.dumps({'target': target, 'at': time.time()}))
+    marker = requested_path(target)
+    marker.write_text(json.dumps({'target': target, 'at': time.time()}))
     log = (HOME / '.claude' / 'handoff' / 'notify.log').open('a')
-    # A scope of its own: restarting this service must not kill the session or its notification.
-    subprocess.Popen([
-        'systemd-run', '--user', '--scope', '--collect', '--quiet',
-        str(HOME / '.local' / 'bin' / 'claude-handoff-notify'), *args
-    ],
-                     stdin=subprocess.DEVNULL,
-                     stdout=log,
-                     stderr=log,
-                     start_new_session=True)
+    try:
+        # A scope of its own: restarting this service must not kill the session or its notification.
+        # claude-handoff-notify removes the marker when it ends.
+        subprocess.Popen([
+            'systemd-run', '--user', '--scope', '--collect', '--quiet',
+            str(HOME / '.local' / 'bin' / 'claude-handoff-notify'), *args
+        ],
+                         stdin=subprocess.DEVNULL,
+                         stdout=log,
+                         stderr=log,
+                         start_new_session=True)
+    except OSError:
+        marker.unlink(missing_ok=True)
+        raise
+    finally:
+        log.close()
+
+
+def patrol_log_working(path: pathlib.Path) -> dict:
+    working = {}
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return working
+    for line in lines:
+        try:
+            entry = json.loads(line)
+            ts = time.mktime(time.strptime(entry['ts'][:19], '%Y-%m-%dT%H:%M:%S')) - time.timezone
+            started = (entry.get('started') or {}).get('target')
+            finished = (entry.get('finished') or {}).get('target')
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if started:
+            working[started] = ts
+        if finished:
+            working.pop(finished, None)
+    return working
 
 
 def status(wanted: list[str] = ()) -> dict:
-    """State of each GitHub target, from handoff sessions, open memos and duty records."""
+    """State of each GitHub target, from handoff sessions, open memos and patrol records."""
     targets, notifs, skipped = {}, {}, {}
 
     def put(key: str | None, state: str, **extra: object) -> None:
@@ -227,48 +367,46 @@ def status(wanted: list[str] = ()) -> dict:
 
     for f in STATE.glob('*.json'):
         rec = load_json(f, {})
-        if rec.get('github'):
-            busy = session_busy(rec)
-            doing = '下書きを読んでいる' if rec.get('memo') else '下書きを作っている'
-            put(rec['github'],
-                'working' if busy else 'ready',
-                reason=doing if busy else '質問を出して待っている',
-                session=rec['name'],
-                url=rec['url'])
-
-    working, now = {}, time.time()
-    for line in (DUTY / 'log.jsonl').read_text().splitlines() if (DUTY / 'log.jsonl').exists() else []:
-        try:
-            entry = json.loads(line)
-        except ValueError:
+        if not isinstance(rec, dict) or not rec.get('github'):
             continue
-        ts = time.mktime(time.strptime(entry['ts'][:19], '%Y-%m-%dT%H:%M:%S')) - time.timezone
-        if (entry.get('started') or {}).get('target'):
-            working[entry['started']['target']] = ts
-        if (entry.get('finished') or {}).get('target'):
-            working.pop(entry['finished']['target'], None)
-    for target, ts in working.items():
+        live = live_session(rec)
+        if not live:
+            continue
+        busy = live.get('status') == 'busy'
+        doing = '下書きを読んでいる' if rec.get('memo') else '下書きを作っている'
+        put(rec['github'],
+            'working' if busy else 'ready',
+            reason=doing if busy else '質問を出して待っている',
+            session=rec.get('name'),
+            url=rec.get('url'))
+
+    now = time.time()
+    for target, ts in patrol_log_working(PATROL / 'log.jsonl').items():
         if now - ts < WORKING_MAX:
-            put(target, 'working', reason='当番が作成中')
+            put(target, 'working', reason='パトロールが作成中')
 
     for target, memo in open_memos().items():
         put(target, 'draft', draft=memo.name, start=True)
-    for target in load_json(DUTY / 'pending.json', {}):
+    pending = load_json(PATROL / 'pending.json', {})
+    for target in pending if isinstance(pending, dict) else []:
         put(target, 'draft', draft='保留中のレビュー（GitHub）', start=True)
     for f in REQUESTED.glob('*.json') if REQUESTED.exists() else []:
         req = load_json(f, {})
-        if now - req.get('at', 0) < WORKING_MAX:
+        if isinstance(req, dict) and now - req.get('at', 0) < WORKING_MAX:
             put(req.get('target'), 'working', reason='セッションを起動中')
         else:
             f.unlink(missing_ok=True)
 
-    for key, info in load_json(DUTY / 'seen.json', {}).items():
+    seen = load_json(PATROL / 'seen.json', {})
+    for key, info in (seen if isinstance(seen, dict) else {}).items():
+        if not isinstance(info, dict):
+            continue
         kind, _, target = key.partition(':')
         if kind != 'notif':
             m = TARGET.match(target)
             target = m.group(0) if m else None
         state = 'queued' if info.get('queued') else 'skip'
-        entry = {'state': state, 'reason': '当番の順番待ち' if state == 'queued' else info.get('reason', '')}
+        entry = {'state': state, 'reason': 'パトロールの順番待ち' if state == 'queued' else info.get('reason', '')}
         if kind == 'notif':
             notifs.setdefault(target, entry)
         elif entry['state'] == 'queued':
@@ -283,8 +421,9 @@ def status(wanted: list[str] = ()) -> dict:
         if entry['state'] == 'done':
             targets[target] = entry
     for target, entry in from_github.items():
-        # Waiting for the duty is only for a review requested from me.
-        if entry.pop('final', False) and targets.get(target, {}).get('state') == 'queued':
+        final = entry.pop('final', False)
+        # Waiting for the patrol is only for a review requested from me.
+        if final and targets.get(target, {}).get('state') == 'queued':
             del targets[target]
         if target in targets:
             continue
@@ -293,11 +432,58 @@ def status(wanted: list[str] = ()) -> dict:
         put(target, **entry)
     for target, entry in skipped.items():
         put(target, **entry)
-    blocked = duty_blocked()
+    blocked = patrol_blocked() if any(e['state'] in ('todo', 'queued') for e in targets.values()) else None
     for entry in targets.values():
         if entry['state'] in ('todo', 'queued'):
-            entry.update(state='todo', request=True, **(blocked or {'duty': '動ける（見回りで始める）'}))
+            entry.update(state='todo', request=True, **(blocked or {'patrol': '動ける（見回りで始める）'}))
     return {'targets': targets, 'notifs': notifs}
+
+
+def check_request(method: str, path: str, headers: dict) -> tuple[int, str] | None:
+    """Why a request is refused (code, text), or None when it may go on."""
+    host = (headers.get('Host') or '').lower()
+    if host not in (f'127.0.0.1:{PORT}', f'localhost:{PORT}'):
+        return 403, 'bad host'
+    if path == '/' + USERSCRIPT.name:
+        return None if method == 'GET' else (405, 'use GET')
+    if path not in POST_PATHS + GET_PATHS:
+        return 404, 'not found'
+    if headers.get(HEADER) != '1':
+        return 403, f'missing {HEADER}'
+    if path in POST_PATHS and method != 'POST':
+        return 405, 'use POST'
+    if path in GET_PATHS and method != 'GET':
+        return 405, 'use GET'
+    return None
+
+
+def open_session(sid: str | None) -> tuple[int, str]:
+    with open_lock:
+        rec = record(sid)
+        if not rec:
+            return 404, 'このセッションは見つかりません。'
+        if session_busy(rec):
+            return 409, 'まだ作業中です。終わってから開いてください。'
+        if not shutil.which('code'):
+            return 500, 'VS Code（code）が見つかりません。'
+        if not stop_tmux(rec):
+            return 500, 'tmux のセッションを止められませんでした。'
+        open_in_vscode(rec['cwd'], session=rec['session'], prompt=RESUME_PROMPT)
+        (STATE / f'{sid}.json').unlink(missing_ok=True)
+        return 200, f"VS Code で開きました: {rec.get('name')}"
+
+
+def draft(target: str) -> tuple[int, str]:
+    target = target.lower()
+    if not TARGET.fullmatch(target):
+        return 404, '対象が分かりません。'
+    if requested_recently(target):
+        return 200, '起動中です。'
+    entry = status([target])['targets'].get(target) or {}
+    if not entry.get('request'):
+        return 409, '下書きを頼める状態ではありません。'
+    spawn_session(target, *task_args(target, github_cache.get(target, (0, None))[1] or {}))
+    return 200, '裏で下書きを始めました。'
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -306,56 +492,48 @@ class Handler(http.server.BaseHTTPRequestHandler):
         data = body.encode()
         self.send_response(code)
         self.send_header('Content-Type', ctype)
-        self.send_header('Access-Control-Allow-Origin', 'https://claude.ai')
-        self.send_header('Access-Control-Allow-Private-Network', 'true')
         self.send_header('Content-Length', str(len(data)))
+        self.send_header('X-Content-Type-Options', 'nosniff')
         self.end_headers()
         self.wfile.write(data)
 
-    def do_OPTIONS(self) -> None:  # noqa: N802
-        self.reply(204, '')
+    def reply_json(self, code: int, value: object) -> None:
+        self.reply(code, json.dumps(value, ensure_ascii=False), 'application/json; charset=utf-8')
 
-    def do_GET(self) -> None:  # noqa: N802
+    def handle_any(self, method: str) -> None:
         url = urllib.parse.urlsplit(self.path)
-        sid = urllib.parse.parse_qs(url.query).get('id', [None])[0]
-        rec = record(sid)
-        if url.path == '/status':
-            wanted = urllib.parse.parse_qs(url.query).get('targets', [''])[0].split(',')
-            self.reply(200, json.dumps(status(wanted), ensure_ascii=False), 'application/json; charset=utf-8')
-        elif url.path == '/' + USERSCRIPT.name:
+        refused = check_request(method, url.path, self.headers)
+        if refused:
+            self.reply(*refused)
+            return
+        query = urllib.parse.parse_qs(url.query)
+        sid = query.get('id', [None])[0]
+        github = query.get('github', [''])[0]
+        if url.path == '/' + USERSCRIPT.name:
             self.reply(200, USERSCRIPT.read_text(), 'text/javascript; charset=utf-8')
-        elif url.path == '/start':
-            target = urllib.parse.parse_qs(url.query).get('github', [''])[0]
-            opened = start(target)
-            text = f'裏でセッションを立てています: {opened}' if opened else 'この下書きは見つかりません。'
-            self.reply(200 if opened else 404, PAGE.format(title=target, text=text), 'text/html; charset=utf-8')
-        elif url.path == '/draft':
-            target = urllib.parse.parse_qs(url.query).get('github', [''])[0].lower()
-            if not TARGET.fullmatch(target):
-                page = PAGE.format(title='not found', text='対象が分かりません。')
-                self.reply(404, page, 'text/html; charset=utf-8')
-                return
-            info = github_cache.get(target, (0, None))[1] or {}
-            args = ['--task', target, '--kind', info.get('kind') or 'pr'] + (['--mine'] if info.get('mine') else [])
-            spawn_session(target, *args)
-            page = PAGE.format(title=target, text=f'裏で下書きを始めました: {target}')
-            self.reply(200, page, 'text/html; charset=utf-8')
+        elif url.path == '/status':
+            self.reply_json(200, status(query.get('targets', [''])[0].split(',')))
         elif url.path == '/has':
             # A session still drafting stays in the browser; moving it would stop its work.
-            ok = rec and not session_busy(rec)
+            rec = record(sid)
+            ok = bool(rec) and not session_busy(rec)
             self.reply(200 if ok else 404, 'yes' if ok else 'no')
         elif url.path == '/open':
-            if not rec:
-                page = PAGE.format(title='not found', text='このセッションは見つかりません。')
-                self.reply(404, page, 'text/html; charset=utf-8')
-                return
-            stop_tmux(rec)
-            open_in_vscode(rec['cwd'], session=rec['session'], prompt=RESUME_PROMPT)
-            (STATE / f'{sid}.json').unlink(missing_ok=True)
-            self.reply(200, PAGE.format(title=rec['name'], text=f"VS Code で開きました: {rec['name']}"),
-                       'text/html; charset=utf-8')
-        else:
-            self.reply(404, 'not found')
+            code, text = open_session(sid)
+            self.reply_json(code, {'ok': code == 200, 'text': text})
+        elif url.path == '/start':
+            opened = start(github)
+            code, text = (200, f'裏でセッションを立てています: {opened}') if opened else (404, '下書きがありません。')
+            self.reply_json(code, {'ok': code == 200, 'text': text})
+        elif url.path == '/draft':
+            code, text = draft(github)
+            self.reply_json(code, {'ok': code == 200, 'text': text})
+
+    def do_GET(self) -> None:  # noqa: N802
+        self.handle_any('GET')
+
+    def do_POST(self) -> None:  # noqa: N802
+        self.handle_any('POST')
 
     def log_message(self, fmt: str, *args: object) -> None:
         print(fmt % args, flush=True)

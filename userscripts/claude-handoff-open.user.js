@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
 // @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      16
+// @version      17
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
@@ -12,13 +12,34 @@
 
 (() => {
   const base = 'http://127.0.0.1:47613';
-  const get = (path, onload) =>
-    GM_xmlhttpRequest({ method: 'GET', url: base + path, timeout: 1500, onload });
+  const HEADERS = { 'X-Claude-Handoff': '1' };
+  const call = (method, path, onload, onerror = () => {}) =>
+    GM_xmlhttpRequest({
+      method, url: base + path, headers: HEADERS, timeout: method === 'POST' ? 30000 : 1500,
+      onload, onerror, ontimeout: onerror,
+    });
+  const get = (path, onload) => call('GET', path, onload);
+  // POST and hand the daemon's text (or an error) to done.
+  const post = (path, done) => call('POST', path, (res) => {
+    let text = `エラー ${res.status}`;
+    try { text = JSON.parse(res.responseText).text || text; } catch (e) { /* not JSON */ }
+    done(text);
+  }, () => done('claude-handoff-open に届きません'));
 
   if (location.hostname === 'claude.ai') {
     const id = location.pathname.match(/session_[A-Za-z0-9]+/)?.[0];
+    const note = (text) => {
+      const el = document.createElement('div');
+      el.textContent = text;
+      el.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;padding:8px 12px;'
+        + 'border-radius:6px;background:#25292e;color:#fff;font:12px/16px sans-serif;';
+      (document.body || document.documentElement).appendChild(el);
+      setTimeout(() => el.remove(), 8000);
+    };
     if (id) get(`/has?id=${id}`, (res) => {
-      if (res.status === 200) location.href = `${base}/open?id=${id}`;
+      if (res.status !== 200) return;
+      note('VS Code へ移しています…');
+      post(`/open?id=${id}`, note);
     });
     return;
   }
@@ -94,10 +115,11 @@
     document.head.appendChild(el);
   };
 
+  // [url to open, or POST path], what pressing does.
   const action = (s) => {
-    if (s.url) return [s.url, 'Claude Code で開く'];
-    if (s.start) return [`${base}/start?github=${encodeURIComponent(s.target)}`, 'Claude Code で開く'];
-    if (s.request) return [`${base}/draft?github=${encodeURIComponent(s.target)}`, 'Claude Code で下書き'];
+    if (s.url) return [{ url: s.url }, 'Claude Code で開く'];
+    if (s.start) return [{ post: `/start?github=${encodeURIComponent(s.target)}` }, 'Claude Code で開く'];
+    if (s.request) return [{ post: `/draft?github=${encodeURIComponent(s.target)}` }, 'Claude Code で下書き'];
     return [null, null];
   };
 
@@ -131,7 +153,7 @@
       ['理由', s.reason],
       ['下書き', s.draft],
       ['セッション', s.session],
-      ['当番', s.duty],
+      ['パトロール', s.patrol],
       ['再開', s.resume],
       ['押すと', withAction && action(s)[1]],
     ].filter(([, v]) => v);
@@ -148,12 +170,20 @@
 
   const PLAY = 'M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Zm4.879-2.773 4.264 2.559a.25.25 0 0 1 0 .428l-4.264 2.559A.25.25 0 0 1 6 10.559V5.442a.25.25 0 0 1 .379-.215Z';
 
-  const go = (el, url) => {
-    el.href = url;
+  const go = (el, act) => {
+    if (act.url) el.href = act.url;
     el.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      window.open(url, '_blank');
+      if (act.url) {
+        window.open(act.url, '_blank');
+        return;
+      }
+      post(act.post, (text) => {
+        showTip(el, text);
+        setTimeout(() => card?.remove(), 4000);
+        load();
+      });
     });
   };
 

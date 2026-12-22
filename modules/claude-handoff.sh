@@ -41,17 +41,29 @@ link_files() {
     systemctl --user daemon-reload
 }
 
+# Problems that make the module fail at the end; the rest still runs.
+PROBLEMS=""
+problem() {
+    log_warn "$1"
+    PROBLEMS="$PROBLEMS
+  - $1"
+}
+
 ensure_topic() {
     section "ntfy topic"
+    dir="$(dirname "$TOPIC_FILE")"
+    mkdir -p "$dir"
+    chmod 700 "$dir"
     if [ -s "$TOPIC_FILE" ]; then
+        chmod 600 "$TOPIC_FILE"
         log_ok "$TOPIC_FILE (exists)"
         return
     fi
-    mkdir -p "$(dirname "$TOPIC_FILE")"
-    chmod 700 "$(dirname "$TOPIC_FILE")"
     (umask 077 && python3 -c 'import secrets; print("ch-" + secrets.token_urlsafe(18))' >"$TOPIC_FILE")
+    chmod 600 "$TOPIC_FILE"
     log_ok "created $TOPIC_FILE"
-    echo "  Subscribe to this topic in the ntfy app (server ntfy.sh): $(cat "$TOPIC_FILE")"
+    # The topic is a secret: show where it is, not what it is.
+    echo "  Subscribe to the topic in this file in the ntfy app (server ntfy.sh): $TOPIC_FILE"
     echo "  To share one topic between PCs, copy the file from the other PC instead."
 }
 
@@ -61,11 +73,27 @@ enable_units() {
         if systemctl --user enable --now "$unit" >/dev/null 2>&1; then
             log_ok "enabled $unit"
         else
-            log_warn "failed to enable $unit"
+            problem "failed to enable $unit"
+        fi
+        # Pick up script changes on re-runs.
+        systemctl --user try-restart "$unit" >/dev/null 2>&1 || problem "failed to restart $unit"
+        if systemctl --user is-active --quiet "$unit"; then
+            log_ok "$unit is active"
+        else
+            problem "$unit is not active (journalctl --user -u $unit)"
         fi
     done
-    # Pick up script changes on re-runs.
-    systemctl --user try-restart claude-handoff-open.service || true
+}
+
+check_commands() {
+    section "Commands the handoff sessions need"
+    for cmd in claude gh code tmux python3; do
+        if command -v "$cmd" >/dev/null 2>&1; then
+            log_ok "$cmd"
+        else
+            problem "$cmd is not on PATH"
+        fi
+    done
 }
 
 ensure_tampermonkey() {
@@ -104,6 +132,12 @@ main() {
     enable_units
     ensure_tampermonkey
     show_userscript_steps
+    check_commands
+    if [ -n "$PROBLEMS" ]; then
+        section "Claude handoff is not ready"
+        echo "$PROBLEMS" | sed '/^$/d'
+        exit 1
+    fi
 }
 
 main "$@"
