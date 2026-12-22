@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
 // @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      12
+// @version      13
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
@@ -71,12 +71,18 @@
     .chb-run { display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px;
       border-radius:6px; color:var(--fgColor-accent,#0969da); cursor:pointer; transition:background .12s, color .12s; }
     .chb-run:hover { background:var(--bgColor-accent-muted,#ddf4ff); color:var(--fgColor-accent,#0969da); }
-    .chb-card { position:absolute; z-index:1000; display:grid; grid-template-columns:auto 1fr; gap:4px 12px;
-      margin:0; padding:8px 12px; max-width:420px; border:1px solid var(--borderColor-default,#d1d9e0);
-      border-radius:6px; background:var(--overlay-bgColor,var(--bgColor-default,#fff));
-      box-shadow:var(--shadow-floating-small,0 6px 12px rgba(0,0,0,.15)); font-size:12px; line-height:18px; }
+    .chb-card { position:absolute; z-index:1000; min-width:220px; max-width:420px; overflow:hidden;
+      border:1px solid var(--borderColor-default,#d1d9e0); border-top:3px solid var(--chb-fg); border-radius:8px;
+      background:var(--overlay-bgColor,var(--bgColor-default,#fff));
+      box-shadow:var(--shadow-floating-medium,0 8px 24px rgba(66,74,83,.2)); font-size:12px; line-height:18px; }
+    .chb-card-head { display:flex; align-items:center; gap:6px; padding:6px 12px; background:var(--chb-bg);
+      color:var(--chb-fg); font-weight:600; }
+    .chb-card-head::before { content:''; width:8px; height:8px; border-radius:50%; background:currentColor; }
+    .chb-card dl { display:grid; grid-template-columns:auto 1fr; gap:4px 12px; margin:0; padding:8px 12px; }
     .chb-card dt { color:var(--fgColor-muted,#59636e); white-space:nowrap; }
     .chb-card dd { margin:0; color:var(--fgColor-default,#1f2328); }
+    .chb-tip { position:absolute; z-index:1000; padding:4px 8px; border-radius:6px; font-size:12px; line-height:16px;
+      background:var(--tooltip-bgColor,#25292e); color:var(--tooltip-fgColor,#fff); white-space:nowrap; }
     @keyframes chb-pulse { 50% { opacity:.25; } }
   `;
   let status = { targets: {}, notifs: {} };
@@ -90,39 +96,55 @@
   };
 
   const action = (s) => {
-    if (s.url) return [s.url, '質問の画面を開く'];
-    if (s.start) return [`${base}/start?github=${encodeURIComponent(s.target)}`, 'VS Code で下書きを開く'];
-    if (s.request) return [`${base}/draft?github=${encodeURIComponent(s.target)}`, 'VS Code で下書きを依頼する'];
+    if (s.url) return [s.url, 'Claude Code で開く'];
+    if (s.start) return [`${base}/start?github=${encodeURIComponent(s.target)}`, 'Claude Code で開く'];
+    if (s.request) return [`${base}/draft?github=${encodeURIComponent(s.target)}`, 'Claude Code で下書き'];
     return [null, null];
   };
 
   let card;
-  const showCard = (el, s, withAction, onlyAction) => {
-    card?.remove();
-    const does = s.action || (withAction && action(s)[1]);
-    const rows = onlyAction ? [['押すと', does]] : [
-      ['状態', (LABELS[s.state] || [s.state])[0]],
-      ['理由', s.reason],
-      ['下書き', s.draft],
-      ['セッション', s.session],
-      ['当番', s.duty],
-      ['再開', s.resume],
-      ['押すと', does],
-    ].filter(([, v]) => v);
-    card = document.createElement('div');
-    card.className = 'chb-card';
-    for (const [k, v] of rows) {
-      const dt = document.createElement('dt');
-      dt.textContent = k;
-      const dd = document.createElement('dd');
-      dd.textContent = v;
-      card.append(dt, dd);
-    }
+  const float = (el) => {
     document.body.appendChild(card);
     const r = el.getBoundingClientRect();
     const left = Math.min(r.left, window.innerWidth - card.offsetWidth - 16);
     card.style.left = `${Math.max(8, left) + window.scrollX}px`;
     card.style.top = `${r.bottom + 6 + window.scrollY}px`;
+  };
+
+  const showTip = (el, text) => {
+    card?.remove();
+    card = document.createElement('div');
+    card.className = 'chb-tip';
+    card.textContent = text;
+    float(el);
+  };
+
+  const showCard = (el, s, withAction) => {
+    card?.remove();
+    const [text, tone] = LABELS[s.state] || [s.state, 'neutral'];
+    card = document.createElement('div');
+    card.className = `chb-card chb-${tone}`;
+    const head = document.createElement('div');
+    head.className = 'chb-card-head';
+    head.textContent = text;
+    const list = document.createElement('dl');
+    const rows = [
+      ['理由', s.reason],
+      ['下書き', s.draft],
+      ['セッション', s.session],
+      ['当番', s.duty],
+      ['再開', s.resume],
+      ['押すと', withAction && action(s)[1]],
+    ].filter(([, v]) => v);
+    for (const [k, v] of rows) {
+      const dt = document.createElement('dt');
+      dt.textContent = k;
+      const dd = document.createElement('dd');
+      dd.textContent = v;
+      list.append(dt, dd);
+    }
+    card.append(head, list);
+    float(el);
   };
 
   const PLAY = 'M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Zm4.879-2.773 4.264 2.559a.25.25 0 0 1 0 .428l-4.264 2.559A.25.25 0 0 1 6 10.559V5.442a.25.25 0 0 1 .379-.215Z';
@@ -155,7 +177,7 @@
       b.className = 'chb-run';
       b.setAttribute('aria-label', does);
       b.innerHTML = `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="${PLAY}"></path></svg>`;
-      b.addEventListener('mouseenter', () => showCard(b, { state: s.state, action: does }, true, true));
+      b.addEventListener('mouseenter', () => showTip(b, does));
       b.addEventListener('mouseleave', () => card?.remove());
       go(b, url);
       group.appendChild(b);
