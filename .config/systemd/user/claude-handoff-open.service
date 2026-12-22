@@ -1,0 +1,13 @@
+[Unit]
+Description=Move Claude handoff sessions from tmux to VS Code (127.0.0.1:47613)
+
+# Plain service: modules/systemd.sh links it but does not enable it. Enable it on
+# each PC that should open handoff links in VS Code.
+[Service]
+ExecStart=%h/.local/bin/claude-handoff-open
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
