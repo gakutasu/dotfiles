@@ -183,6 +183,24 @@ def github_status(targets: list[str]) -> dict:
     return result
 
 
+def duty_blocked() -> dict | None:
+    """When the duty session may not start drafts: the reasons and when it may again."""
+    out = subprocess.run(['python3', str(HOME / '.claude' / 'hooks' / 'usage.py')], capture_output=True, text=True)
+    try:
+        policy = json.loads(out.stdout).get('policy') or {}
+    except ValueError:
+        return None
+    if policy.get('autonomous_ok', True) and not policy.get('light_only'):
+        return None
+    until = (policy.get('workers') or {}).get('next_check')
+    # The Fable limit only changes the model, it does not stop drafts.
+    reasons = [r for r in policy.get('reasons') or [] if not r.startswith('Fable')]
+    return {
+        'until': time.strftime('%-m/%-d %-H時', time.localtime(until)) if until else '',
+        'note': '当番が利用枠で止まっている: ' + '、'.join(reasons),
+    }
+
+
 def status(wanted: list[str] = ()) -> dict:
     """State of each GitHub target, from handoff sessions, open memos and duty records."""
     targets, notifs, skipped = {}, {}, {}
@@ -237,6 +255,13 @@ def status(wanted: list[str] = ()) -> dict:
         put(target, **entry)
     for target, entry in skipped.items():
         put(target, **entry)
+    blocked = duty_blocked()
+    if blocked:
+        for entry in targets.values():
+            if entry['state'] in ('todo', 'queued'):
+                entry.update(state='blocked',
+                             until=blocked['until'],
+                             note=f"{entry.get('note', '')}。{blocked['note']}")
     return {'targets': targets, 'notifs': notifs}
 
 

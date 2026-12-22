@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
 // @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      8
+// @version      9
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
@@ -31,6 +31,7 @@
     ready: ['下書きあり', 'success'],
     working: ['Claude が下書き中', 'attention'],
     draft: ['下書きあり', 'success'],
+    blocked: ['下書き待ち', 'done'],
     queued: ['未着手', 'severe'],
     todo: ['未着手', 'severe'],
     waiting: ['相手待ち', 'neutral'],
@@ -57,6 +58,8 @@
       --chb-border:var(--borderColor-accent-muted,rgba(84,174,255,.4)); }
     .chb-neutral { --chb-fg:var(--fgColor-muted,#59636e); --chb-bg:var(--bgColor-neutral-muted,rgba(175,184,193,.2));
       --chb-border:var(--borderColor-default,#d1d9e0); }
+    .chb-done { --chb-fg:var(--fgColor-done,#8250df); --chb-bg:var(--bgColor-done-muted,#fbefff);
+      --chb-border:var(--borderColor-done-muted,rgba(194,151,255,.4)); }
     .chb-severe { --chb-fg:var(--fgColor-severe,#bc4c00); --chb-bg:var(--bgColor-severe-muted,#fff1e5);
       --chb-border:var(--borderColor-severe-muted,rgba(251,143,68,.4)); }
     .chb-slot { display:inline-flex; justify-content:flex-start; flex:none; width:11.5em; margin-right:12px; }
@@ -83,6 +86,12 @@
     el.textContent = text;
     el.title = s.name || s.note || '';
     const url = s.url || (s.start && `${base}/start?github=${encodeURIComponent(s.target)}`);
+    if (s.until) {
+      const until = document.createElement('span');
+      until.className = 'chb-open';
+      until.textContent = `${s.until}〜`;
+      el.appendChild(until);
+    }
     if (url) {
       const open = document.createElement('span');
       open.className = 'chb-open';
