@@ -53,7 +53,7 @@
       "/home/gakutasu/panda"
     ]
   },
-  "model": "fable",
+  "model": "opus",
   "hooks": {
     "PreToolUse": [
       {
@@ -199,6 +199,9 @@
   "language": "japanese",
   "modelSettings": {
     "claude-opus-5-5": {
+      "effortLevel": "high"
+    },
+    "claude-opus-5-6": {
       "effortLevel": "high"
     },
     "claude-fable-5-2": {
