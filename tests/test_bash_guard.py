@@ -540,6 +540,20 @@ class FlagTest(Unlocked):
             self.assertTrue(guard.night_mode("s1", d, env={}))
             self.assertIn("away mode: on (locked)", guard.control("status", {"session_id": "s1"}, d, env=env))
 
+    def test_until_user_session_is_on_until_it_switches_off(self):
+        env = {"BASH_GUARD_NIGHT": "until-user"}
+        with tempfile.TemporaryDirectory() as d:
+            self.assertTrue(guard.night_mode("s1", d, env=env))
+            self.assertIn("away mode: on", guard.control("status", {"session_id": "s1"}, d, env=env))
+            answer = guard.control("away-off", {"session_id": "s1", "agent_id": "a"}, d, env=env)
+            self.assertIn("サブエージェント", answer)
+            self.assertTrue(guard.night_mode("s1", d, env=env))
+            self.assertIn("away mode: off", guard.control("away-off", {"session_id": "s1"}, d, env=env))
+            self.assertFalse(guard.night_mode("s1", d, env=env))
+            self.assertTrue(guard.night_mode("s2", d, env=env))
+            self.assertIn("away mode: on", guard.control("away-on", {"session_id": "s1"}, d, env=env))
+            self.assertTrue(guard.night_mode("s1", d, env=env))
+
     def test_failed_switch_is_reported(self):
         answer = guard.control("night-on", {"session_id": "s1"}, "/proc/1/nope")
         self.assertIn("失敗", answer)

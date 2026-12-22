@@ -22,6 +22,8 @@ The command is always denied; the reason carries the answer. A session whose
 `: bash_guard status` runs instead of being denied does not have the hook.
 A session started with BASH_GUARD_NIGHT=locked in its environment (the duty
 session) is in away mode for good: away-off is refused.
+A session started with BASH_GUARD_NIGHT=until-user (claude-handoff-notify) is in
+away mode until it runs away-off, which it does once the user has answered.
 
 CLAUDE.md states the same rules in prose. This hook is the part that does not
 depend on the model following them, which matters when nobody is watching.
@@ -48,6 +50,7 @@ MAX_PARSE = 100_000
 NIGHT_SSH_ALLOW = {"gakutasu-sb", "localhost", "127.0.0.1", "github.com"}
 CONTROL = re.compile(r"^\s*:\s+bash_guard\s+(away-on|away-off|night-on|night-off|status)\s*$")
 LOCK_ENV = "BASH_GUARD_NIGHT"
+UNTIL_USER = "until-user"
 # Claude's own configuration, which an unattended session must not change.
 # Skill texts and rules are left out on purpose: the duty session tunes its own.
 CONFIG_PATHS = (
@@ -877,11 +880,17 @@ def night_locked(env=None):
     return (os.environ if env is None else env).get(LOCK_ENV) == "locked"
 
 
+def until_user(env=None):
+    return (os.environ if env is None else env).get(LOCK_ENV) == UNTIL_USER
+
+
 def night_mode(session_id, state_dir=None, now=None, touch=False, env=None):
     """Whether away mode is on. It lapses after a day without a tool call."""
     if night_locked(env):
         return True
     path = flag_path(session_id, state_dir)
+    if until_user(env) and not os.path.exists(path + ".released"):
+        return True
     try:
         active = (now or time.time()) - os.path.getmtime(path) < NIGHT_MAX_IDLE
         if active and touch:
@@ -907,8 +916,12 @@ def control(action, data, state_dir=None, env=None):
                 note = "このセッションは離席モードに固定されている（%s=locked）。切れない。" % LOCK_ENV
             elif data.get("agent_id"):
                 note = "サブエージェントからは切れない。"
-            elif os.path.exists(path):
-                os.remove(path)
+            else:
+                if until_user(env):
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    open(path + ".released", "w", encoding="utf-8").close()
+                if os.path.exists(path):
+                    os.remove(path)
     except OSError as error:
         note = "切り替えに失敗した: %s。" % error
     cwd = data.get("cwd") or os.getcwd()
