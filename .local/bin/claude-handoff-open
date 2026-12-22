@@ -21,6 +21,13 @@ TMUX = ['tmux', '-L', 'handoff']
 ID = re.compile(r'session_[A-Za-z0-9]+')
 USERSCRIPT = (pathlib.Path(__file__).resolve().parent.parent.parent / 'userscripts' / 'claude-handoff-open.user.js')
 RESUME_PROMPT = 'さっきの質問をもう一度出して'
+MEMO_PROMPT = ('引き継ぎメモ {memo} を読み、そこにある下書きへの作業を始めて。'
+               '下書きの要点（何の下書きか、中身、決めること）を短く示し、'
+               '承認するか直すかを AskUserQuestion で聞いて。'
+               '投稿や push など外へ出る操作は、承認の後だけ行う。')
+PENDING_PROMPT = ('当番が {url} に保留中のレビューを置いた。'
+                  'gh api で自分の保留中のレビューと行コメントを読み、要点を短く示し、'
+                  'Submit するか直すかを AskUserQuestion で聞いて。Submit はユーザーが GitHub で行う。')
 
 HOME = pathlib.Path.home()
 DUTY = HOME / '.claude' / 'duty'
@@ -48,10 +55,10 @@ def stop_tmux(rec: dict) -> None:
         time.sleep(0.2)
 
 
-def open_in_vscode(rec: dict) -> None:
-    subprocess.run(['code', rec['cwd']], check=True)
+def open_in_vscode(cwd: str, **params: str) -> None:
+    subprocess.run(['code', cwd], check=True)
     time.sleep(3)
-    query = urllib.parse.urlencode({'session': rec['session'], 'prompt': RESUME_PROMPT}, quote_via=urllib.parse.quote)
+    query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
     subprocess.run(['code', '--open-url', f'vscode://anthropic.claude-code/open?{query}'], check=True)
 
 
@@ -67,11 +74,46 @@ def session_busy(rec: dict) -> bool:
     return live.get('status') == 'busy'
 
 
+def open_memos() -> dict:
+    """Open handoff memos by the first GitHub target they mention."""
+    memos = {}
+    for memo in MEMOS.glob('*.md'):
+        text = memo.read_text()
+        m = GITHUB_REF.search(text)
+        if m and re.search(r'^status:\s*open', text, re.M):
+            memos.setdefault(f'{m.group(1)}#{m.group(2)}'.lower(), memo)
+    return memos
+
+
+def memo_workdir(memo: pathlib.Path) -> pathlib.Path:
+    block = re.search(r'^paths:\n((?:\s+-\s+.*\n)+)', memo.read_text(), re.M)
+    for line in block.group(1).splitlines() if block else []:
+        d = HOME / line.split('-', 1)[1].strip()
+        if d.is_dir():
+            return d
+    return HOME
+
+
+def start(target: str) -> str | None:
+    """Open VS Code with the first prompt for a draft that has no session yet."""
+    if not TARGET.fullmatch(target):
+        return None
+    memo = open_memos().get(target.lower())
+    if memo:
+        open_in_vscode(str(memo_workdir(memo)), prompt=MEMO_PROMPT.format(memo=memo))
+        return memo.name
+    if target in load_json(DUTY / 'pending.json', {}):
+        repo, num = target.split('#')
+        open_in_vscode(str(HOME), prompt=PENDING_PROMPT.format(url=f'https://github.com/{repo}/pull/{num}'))
+        return target
+    return None
+
+
 def status() -> dict:
     """State of each GitHub target, from handoff sessions, open memos and duty records."""
     targets, notifs = {}, {}
 
-    def put(key: str | None, state: str, **extra: str) -> None:
+    def put(key: str | None, state: str, **extra: object) -> None:
         if key and key.lower() not in targets:
             targets[key.lower()] = {'state': state, **extra}
 
@@ -95,14 +137,10 @@ def status() -> dict:
         if now - ts < WORKING_MAX:
             put(target, 'working', note='当番が下書きを作成中')
 
+    for target, memo in open_memos().items():
+        put(target, 'draft', note=f'メモ {memo.name}', start=True)
     for target in load_json(DUTY / 'pending.json', {}):
-        put(target, 'draft', note='保留中のレビューを置いた')
-    for memo in MEMOS.glob('*.md'):
-        text = memo.read_text()
-        if re.search(r'^status:\s*open', text, re.M):
-            m = GITHUB_REF.search(text)
-            if m:
-                put(f'{m.group(1)}#{m.group(2)}', 'draft', note=f'メモ {memo.name}')
+        put(target, 'draft', note='保留中のレビューを置いた', start=True)
 
     for key, info in load_json(DUTY / 'seen.json', {}).items():
         kind, _, target = key.partition(':')
@@ -141,6 +179,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(200, json.dumps(status(), ensure_ascii=False), 'application/json; charset=utf-8')
         elif url.path == '/' + USERSCRIPT.name:
             self.reply(200, USERSCRIPT.read_text(), 'text/javascript; charset=utf-8')
+        elif url.path == '/start':
+            target = urllib.parse.parse_qs(url.query).get('github', [''])[0]
+            opened = start(target)
+            text = f'VS Code で開きました: {opened}' if opened else 'この下書きは見つかりません。'
+            self.reply(200 if opened else 404, PAGE.format(title=target, text=text), 'text/html; charset=utf-8')
         elif url.path == '/has':
             self.reply(200 if rec else 404, 'yes' if rec else 'no')
         elif url.path == '/open':
@@ -149,7 +192,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.reply(404, page, 'text/html; charset=utf-8')
                 return
             stop_tmux(rec)
-            open_in_vscode(rec)
+            open_in_vscode(rec['cwd'], session=rec['session'], prompt=RESUME_PROMPT)
             (STATE / f'{sid}.json').unlink(missing_ok=True)
             self.reply(200, PAGE.format(title=rec['name'], text=f"VS Code で開きました: {rec['name']}"),
                        'text/html; charset=utf-8')

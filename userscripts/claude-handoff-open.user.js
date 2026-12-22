@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
 // @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      4
+// @version      5
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
@@ -68,20 +68,21 @@
 
   const badge = (s) => {
     const [text, tone] = LABELS[s.state] || [s.state, 'neutral'];
-    const el = document.createElement(s.url ? 'a' : 'span');
+    const el = document.createElement(s.url || s.start ? 'a' : 'span');
     el.className = `chb chb-${tone} claude-handoff-btn`;
     el.textContent = text;
     el.title = s.name || s.note || '';
-    if (s.url) {
+    const url = s.url || (s.start && `${base}/start?github=${encodeURIComponent(s.target)}`);
+    if (url) {
       const open = document.createElement('span');
       open.className = 'chb-open';
       open.textContent = '開く ↗';
       el.appendChild(open);
-      el.href = s.url;
+      el.href = url;
       el.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        window.open(s.url, '_blank');
+        window.open(url, '_blank');
       });
     }
     return el;
@@ -115,6 +116,7 @@
   const load = () => get('/status', (res) => {
     if (res.status !== 200) return;
     status = JSON.parse(res.responseText);
+    for (const [target, s] of Object.entries(status.targets)) s.target = target;
     document.querySelectorAll('.claude-handoff-btn').forEach((el) => el.remove());
     decorate();
   });
