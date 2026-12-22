@@ -293,7 +293,7 @@ def status(wanted: list[str] = ()) -> dict:
     blocked = duty_blocked()
     for entry in targets.values():
         if entry['state'] in ('todo', 'queued'):
-            entry.update(state='blocked', request=True, **(blocked or {'duty': '動ける（見回りで始める）'}))
+            entry.update(state='todo', request=True, **(blocked or {'duty': '動ける（見回りで始める）'}))
     return {'targets': targets, 'notifs': notifs}
 
 
