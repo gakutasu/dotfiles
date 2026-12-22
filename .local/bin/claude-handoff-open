@@ -36,6 +36,7 @@ MEMOS = HOME / 'ai-memory' / 'handoff'
 GITHUB_REF = re.compile(r'https://github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/(\d+)')
 TARGET = re.compile(r'[\w.-]+/[\w.-]+#\d+')
 WORKING_MAX = 3 * 3600
+REQUESTED = HOME / '.claude' / 'handoff' / 'requested'
 GITHUB_TTL = 60
 GITHUB_FIELDS = """__typename
 ... on PullRequest {
@@ -131,29 +132,28 @@ def gh_login() -> str:
 
 def github_state(item: dict, me: str) -> dict:
     """Whose turn it is on an issue or pull request."""
-    if item['state'] != 'OPEN':
-        return {'state': 'done', 'note': item['state'].lower()}
     author = (item.get('author') or {}).get('login')
+    base = {'kind': 'pr' if item['__typename'] == 'PullRequest' else 'issue', 'mine': author == me}
+    if item['state'] != 'OPEN':
+        return {**base, 'state': 'done', 'reason': 'マージ済み' if item['state'] == 'MERGED' else 'クローズ'}
     events = []
     for c in item['comments']['nodes']:
         events.append((c['createdAt'], (c.get('author') or {}).get('login')))
-    if item['__typename'] == 'PullRequest':
+    if base['kind'] == 'pr':
         for r in item['reviews']['nodes']:
             events.append((r['submittedAt'] or '', (r.get('author') or {}).get('login')))
         for c in item['commits']['nodes']:
             events.append((c['commit']['committedDate'], author))
         requested = {(n['requestedReviewer'] or {}).get('login') for n in item['reviewRequests']['nodes']}
         if me in requested:
-            return {'state': 'todo', 'note': 'レビュー依頼'}
-    elif me in {n['login'] for n in item['assignees']['nodes']}:
-        events.append(('', None))
+            return {**base, 'state': 'todo', 'reason': 'レビュー依頼'}
+    assigned = base['kind'] == 'issue' and me in {n['login'] for n in item['assignees']['nodes']}
     last = max(events)[1] if events else author
     if last == me:
-        return {'state': 'waiting', 'note': '最後に動いたのは自分'}
-    involved = me == author or me in {n['login'] for n in item['participants']['nodes']}
-    if item['__typename'] == 'Issue' and me in {n['login'] for n in item['assignees']['nodes']}:
-        involved = True
-    return {'state': 'todo', 'note': f'{last} の動きの後'} if involved else {'state': 'skip', 'note': '関わっていない'}
+        return {**base, 'state': 'waiting', 'reason': '最後に動いたのは自分'}
+    if base['mine'] or assigned or me in {n['login'] for n in item['participants']['nodes']}:
+        return {**base, 'state': 'todo', 'reason': f'{last} が最後に動いた'}
+    return {**base, 'state': 'skip', 'reason': '関わっていない'}
 
 
 def github_status(targets: list[str]) -> dict:
@@ -193,12 +193,38 @@ def duty_blocked() -> dict | None:
     if policy.get('autonomous_ok', True) and not policy.get('light_only'):
         return None
     until = (policy.get('workers') or {}).get('next_check')
-    # The Fable limit only changes the model, it does not stop drafts.
-    reasons = [r for r in policy.get('reasons') or [] if not r.startswith('Fable')]
+    reasons = []
+    for r in policy.get('reasons') or []:
+        m = re.match(r'(weekly|5h) (\d+)% >= (\d+)%', r)
+        # The Fable limit only changes the model, it does not stop drafts.
+        if m:
+            reasons.append(f"{'週の枠' if m.group(1) == 'weekly' else '5 時間枠'} {m.group(2)}%（上限 {m.group(3)}%）")
     return {
-        'until': time.strftime('%-m/%-d %-H時', time.localtime(until)) if until else '',
-        'note': '当番が利用枠で止まっている: ' + '、'.join(reasons),
+        'duty': '止まっている: ' + '、'.join(reasons or ['利用枠']),
+        'resume': time.strftime('%-m/%-d %H:%M', time.localtime(until)) if until else '',
     }
+
+
+def requested_path(target: str) -> pathlib.Path:
+    return REQUESTED / (re.sub(r'[^\w-]', '_', target.lower()) + '.json')
+
+
+def draft_request(target: str, kind: str | None, mine: bool) -> None:
+    """Open VS Code with a prompt that has a subagent draft the target in the background."""
+    repo, num = target.split('#')
+    url = f"https://github.com/{repo}/{'pull' if kind != 'issue' else 'issues'}/{num}"
+    if kind == 'issue':
+        task = f'{url} を調べ、対応の下書き（調査メモ）を作って'
+    elif mine:
+        task = f'{url} に付いたレビューとコメントへの返信の下書きを作って'
+    else:
+        task = f'pr-review スキルで {url} のレビューの下書きを作って（スキルの 1〜4 まで）'
+    prompt = (f'{task}。下書きは ~/ai-memory/handoff/ の引き継ぎメモにし、本文の最初に {url} を書く。投稿はしない。'
+              '作業はバックグラウンドのサブエージェントに任せ、このターンはすぐ終える。'
+              '完了通知を受けたら `claude-handoff-notify <メモの絶対パス>` を実行して知らせる。')
+    REQUESTED.mkdir(parents=True, exist_ok=True)
+    requested_path(target).write_text(json.dumps({'target': target, 'at': time.time()}))
+    open_in_vscode(str(HOME), prompt=prompt)
 
 
 def status(wanted: list[str] = ()) -> dict:
@@ -212,7 +238,12 @@ def status(wanted: list[str] = ()) -> dict:
     for f in STATE.glob('*.json'):
         rec = load_json(f, {})
         if rec.get('github'):
-            put(rec['github'], 'working' if session_busy(rec) else 'ready', url=rec['url'], name=rec['name'])
+            busy = session_busy(rec)
+            put(rec['github'],
+                'working' if busy else 'ready',
+                reason='セッションが下書きを読んでいる' if busy else '質問を出して待っている',
+                session=rec['name'],
+                url=rec['url'])
 
     working, now = {}, time.time()
     for line in (DUTY / 'log.jsonl').read_text().splitlines() if (DUTY / 'log.jsonl').exists() else []:
@@ -227,12 +258,18 @@ def status(wanted: list[str] = ()) -> dict:
             working.pop(entry['finished']['target'], None)
     for target, ts in working.items():
         if now - ts < WORKING_MAX:
-            put(target, 'working', note='当番が下書きを作成中')
+            put(target, 'working', reason='当番が作成中')
 
     for target, memo in open_memos().items():
-        put(target, 'draft', note=f'メモ {memo.name}', start=True)
+        put(target, 'draft', draft=memo.name, start=True)
     for target in load_json(DUTY / 'pending.json', {}):
-        put(target, 'draft', note='保留中のレビューを置いた', start=True)
+        put(target, 'draft', draft='保留中のレビュー（GitHub）', start=True)
+    for f in REQUESTED.glob('*.json') if REQUESTED.exists() else []:
+        req = load_json(f, {})
+        if now - req.get('at', 0) < WORKING_MAX:
+            put(req.get('target'), 'working', reason='VS Code で依頼した')
+        else:
+            f.unlink(missing_ok=True)
 
     for key, info in load_json(DUTY / 'seen.json', {}).items():
         kind, _, target = key.partition(':')
@@ -240,7 +277,7 @@ def status(wanted: list[str] = ()) -> dict:
             m = TARGET.match(target)
             target = m.group(0) if m else None
         state = 'queued' if info.get('queued') else 'skip'
-        entry = {'state': state, 'note': info.get('reason', '')}
+        entry = {'state': state, 'reason': '当番の順番待ち' if state == 'queued' else info.get('reason', '')}
         if kind == 'notif':
             notifs.setdefault(target, entry)
         elif entry['state'] == 'queued':
@@ -251,17 +288,16 @@ def status(wanted: list[str] = ()) -> dict:
     asked = [t.lower() for t in wanted if TARGET.fullmatch(t)]
     for target, entry in github_status([t for t in asked if t not in targets]).items():
         if entry['state'] == 'todo' and target in skipped:
-            entry = skipped[target]
+            entry = {**entry, **skipped[target]}
         put(target, **entry)
     for target, entry in skipped.items():
         put(target, **entry)
     blocked = duty_blocked()
-    if blocked:
-        for entry in targets.values():
-            if entry['state'] in ('todo', 'queued'):
-                entry.update(state='blocked',
-                             until=blocked['until'],
-                             note=f"{entry.get('note', '')}。{blocked['note']}")
+    for entry in targets.values():
+        if entry['state'] in ('todo', 'queued'):
+            entry['request'] = True
+            if blocked:
+                entry.update(state='blocked', **blocked)
     return {'targets': targets, 'notifs': notifs}
 
 
@@ -294,6 +330,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             opened = start(target)
             text = f'VS Code で開きました: {opened}' if opened else 'この下書きは見つかりません。'
             self.reply(200 if opened else 404, PAGE.format(title=target, text=text), 'text/html; charset=utf-8')
+        elif url.path == '/draft':
+            target = urllib.parse.parse_qs(url.query).get('github', [''])[0].lower()
+            if not TARGET.fullmatch(target):
+                page = PAGE.format(title='not found', text='対象が分かりません。')
+                self.reply(404, page, 'text/html; charset=utf-8')
+                return
+            info = github_cache.get(target, (0, None))[1] or {}
+            draft_request(target, info.get('kind'), info.get('mine', False))
+            self.reply(200, PAGE.format(title=target, text=f'VS Code で下書きを依頼する準備をしました: {target}'),
+                       'text/html; charset=utf-8')
         elif url.path == '/has':
             self.reply(200 if rec else 404, 'yes' if rec else 'no')
         elif url.path == '/open':

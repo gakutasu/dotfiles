@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
 // @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      9
+// @version      10
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
@@ -48,7 +48,6 @@
     .chb::before { content:''; width:6px; height:6px; border-radius:50%; background:currentColor; }
     a.chb { cursor:pointer; transition:filter .12s, box-shadow .12s; }
     a.chb:hover { filter:brightness(1.08); box-shadow:0 0 0 2px var(--chb-border); }
-    .chb .chb-open { margin-left:2px; padding-left:6px; border-left:1px solid var(--chb-border); opacity:.85; }
     .chb-success { --chb-fg:var(--fgColor-success,#1a7f37); --chb-bg:var(--bgColor-success-muted,#dafbe1);
       --chb-border:var(--borderColor-success-muted,rgba(74,194,107,.4)); }
     .chb-attention { --chb-fg:var(--fgColor-attention,#9a6700); --chb-bg:var(--bgColor-attention-muted,#fff8c5);
@@ -67,6 +66,12 @@
     .chb-reason { flex:none; min-width:8.5em; text-align:right; justify-content:flex-end; }
     .chb-muted { --chb-fg:var(--fgColor-muted,#59636e); --chb-bg:transparent;
       --chb-border:var(--borderColor-muted,#d1d9e0b3); border-style:dashed; opacity:.75; }
+    .chb-card { position:absolute; z-index:1000; display:grid; grid-template-columns:auto 1fr; gap:4px 12px;
+      margin:0; padding:8px 12px; max-width:420px; border:1px solid var(--borderColor-default,#d1d9e0);
+      border-radius:6px; background:var(--overlay-bgColor,var(--bgColor-default,#fff));
+      box-shadow:var(--shadow-floating-small,0 6px 12px rgba(0,0,0,.15)); font-size:12px; line-height:18px; }
+    .chb-card dt { color:var(--fgColor-muted,#59636e); white-space:nowrap; }
+    .chb-card dd { margin:0; color:var(--fgColor-default,#1f2328); }
     @keyframes chb-pulse { 50% { opacity:.25; } }
   `;
   let status = { targets: {}, notifs: {} };
@@ -79,24 +84,51 @@
     document.head.appendChild(el);
   };
 
+  const action = (s) => {
+    if (s.url) return [s.url, '質問の画面を開く'];
+    if (s.start) return [`${base}/start?github=${encodeURIComponent(s.target)}`, 'VS Code で下書きを開く'];
+    if (s.request) return [`${base}/draft?github=${encodeURIComponent(s.target)}`, 'VS Code で下書きを依頼する'];
+    return [null, null];
+  };
+
+  let card;
+  const showCard = (el, s) => {
+    card?.remove();
+    const [, does] = action(s);
+    const rows = [
+      ['状態', (LABELS[s.state] || [s.state])[0]],
+      ['理由', s.reason],
+      ['下書き', s.draft],
+      ['セッション', s.session],
+      ['当番', s.duty],
+      ['再開', s.resume],
+      ['押すと', does],
+    ].filter(([, v]) => v);
+    card = document.createElement('div');
+    card.className = 'chb-card';
+    for (const [k, v] of rows) {
+      const dt = document.createElement('dt');
+      dt.textContent = k;
+      const dd = document.createElement('dd');
+      dd.textContent = v;
+      card.append(dt, dd);
+    }
+    document.body.appendChild(card);
+    const r = el.getBoundingClientRect();
+    const left = Math.min(r.left, window.innerWidth - card.offsetWidth - 16);
+    card.style.left = `${Math.max(8, left) + window.scrollX}px`;
+    card.style.top = `${r.bottom + 6 + window.scrollY}px`;
+  };
+
   const badge = (s) => {
     const [text, tone] = LABELS[s.state] || [s.state, 'neutral'];
-    const el = document.createElement(s.url || s.start ? 'a' : 'span');
+    const [url] = action(s);
+    const el = document.createElement(url ? 'a' : 'span');
     el.className = `chb chb-${tone} claude-handoff-btn`;
     el.textContent = text;
-    el.title = s.name || s.note || '';
-    const url = s.url || (s.start && `${base}/start?github=${encodeURIComponent(s.target)}`);
-    if (s.until) {
-      const until = document.createElement('span');
-      until.className = 'chb-open';
-      until.textContent = `${s.until}〜`;
-      el.appendChild(until);
-    }
+    el.addEventListener('mouseenter', () => showCard(el, s));
+    el.addEventListener('mouseleave', () => card?.remove());
     if (url) {
-      const open = document.createElement('span');
-      open.className = 'chb-open';
-      open.textContent = '開く ↗';
-      el.appendChild(open);
       el.href = url;
       el.addEventListener('click', (e) => {
         e.preventDefault();
