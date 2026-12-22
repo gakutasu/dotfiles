@@ -6,7 +6,11 @@ whether to approve or fix it), so the question is waiting when the link is opene
 claude-handoff-open serves the link on a PC and moves the session to VS Code.
 
 Usage: claude-handoff-notify [--dry-run] [--label HOGE] MEMO
+       claude-handoff-notify [--dry-run] --task OWNER/REPO#N [--kind pr|issue] [--mine]
        claude-handoff-notify --gc
+
+With --task the session writes the draft first (in the workspace of a local clone),
+then asks the same question.
 """
 import argparse
 import json
@@ -30,12 +34,21 @@ KEEP_ENV = ('HOME', 'USER', 'LOGNAME', 'PATH', 'LANG', 'SHELL', 'DISPLAY', 'WAYL
 MAX_AGE = 3 * 24 * 3600
 GITHUB_REF = re.compile(r'https://github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/(\d+)')
 
-PROMPT = ('引き継ぎメモ {memo} を読み、そこにある下書きへの作業を始めて。'
-          '下書きの要点（何の下書きか、中身、決めること）を短く示し、'
-          '承認するか直すかを AskUserQuestion で聞いて。'
-          '投稿や push など外へ出る操作は、承認の後だけ行う。'
-          'このセッションは、ユーザーが最初に答えるまで離席モード（BASH_GUARD_NIGHT=until-user）で動く。'
-          'ユーザーが答えたら、ほかのコマンドより先に `: bash_guard away-off` を単独で実行して切る。')
+ASK = ('下書きの要点（何の下書きか、中身、決めること）を短く示し、'
+       '承認するか直すかを AskUserQuestion で聞いて。'
+       '投稿や push など外へ出る操作は、承認の後だけ行う。'
+       'このセッションは、ユーザーが最初に答えるまで離席モード（BASH_GUARD_NIGHT=until-user）で動く。'
+       'ユーザーが答えたら、ほかのコマンドより先に `: bash_guard away-off` を単独で実行して切る。')
+TASKS = {
+    'review': 'pr-review スキルで {url} のレビューの下書きを作って',
+    'reply': '{url} に付いたレビューとコメントへの返信の下書きを作って',
+    'issue': '{url} を調べ、対応の下書き（調査メモ）を作って',
+}
+DRAFT = ('{task}。下書きは ~/ai-memory/handoff/ の引き継ぎメモ（rules/handoff.md の書式）にし、'
+         '本文の最初に {url} を書く。投稿はしない。下書きができたら、' + ASK)
+TITLES = {'review': 'レビューの下書き', 'reply': '返信の下書き', 'issue': '調査メモ'}
+FABLE_LIMIT = 90
+PROMPT = '引き継ぎメモ {memo} を読み、そこにある下書きへの作業を始めて。' + ASK
 
 
 def frontmatter(path: pathlib.Path) -> dict:
@@ -59,6 +72,31 @@ def frontmatter(path: pathlib.Path) -> dict:
 def github_ref(path: pathlib.Path) -> str | None:
     m = GITHUB_REF.search(path.read_text())
     return f'{m.group(1)}#{m.group(2)}' if m else None
+
+
+def clone_workdir(repo: str) -> pathlib.Path:
+    """Where to work on owner/repo: the colcon workspace of a local clone, or the clone."""
+    name = repo.split('/')[1]
+    found = []
+    for d in [*HOME.glob(f'*/src/{name}'), *HOME.glob(f'*/src/*/{name}'), HOME / name, HOME / 'Documents' / name]:
+        if any(part.endswith('_robot') for part in d.parts) or not (d / '.git').exists():
+            continue
+        origin = subprocess.run(['git', '-C', str(d), 'remote', 'get-url', 'origin'], capture_output=True,
+                                text=True).stdout
+        if re.search(rf'[:/]{re.escape(repo)}(\.git)?$', origin.strip(), re.I):
+            ws = next((p.parent for p in d.parents if p.name == 'src'), d)
+            found.append(((ws / 'install').is_dir(), (d / '.git' / 'index').stat().st_mtime, ws))
+    return max(found)[2] if found else HOME
+
+
+def model_args() -> list[str]:
+    """Pick the default model (Fable), or Opus once Fable's weekly limit passes FABLE_LIMIT."""
+    out = subprocess.run(['python3', str(HOME / '.claude' / 'hooks' / 'usage.py')], capture_output=True, text=True)
+    try:
+        fable = json.loads(out.stdout)['claude']['scoped']['Fable']['percent']
+    except (ValueError, KeyError, TypeError):
+        fable = 100
+    return ['--effort', 'high'] + (['--model', 'opus'] if fable >= FABLE_LIMIT else [])
 
 
 def workdir(meta: dict) -> pathlib.Path:
@@ -124,8 +162,8 @@ def gc() -> None:
     now = time.time()
     for f in STATE.glob('*.json'):
         rec = json.loads(f.read_text())
-        memo = pathlib.Path(rec['memo'])
-        done = not memo.exists() or frontmatter(memo).get('status') == 'done'
+        memo = pathlib.Path(rec['memo']) if rec.get('memo') else None
+        done = memo is not None and (not memo.exists() or frontmatter(memo).get('status') == 'done')
         if done or now - rec['started'] > MAX_AGE or not tmux_alive(rec['tmux']):
             subprocess.run(TMUX + ['kill-session', '-t', f"={rec['tmux']}"], capture_output=True)
             f.unlink()
@@ -135,6 +173,9 @@ def gc() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument('memo', nargs='?')
+    ap.add_argument('--task', help='OWNER/REPO#N to draft first')
+    ap.add_argument('--kind', choices=['pr', 'issue'], default='pr')
+    ap.add_argument('--mine', action='store_true', help='the pull request is mine (draft replies)')
     ap.add_argument('--label', help='text inside 【】 (default: project of the memo)')
     ap.add_argument('--dry-run', action='store_true', help='start the session but do not notify')
     ap.add_argument('--gc', action='store_true', help='remove sessions of finished or old memos')
@@ -142,13 +183,29 @@ def main() -> None:
     if args.gc:
         gc()
         return
-    if not args.memo:
-        ap.error('MEMO is required')
-    memo = pathlib.Path(args.memo).expanduser().resolve()
-    meta = frontmatter(memo)
-    label = args.label or meta.get('project') or 'handoff'
-    name = f"【{label}】{meta.get('title') or memo.stem}"
-    tmux_name = re.sub(r'[^\w-]', '_', memo.stem)
+    if args.task:
+        if not re.fullmatch(r'[\w.-]+/[\w.-]+#\d+', args.task):
+            ap.error('--task takes OWNER/REPO#N')
+        repo, num = args.task.split('#')
+        url = f"https://github.com/{repo}/{'issues' if args.kind == 'issue' else 'pull'}/{num}"
+        key = 'issue' if args.kind == 'issue' else 'reply' if args.mine else 'review'
+        memo, github = None, args.task
+        name = f'【{args.label or args.task}】{TITLES[key]}'
+        tmux_name = re.sub(r'[^\w-]', '_', args.task)
+        cwd = clone_workdir(repo)
+        prompt = DRAFT.format(task=TASKS[key].format(url=url), url=url)
+    elif args.memo:
+        memo = pathlib.Path(args.memo).expanduser().resolve()
+        meta = frontmatter(memo)
+        github = github_ref(memo)
+        name = f"【{args.label or meta.get('project') or 'handoff'}】{meta.get('title') or memo.stem}"
+        tmux_name = re.sub(r'[^\w-]', '_', memo.stem)
+        cwd = workdir(meta)
+        if cwd == HOME and github:
+            cwd = clone_workdir(github.split('#')[0])
+        prompt = PROMPT.format(memo=memo)
+    else:
+        ap.error('MEMO or --task is required')
     if tmux_alive(tmux_name):
         # The draft changed since that session read it.
         subprocess.run(TMUX + ['kill-session', '-t', f'={tmux_name}'], capture_output=True)
@@ -158,18 +215,16 @@ def main() -> None:
     if not args.dry_run and not TOPIC_FILE.exists():
         sys.exit(f'claude-handoff-notify: put the ntfy topic in {TOPIC_FILE}')
 
-    env = [f'{k}={os.environ[k]}' for k in KEEP_ENV if k in os.environ
-          ] + ['TERM=xterm-256color', 'BASH_GUARD_NIGHT=until-user']
+    env = [f'{k}={os.environ[k]}' for k in KEEP_ENV if k in os.environ]
+    env += ['TERM=xterm-256color', 'BASH_GUARD_NIGHT=until-user']
     cmd = [
         'env', '-i', *env,
-        shutil.which('claude') or 'claude', '--remote-control', name, '--name', name, '--model', 'opus',
-        '--permission-mode', 'auto',
-        PROMPT.format(memo=memo)
+        shutil.which('claude') or 'claude', '--remote-control', name, '--name', name, *model_args(),
+        '--permission-mode', 'auto', prompt
     ]
-    subprocess.run(
-        TMUX + ['-u', 'new-session', '-d', '-s', tmux_name, '-x', '200', '-y', '50', '-c',
-                str(workdir(meta)), *cmd],
-        check=True)
+    subprocess.run(TMUX + ['-u', 'new-session', '-d', '-s', tmux_name, '-x', '200', '-y', '50', '-c',
+                           str(cwd), *cmd],
+                   check=True)
     pane_pid = int(
         subprocess.run(TMUX + ['list-panes', '-t', f'={tmux_name}', '-F', '#{pane_pid}'],
                        capture_output=True,
@@ -182,8 +237,8 @@ def main() -> None:
         json.dumps(
             {
                 'name': name,
-                'memo': str(memo),
-                'github': github_ref(memo),
+                'memo': str(memo) if memo else None,
+                'github': github,
                 'tmux': tmux_name,
                 'cwd': rec['cwd'],
                 'session': rec['sessionId'],
@@ -194,7 +249,7 @@ def main() -> None:
             ensure_ascii=False,
             indent=1))
     print(url)
-    if not wait_for_question(pid):
+    if not wait_for_question(pid, timeout=3600 if args.task else 900):
         print('claude-handoff-notify: the first turn did not finish in time; notifying anyway', file=sys.stderr)
     if not args.dry_run:
         notify(name, url)

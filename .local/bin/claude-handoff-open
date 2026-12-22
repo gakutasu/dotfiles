@@ -22,13 +22,6 @@ TMUX = ['tmux', '-L', 'handoff']
 ID = re.compile(r'session_[A-Za-z0-9]+')
 USERSCRIPT = (pathlib.Path(__file__).resolve().parent.parent.parent / 'userscripts' / 'claude-handoff-open.user.js')
 RESUME_PROMPT = 'さっきの質問をもう一度出して'
-MEMO_PROMPT = ('引き継ぎメモ {memo} を読み、そこにある下書きへの作業を始めて。'
-               '下書きの要点（何の下書きか、中身、決めること）を短く示し、'
-               '承認するか直すかを AskUserQuestion で聞いて。'
-               '投稿や push など外へ出る操作は、承認の後だけ行う。')
-PENDING_PROMPT = ('当番が {url} に保留中のレビューを置いた。'
-                  'gh api で自分の保留中のレビューと行コメントを読み、要点を短く示し、'
-                  'Submit するか直すかを AskUserQuestion で聞いて。Submit はユーザーが GitHub で行う。')
 
 HOME = pathlib.Path.home()
 DUTY = HOME / '.claude' / 'duty'
@@ -99,26 +92,17 @@ def open_memos() -> dict:
     return memos
 
 
-def memo_workdir(memo: pathlib.Path) -> pathlib.Path:
-    block = re.search(r'^paths:\n((?:\s+-\s+.*\n)+)', memo.read_text(), re.M)
-    for line in block.group(1).splitlines() if block else []:
-        d = HOME / line.split('-', 1)[1].strip()
-        if d.is_dir():
-            return d
-    return HOME
-
-
 def start(target: str) -> str | None:
-    """Open VS Code with the first prompt for a draft that has no session yet."""
+    """Have a session read an existing draft and ask about it."""
     if not TARGET.fullmatch(target):
         return None
     memo = open_memos().get(target.lower())
     if memo:
-        open_in_vscode(str(memo_workdir(memo)), prompt=MEMO_PROMPT.format(memo=memo))
+        spawn_session(target, str(memo))
         return memo.name
     if target in load_json(DUTY / 'pending.json', {}):
-        repo, num = target.split('#')
-        open_in_vscode(str(HOME), prompt=PENDING_PROMPT.format(url=f'https://github.com/{repo}/pull/{num}'))
+        info = github_cache.get(target.lower(), (0, None))[1] or {}
+        spawn_session(target, '--task', target, '--kind', info.get('kind') or 'pr')
         return target
     return None
 
@@ -209,22 +193,16 @@ def requested_path(target: str) -> pathlib.Path:
     return REQUESTED / (re.sub(r'[^\w-]', '_', target.lower()) + '.json')
 
 
-def draft_request(target: str, kind: str | None, mine: bool) -> None:
-    """Open VS Code with a prompt that has a subagent draft the target in the background."""
-    repo, num = target.split('#')
-    url = f"https://github.com/{repo}/{'pull' if kind != 'issue' else 'issues'}/{num}"
-    if kind == 'issue':
-        task = f'{url} を調べ、対応の下書き（調査メモ）を作って'
-    elif mine:
-        task = f'{url} に付いたレビューとコメントへの返信の下書きを作って'
-    else:
-        task = f'pr-review スキルで {url} のレビューの下書きを作って（スキルの 1〜4 まで）'
-    prompt = (f'{task}。下書きは ~/ai-memory/handoff/ の引き継ぎメモにし、本文の最初に {url} を書く。投稿はしない。'
-              '作業はバックグラウンドのサブエージェントに任せ、このターンはすぐ終える。'
-              '完了通知を受けたら `claude-handoff-notify <メモの絶対パス>` を実行して知らせる。')
+def spawn_session(target: str, *args: str) -> None:
+    """Start claude-handoff-notify in the background; its session shows up as working."""
     REQUESTED.mkdir(parents=True, exist_ok=True)
     requested_path(target).write_text(json.dumps({'target': target, 'at': time.time()}))
-    open_in_vscode(str(HOME), prompt=prompt)
+    log = (HOME / '.claude' / 'handoff' / 'notify.log').open('a')
+    subprocess.Popen([str(HOME / '.local' / 'bin' / 'claude-handoff-notify'), *args],
+                     stdin=subprocess.DEVNULL,
+                     stdout=log,
+                     stderr=log,
+                     start_new_session=True)
 
 
 def status(wanted: list[str] = ()) -> dict:
@@ -267,7 +245,7 @@ def status(wanted: list[str] = ()) -> dict:
     for f in REQUESTED.glob('*.json') if REQUESTED.exists() else []:
         req = load_json(f, {})
         if now - req.get('at', 0) < WORKING_MAX:
-            put(req.get('target'), 'working', reason='VS Code で依頼した')
+            put(req.get('target'), 'working', reason='セッションを起動中')
         else:
             f.unlink(missing_ok=True)
 
@@ -335,7 +313,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif url.path == '/start':
             target = urllib.parse.parse_qs(url.query).get('github', [''])[0]
             opened = start(target)
-            text = f'VS Code で開きました: {opened}' if opened else 'この下書きは見つかりません。'
+            text = f'裏でセッションを立てています: {opened}' if opened else 'この下書きは見つかりません。'
             self.reply(200 if opened else 404, PAGE.format(title=target, text=text), 'text/html; charset=utf-8')
         elif url.path == '/draft':
             target = urllib.parse.parse_qs(url.query).get('github', [''])[0].lower()
@@ -344,11 +322,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.reply(404, page, 'text/html; charset=utf-8')
                 return
             info = github_cache.get(target, (0, None))[1] or {}
-            draft_request(target, info.get('kind'), info.get('mine', False))
-            self.reply(200, PAGE.format(title=target, text=f'VS Code で下書きを依頼する準備をしました: {target}'),
-                       'text/html; charset=utf-8')
+            args = ['--task', target, '--kind', info.get('kind') or 'pr'] + (['--mine'] if info.get('mine') else [])
+            spawn_session(target, *args)
+            page = PAGE.format(title=target, text=f'裏で下書きを始めました: {target}')
+            self.reply(200, page, 'text/html; charset=utf-8')
         elif url.path == '/has':
-            self.reply(200 if rec else 404, 'yes' if rec else 'no')
+            # A session still drafting stays in the browser; moving it would stop its work.
+            ok = rec and not session_busy(rec)
+            self.reply(200 if ok else 404, 'yes' if ok else 'no')
         elif url.path == '/open':
             if not rec:
                 page = PAGE.format(title='not found', text='このセッションは見つかりません。')
