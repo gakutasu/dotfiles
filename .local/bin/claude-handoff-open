@@ -198,7 +198,11 @@ def spawn_session(target: str, *args: str) -> None:
     REQUESTED.mkdir(parents=True, exist_ok=True)
     requested_path(target).write_text(json.dumps({'target': target, 'at': time.time()}))
     log = (HOME / '.claude' / 'handoff' / 'notify.log').open('a')
-    subprocess.Popen([str(HOME / '.local' / 'bin' / 'claude-handoff-notify'), *args],
+    # A scope of its own: restarting this service must not kill the session or its notification.
+    subprocess.Popen([
+        'systemd-run', '--user', '--scope', '--collect', '--quiet',
+        str(HOME / '.local' / 'bin' / 'claude-handoff-notify'), *args
+    ],
                      stdin=subprocess.DEVNULL,
                      stdout=log,
                      stderr=log,
