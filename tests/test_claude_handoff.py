@@ -522,11 +522,11 @@ class Gc(TempHome):
 
 class SessionEnv(unittest.TestCase):
 
-    def test_no_claude_ai_connectors(self) -> None:
-        with mock.patch.dict(os.environ, {'HOME': '/h', 'ENABLE_CLAUDEAI_MCP_SERVERS': 'true', 'SECRET': 'x'}):
+    def test_keeps_claude_ai_connectors(self) -> None:
+        # The user wants Slack, Gmail and Drive readable here; the hook lets only read tools through.
+        with mock.patch.dict(os.environ, {'HOME': '/h', 'SECRET': 'x'}):
             env = notify.session_env()
-        self.assertIn('ENABLE_CLAUDEAI_MCP_SERVERS=false', env)
-        self.assertNotIn('ENABLE_CLAUDEAI_MCP_SERVERS=true', env)
+        self.assertFalse(any(e.startswith('ENABLE_CLAUDEAI_MCP_SERVERS=') for e in env))
         self.assertIn('HOME=/h', env)
         self.assertFalse(any(e.startswith('SECRET=') for e in env))
 

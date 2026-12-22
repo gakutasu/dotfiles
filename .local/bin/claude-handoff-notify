@@ -46,7 +46,7 @@ TMUX = ['tmux', '-L', 'handoff']
 KEEP_ENV = ('HOME', 'USER', 'LOGNAME', 'PATH', 'LANG', 'SHELL', 'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR',
             'DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_PROJECT_DIR_NAME')
 # Unattended sessions get no Slack, mail or Drive tools (as claude-patrol.sh).
-SESSION_ENV = ('TERM=xterm-256color', 'ENABLE_CLAUDEAI_MCP_SERVERS=false')
+SESSION_ENV = ('TERM=xterm-256color',)
 MAX_AGE = 3 * 24 * 3600
 ORPHAN_AGE = 300
 FRESH_AGE = 60
