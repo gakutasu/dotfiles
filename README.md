@@ -50,6 +50,7 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 │   ├── systemd.sh                  # systemd ユーザーユニット(sshfs 自動マウント、Claude 設定リンク復元、vscode-pets パッチ)
 │   ├── nodejs.sh                   # Node.js LTS(NodeSource apt、sudo)
 │   ├── claude.sh                   # Claude Code CLI、設定リンク、メモリのリポジトリの clone、履歴とメモリの移行、プラグイン導入
+│   ├── claude-handoff.sh           # 下書きの通知(ntfy)と GitHub 通知の札: 常駐の起動、ntfy のトピック、tmux、Tampermonkey
 │   ├── codex.sh                    # Codex CLI、Claude Code 設定の同期
 │   └── solidcraft.sh               # SolidCraft(公式 AppImage を ~/.local/bin に配置、設定プロファイルの配布、デザインフォルダとエージェント接続の設定、アプリ内チャットのアダプタ、Claude Code と Codex に MCP 登録)
 ├── .bashrc
