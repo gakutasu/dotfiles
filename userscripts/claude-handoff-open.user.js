@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
 // @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      5
+// @version      6
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
@@ -29,11 +29,16 @@
   };
   const LABELS = {
     ready: ['下書き済み', 'success'],
-    working: ['作業中', 'attention'],
+    working: ['Claude が下書き中', 'attention'],
     draft: ['下書きあり', 'accent'],
-    queued: ['未着手', 'neutral'],
+    queued: ['未着手', 'severe'],
+    todo: ['未着手', 'severe'],
+    waiting: ['相手待ち', 'neutral'],
+    done: ['完了', 'muted'],
     skip: ['対応不要', 'muted'],
   };
+  // Reasons GitHub shows at the right of a notification row.
+  const REASON = /^(review requested|commented|mentioned|team mentioned|assigned|author|state changed|subscribed|ci activity|security alert|approval requested|your activity|manual|invitation|member feature requested)$/i;
   const CSS = `
     .chb { display:inline-flex; align-items:center; gap:5px; height:20px; margin-left:8px;
       padding:0 8px; border:1px solid var(--chb-border); border-radius:2em;
@@ -52,6 +57,9 @@
       --chb-border:var(--borderColor-accent-muted,rgba(84,174,255,.4)); }
     .chb-neutral { --chb-fg:var(--fgColor-muted,#59636e); --chb-bg:var(--bgColor-neutral-muted,rgba(175,184,193,.2));
       --chb-border:var(--borderColor-default,#d1d9e0); }
+    .chb-severe { --chb-fg:var(--fgColor-severe,#bc4c00); --chb-bg:var(--bgColor-severe-muted,#fff1e5);
+      --chb-border:var(--borderColor-severe-muted,rgba(251,143,68,.4)); }
+    .chb-row { margin-left:0; margin-right:12px; }
     .chb-muted { --chb-fg:var(--fgColor-muted,#59636e); --chb-bg:transparent;
       --chb-border:var(--borderColor-muted,#d1d9e0b3); border-style:dashed; opacity:.75; }
     @keyframes chb-pulse { 50% { opacity:.25; } }
@@ -92,37 +100,65 @@
   const repoLine = (row) => [...row.querySelectorAll('p, span, div')].reverse()
     .find((el) => el.children.length <= 1 && /^\s*[\w.-]+\/[\w.-]+\s+#\d+\s*$/.test(el.textContent));
 
+  const rows = () => [...document.querySelectorAll('li.notifications-list-item')].map((row) => {
+    const link = row.querySelector('a.notification-list-item-link, a[href*="/pull/"], a[href*="/issues/"]');
+    return { row, link, target: link && ref(link.href) };
+  }).filter((r) => r.target);
+
+  const reasonOf = (row) => [...row.querySelectorAll('span, div, p')].reverse()
+    .find((el) => !el.closest('.claude-handoff-btn') && REASON.test(el.textContent.trim()));
+
   const decorate = () => {
     style();
     // Notification rows.
-    for (const row of document.querySelectorAll('li.notifications-list-item')) {
-      if (row.querySelector('.claude-handoff-btn')) continue;
-      const link = row.querySelector('a.notification-list-item-link, a[href*="/pull/"], a[href*="/issues/"]');
-      if (!link) continue;
+    for (const { row, link, target } of rows()) {
       const id = row.dataset.notificationId || row.querySelector('[data-notification-id]')?.dataset.notificationId;
-      const s = status.targets[ref(link.href)] || (id && status.notifs[id]);
-      if (s) (repoLine(row) || link.parentElement).appendChild(badge(s));
+      const s = status.targets[target] || (id && status.notifs[id]);
+      const key = s ? JSON.stringify(s) : '';
+      const old = row.querySelector('.claude-handoff-btn');
+      if (old && old.dataset.key === key) continue;
+      old?.remove();
+      if (!s) continue;
+      const b = badge(s);
+      b.dataset.key = key;
+      const reason = reasonOf(row);
+      if (reason) {
+        b.classList.add('chb-row');
+        reason.insertAdjacentElement('beforebegin', b);
+      } else {
+        (repoLine(row) || link.parentElement).appendChild(b);
+      }
     }
     // PR or issue page title.
     const s = status.targets[ref(location.href)];
     const title = document.querySelector('.gh-header-title, [data-component="TitleArea"] h1, bdi.markdown-title');
+    const shown = document.querySelector('.claude-handoff-btn[data-page]');
+    if (shown && shown.dataset.key !== JSON.stringify(s)) shown.remove();
     if (s && title && !document.querySelector('.claude-handoff-btn[data-page]')) {
       const b = badge(s);
+      b.dataset.key = JSON.stringify(s);
       b.dataset.page = '1';
       title.parentElement.appendChild(b);
     }
   };
 
-  const load = () => get('/status', (res) => {
-    if (res.status !== 200) return;
-    status = JSON.parse(res.responseText);
-    for (const [target, s] of Object.entries(status.targets)) s.target = target;
-    document.querySelectorAll('.claude-handoff-btn').forEach((el) => el.remove());
-    decorate();
-  });
+  let last = '';
+  const load = () => {
+    const wanted = new Set(rows().map((r) => r.target));
+    const page = ref(location.href);
+    if (page) wanted.add(page);
+    get(`/status?targets=${encodeURIComponent([...wanted].join(','))}`, (res) => {
+      if (res.status !== 200 || res.responseText === last) return;
+      last = res.responseText;
+      status = JSON.parse(res.responseText);
+      for (const [target, s] of Object.entries(status.targets)) s.target = target;
+      decorate();
+    });
+  };
 
   load();
-  setInterval(load, 60000);
+  setInterval(() => document.visibilityState === 'visible' && load(), 5000);
+  document.addEventListener('DOMContentLoaded', load);
   document.addEventListener('turbo:load', load);
   new MutationObserver(decorate).observe(document, { childList: true, subtree: true });
 })();
