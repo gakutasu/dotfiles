@@ -248,6 +248,9 @@ def main() -> None:
             },
             ensure_ascii=False,
             indent=1))
+    if github:
+        # The daemon's "starting" marker; the session record stands in for it now.
+        (STATE.parent / 'requested' / (re.sub(r'[^\w-]', '_', github.lower()) + '.json')).unlink(missing_ok=True)
     print(url)
     if not wait_for_question(pid, timeout=3600 if args.task else 900):
         print('claude-handoff-notify: the first turn did not finish in time; notifying anyway', file=sys.stderr)
