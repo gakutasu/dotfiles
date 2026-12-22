@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
 // @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      7
+// @version      8
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
@@ -28,9 +28,9 @@
     return m && `${m[1]}#${m[2]}`.toLowerCase();
   };
   const LABELS = {
-    ready: ['下書き済み', 'success'],
+    ready: ['下書きあり', 'success'],
     working: ['Claude が下書き中', 'attention'],
-    draft: ['下書きあり', 'accent'],
+    draft: ['下書きあり', 'success'],
     queued: ['未着手', 'severe'],
     todo: ['未着手', 'severe'],
     waiting: ['相手待ち', 'neutral'],
