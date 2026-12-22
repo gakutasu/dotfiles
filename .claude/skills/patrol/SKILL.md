@@ -1,6 +1,6 @@
 ---
 name: patrol
-description: 開発 PC に常駐するパトロールのセッションの手順。GitHub の自分宛ての依頼（レビュー依頼、assign、メンション）を見回り、下書きを裏のセッション（Fable か Opus）に割り振り、朝にタスクボードへまとめる。`/patrol` か `/duty` と入力された時、「パトロールを始めて」「当番を始めて」と依頼された時、パトロールの見回り・朝のまとめ・週次の見直しの予約が発火した時に使用する。
+description: 開発 PC に常駐するパトロールのセッションの手順。GitHub の自分宛ての依頼（レビュー依頼、assign、メンション）を見回り、下書きを裏のセッション（Opus）に割り振り、朝にタスクボードへまとめる。`/patrol` か `/duty` と入力された時、「パトロールを始めて」「当番を始めて」と依頼された時、パトロールの見回り・朝のまとめ・週次の見直しの予約が発火した時に使用する。
 ---
 
 # パトロールスキル
@@ -80,8 +80,10 @@ description: 開発 PC に常駐するパトロールのセッションの手順
    - 確認待ちの下書き（`handoff/` の `-review.md`、`-reply.md`、`-triage.md`、`-fix.md` で `status: open` のもの）が上限以上。この時は、4 の 1 の片付けを先に行う（1 日に 1 回まで）
    - その対象で、作業が 2 回失敗している（`seen.json`）。タスクボードに「パトロールが下書きを作れなかった」と理由を書き、以後は起動しない
    - 順番: タスクボードにタスクがあれば、優先度が高いもの。無いか同じなら、依頼が新しいもの
-   - 起動: Bash の `run_in_background: true` で `claude-handoff-notify --task <owner>/<repo>#<番号> --kind <kind>`。依頼文は足さない（スクリプトが「この PR のレビューをお願いします」に当たる文と、`draft-session.md` の節の名前を渡す）。モデル（Fable、枠が 90% 以上なら Opus）、作業フォルダ、同じ対象の重複はスクリプトが決める。開発 PC にセッションを立てて最初の質問まで進め、ユーザーのスマホに ntfy で知らせる（質問が出るまで数分から 1 時間）
-6. **終わった作業を反映する**: `claude-handoff-notify` が終わった知らせを受けたら、終了コードを見る。0 以外は、`seen.json` のその対象の回数を 1 増やす。下書きとタスクボードの更新は、裏のセッションが行う
+   - 起動: Bash の `run_in_background: true` で `claude-handoff-notify --task <owner>/<repo>#<番号> --kind <kind>`。依頼文は足さない（スクリプトが「この PR のレビューをお願いします」に当たる文と、`draft-session.md` の節の名前を渡す）。モデル（Opus、effort high）、作業フォルダ（origin が対象のリポの clone のある ws、無ければ `~/work/<repo>`。どこにも無く、owner が gakutasu、sbgisen、sbgisen-confidential で ROS でないリポは、`~/work` に clone する）、同じ対象の重複はスクリプトが決める。開発 PC にセッションを立てて最初の質問まで進め、ユーザーのスマホに ntfy で知らせる（質問が出るまで数分から 1 時間）
+6. **終わった作業を反映する**: `claude-handoff-notify` が終わった知らせを受けたら、終了コードを見る。0、3、4 以外は、`seen.json` のその対象の回数を 1 増やす。下書きとタスクボードの更新は、裏のセッションが行う
+   - 3（出力に `needs-clone <owner>/<repo>`）: どこにも clone が無い ROS のリポか、clone が無い許可外の owner のリポ（出力に `(owner not allowed)`）。セッションは起動していない。スクリプトがスマホに「ws に clone が要る」か「clone が無い（許可外の owner）」と知らせている。失敗に数えない。タスクボードに、タイトル「<repo> を ws に clone する（どの ws か決める）」（許可外の owner は「<repo> を clone するか決める」）のタスクを足す（`links` に対象の URL、`next` に「`~/<ws>/src` に clone する。済んだら done にする（パトロールが頼み直す）」。同じリポのタスクがあれば足さない）。`seen.json` のその対象に `"needs_clone": true` を付け、以後は頼まない。そのタスクが `done` になったら、印を消して仕分け直す
+   - 4（出力に `unknown <owner>/<repo>`）: ROS のリポか、GitHub から分からなかった（API の失敗など）。セッションは起動しておらず、知らせも送っていない。失敗に数えず、`needs_clone` の印も付けない。次の見回りでまた頼む
    - タスクボードの `meta/patrol` に生存の印を書く（無ければ `set` で作る。あれば読んで `ifVersion` を付けて `merge`）: `{"last_seen_at": "<`date -u +%Y-%m-%dT%H:%M:%SZ` の出力>", "host": "<`hostname` の出力>", "state": "idle か working か blocked", "note": "<blocked の時の理由>"}`。ほかの `meta` の文書には触らない。クラウドの routine「タスクボード同期」が、この時刻が 2 時間より古いとスマホに知らせる
 7. **記録する**: `~/.claude/patrol/log.jsonl` に 1 行足す。週次の見直しで数えるので、キーの名前を毎回そろえる
    - `{"ts": "<UTC の ISO 時刻>", "usage": {"session": 40, "weekly": 48, "fable": 92}, "new": {"notifications": 9, "review_requests": 12, "assigned": 3}, "started": {"kind": "review", "target": "<owner>/<repo>#<番号>"}, "skipped": null, "finished": null}`
@@ -135,6 +137,7 @@ description: 開発 PC に常駐するパトロールのセッションの手順
    - 採用率の低い種類の指摘（例: 好み、差分の外、推測の質問）が分かったら、pr-review スキルの 4 の書き方を直す案を週報の「聞きたいこと」に書く。pr-review は自分で直さない（6 の決まり）
 2. **律速を 1 つ挙げる**: 利用枠、見回りの間隔、ユーザーの確認待ち、失敗のどれが、いちばん流れを止めていたか
 3. **外の動きを見る**（30 分以内）: Claude Code と Codex の更新（CHANGELOG、新しいモデル）、公開されている使い方の事例。採れそうな案を 3 つまで、出典と一緒に挙げる
+   - 新しいモデルの確認: 公式の Models overview（https://platform.claude.com/docs/en/about-claude/models/overview）と発表の性能表を読む。新しい版や系統が出ていたら、`opus` のサブエージェントに案（`settings.json` の `modelSettings` に写す値、`rules/model-routing.md` の割り当ての表を変えるか。公式の数字を添える）を作らせ、タスクボードに載せる。`settings.json` と割り当ての表は、ユーザーの承認を得てから書く（`rules/model-routing.md`）
 4. **ルールの書き漏れを探す**: 先週の対話の履歴（`~/.claude/projects/all/*.jsonl` のうち、更新が 7 日以内のもの。パトロール自身のセッションは除く）から、ユーザーが進め方を直した発言（「そうじゃない」「毎回言ってる」「次からこうして」など）を拾う。それぞれ、`CLAUDE.md`、`rules/`、スキル、メモリに書かれているかを照らし、書かれていないものを 5 件まで、発言の引用と書く場所の案を添えて週報の「聞きたいこと」に出す。自分では書かない。理由: `rules/growing-rules.md` の書き漏れを週 1 回拾い直す（2026-12-21 ユーザー承認）
 5. **棚卸しする**（月の最初の週次の見直しだけ）: `CLAUDE.md`、`rules/`、スキルを読み、重複、食い違い、古くなった行、記録で使われていないスキルを挙げる。消す・まとめる案を 5 件まで、場所と理由を添えて週報の「聞きたいこと」に出す。消すのはユーザーの承認の後（2026-12-21 ユーザー承認）
 6. **変える**

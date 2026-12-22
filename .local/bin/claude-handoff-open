@@ -49,6 +49,7 @@ GITHUB_TTL = 60
 TEAMS_TTL = 3600
 TEAMS_RETRY = 300
 PATROL_TTL = 60
+CLONE_TTL = 60
 TEAM_FRAGMENT = ' ... on Team { slug organization { login } }'
 GITHUB_FIELDS = """__typename
 ... on PullRequest {
@@ -66,6 +67,8 @@ github_lock = threading.Lock()
 open_lock = threading.Lock()
 patrol_lock = threading.Lock()
 patrol_cache: dict = {}
+clone_cache: dict = {}
+clone_lock = threading.Lock()
 team_fields = {'ok': True}
 
 
@@ -335,6 +338,30 @@ def patrol_blocked() -> dict | None:
         return value
 
 
+def clone_state(target: str, marked: bool = False) -> str | None:
+    """'needs-clone' or 'not-allowed' when claude-handoff-notify would not start a session on the target.
+
+    Told from the local clones (scanned again after CLONE_TTL) and notify's cached ROS check, never
+    from GitHub: an unknown one stays todo, and notify decides when it runs. marked: patrol's mark.
+    """
+    with clone_lock:
+        at, index = clone_cache.get('index', (0, None))
+    if index is None or time.time() - at >= CLONE_TTL:
+        # Scanned outside the lock; two requests at once may both scan, which is harmless.
+        try:
+            index = notify_mod.clone_index()
+        except Exception:  # noqa: BLE001 - claude-handoff-notify decides again when it runs
+            index = None
+        with clone_lock:
+            clone_cache['index'] = (time.time(), index)
+    if index is None:
+        return None
+    try:
+        return notify_mod.offline_state(target.split('#')[0].lower(), index, marked=marked)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def spawn_session(target: str, *args: str) -> None:
     """Start claude-handoff-notify in the background; its session shows up as working."""
     REQUESTED.mkdir(parents=True, exist_ok=True)
@@ -428,6 +455,7 @@ def status(wanted: list[str] = ()) -> dict:
             f.unlink(missing_ok=True)
 
     seen = load_json(PATROL / 'seen.json', {})
+    marked = set()
     for key, info in (seen if isinstance(seen, dict) else {}).items():
         if not isinstance(info, dict):
             continue
@@ -435,6 +463,11 @@ def status(wanted: list[str] = ()) -> dict:
         if kind != 'notif':
             m = TARGET.match(target)
             target = m.group(0) if m else None
+        # Patrol's mark for "ws に clone が要る": GitHub's state stands, and the check below labels it.
+        if info.get('needs_clone') and not info.get('queued'):
+            if target and kind != 'notif':
+                marked.add(target.lower())
+            continue
         state = 'queued' if info.get('queued') else 'skip'
         entry = {'state': state, 'reason': 'パトロールの順番待ち' if state == 'queued' else info.get('reason', '')}
         if kind == 'notif':
@@ -461,8 +494,14 @@ def status(wanted: list[str] = ()) -> dict:
     for target, entry in skipped.items():
         put(target, **entry)
     blocked = patrol_blocked() if any(e['state'] in ('todo', 'queued') for e in targets.values()) else None
-    for entry in targets.values():
-        if entry['state'] in ('todo', 'queued'):
+    for target, entry in targets.items():
+        if entry['state'] not in ('todo', 'queued'):
+            continue
+        why = clone_state(target, marked=target in marked)
+        if why:
+            text = notify_mod.NEEDS_CLONE_TEXT if why == 'needs-clone' else notify_mod.NOT_ALLOWED_TEXT
+            entry.update(state='needs_clone', reason=text)
+        else:
             entry.update(state='todo', request=True, **(blocked or {'patrol': '動ける（見回りで始める）'}))
     return {'targets': targets, 'notifs': notifs}
 

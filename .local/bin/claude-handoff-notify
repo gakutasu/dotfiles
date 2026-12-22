@@ -13,6 +13,19 @@ With --task the session writes the draft itself (draft-session.md), then asks.
 The old --kind pr|issue [--mine] still works: pr -> review (follow when an open memo
 covers the target), pr --mine -> reply, issue -> triage.
 
+The session opens where a clone of the repository is (locate), found by the origin URL in
+.git/config: the colcon workspace ~/<ws> (one with src and install, build or log, or with a
+ROS package in src; not a Python venv) of a clone in
+~/<ws>/src (up to three levels down), else ~/work/<repo>, else ~/<repo> or ~/Documents/<repo>.
+The robot side (*_robot, mounts, links to either) is left out at every step.
+With none, and the owner in ALLOWED_OWNERS, a repository that is not a ROS one is cloned to
+~/work/<repo>. No session starts for a ROS one, nor for another owner: it sends "ws に clone
+が要る" (or "clone が無い（許可外の owner）"), prints "claude-handoff-notify: needs-clone
+OWNER/REPO" and exits with NEEDS_CLONE. When GitHub cannot tell whether it is a ROS one, it
+prints "claude-handoff-notify: unknown OWNER/REPO" and exits with UNKNOWN, without a message.
+
+The session runs on Opus with effort high (rules/model-routing.md, 2026-12-23: no Fable).
+
 The session starts in away mode until the user answers: before launching, this
 writes ~/.cache/claude-bash-guard/until-user/<session uuid>; bash_guard writes
 <that file>.released when the user answers.
@@ -21,14 +34,21 @@ import argparse
 from collections.abc import Iterator
 import contextlib
 import fcntl
+import functools
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pathlib
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import time
+import types
+from typing import NamedTuple
 import urllib.request
 import uuid
 
@@ -38,20 +58,36 @@ REQUESTED = HOME / '.claude' / 'handoff' / 'requested'
 LOCKS = HOME / '.claude' / 'handoff' / 'locks'
 SESSIONS = HOME / '.claude' / 'sessions'
 MEMOS = HOME / 'ai-memory' / 'handoff'
-PATROL_REPOS = HOME / '.claude' / 'patrol' / 'repos'
+ROS_CACHE = HOME / '.claude' / 'handoff' / 'ros-repos.json'
+LOG = HOME / '.claude' / 'handoff' / 'notify.log'
+ROS_TTL = 24 * 3600
+NEEDS_CLONE = 3
+UNKNOWN = 4
+NEEDS_CLONE_TEXT = 'ws に clone が要る'
+NOT_ALLOWED_TEXT = 'clone が無い（許可外の owner）'
+# Only these owners' repositories are cloned and trusted unattended: a stranger's .claude/settings.json
+# hooks and CLAUDE.md would take effect with nobody looking.
+ALLOWED_OWNERS = ('gakutasu', 'sbgisen', 'sbgisen-confidential')
+# Workspace names too common to pick a workspace by.
+GENERIC_WS = {'ros', 'test', 'src', 'ws', 'work'}
+CLONE_TIMEOUT = 900
+REMOTE_FS = ('fuse.sshfs', 'nfs', 'nfs4', 'cifs', 'smb3', 'fuse.rclone')
+GITHUB_REMOTE = re.compile(
+    r'(?:(?:ssh://)?(?:[\w.-]+@)?github\.com[:/]|https?://(?:[^@/\s]+@)?github\.com/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?',
+    re.I)
+# The hook that prefixes ordinary session titles with 【folder】; the names here use the same label.
+TITLE_HOOK = pathlib.Path(__file__).resolve().parent.parent.parent / '.claude' / 'hooks' / 'session_title_prefix.py'
 UNTIL_USER = pathlib.Path(os.path.expanduser('~/.cache/claude-bash-guard/until-user'))
 TOPIC_FILE = HOME / '.config' / 'claude-handoff' / 'ntfy-topic'
 NTFY = 'https://ntfy.sh'
 TMUX = ['tmux', '-L', 'handoff']
 KEEP_ENV = ('HOME', 'USER', 'LOGNAME', 'PATH', 'LANG', 'SHELL', 'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR',
             'DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_PROJECT_DIR_NAME')
-# Unattended sessions get no Slack, mail or Drive tools (as claude-patrol.sh).
 SESSION_ENV = ('TERM=xterm-256color',)
 MAX_AGE = 3 * 24 * 3600
 ORPHAN_AGE = 300
 FRESH_AGE = 60
 FLAG_SUFFIXES = ('.released', '.seen', '.pending')
-FABLE_LIMIT = 90
 TARGET = re.compile(r'[\w.-]+/[\w.-]+#\d+')
 GITHUB_URL = re.compile(r'https://github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/(\d+)')
 SHORT_REF = re.compile(r'(?<![\w/.#-])([\w.-]+/[\w.-]+)#(\d+)\b')
@@ -155,7 +191,7 @@ def task_url(target: str, kind: str, old_kind: str | None) -> str:
 
 
 def home_mounts(mounts_file: str = '/proc/self/mounts') -> list[pathlib.Path]:
-    """Mount points under HOME, read without touching them (an sshfs may hang)."""
+    """Mount points under HOME and remote ones anywhere, read without touching them (an sshfs may hang)."""
     found = []
     try:
         lines = pathlib.Path(mounts_file).read_text().splitlines()
@@ -166,16 +202,62 @@ def home_mounts(mounts_file: str = '/proc/self/mounts') -> list[pathlib.Path]:
         if len(fields) < 2:
             continue
         point = pathlib.Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), fields[1]))
-        if point != HOME and HOME in point.parents:
+        remote = len(fields) > 2 and fields[2] in REMOTE_FS
+        if (point != HOME and HOME in point.parents) or (remote and point != pathlib.Path('/')):
             found.append(point)
     return found
 
 
 def off_limits(path: pathlib.Path, mounts: list[pathlib.Path]) -> bool:
-    """Tell whether a path is on the robot side (*_robot, or inside a mount under HOME)."""
+    """Tell whether a path, as spelled, is on the robot side (*_robot, or inside a mount)."""
     if any(part.endswith('_robot') for part in path.parts):
         return True
     return any(path == m or m in path.parents for m in mounts)
+
+
+def safe_real(path: pathlib.Path, mounts: list[pathlib.Path]) -> pathlib.Path | None:
+    """Return the realpath of path, or None when it is on the robot side.
+
+    Links are followed one step at a time, and each step is checked before it is touched:
+    a stat inside an sshfs mount asks the robot, which can hang.
+    """
+    queue = list(pathlib.Path(os.path.abspath(path)).parts[1:])
+    resolved, hops = pathlib.Path('/'), 0
+    while queue:
+        part = queue.pop(0)
+        if part in ('', '.'):
+            continue
+        if part == '..':
+            resolved = resolved.parent
+            continue
+        step = resolved / part
+        if off_limits(step, mounts):
+            return None
+        try:
+            link = os.readlink(step) if step.is_symlink() else None
+        except OSError:
+            link = None
+        if link is None:
+            resolved = step
+            continue
+        hops += 1
+        if hops > 40:
+            return None
+        target = pathlib.Path(link)
+        if target.is_absolute():
+            resolved = pathlib.Path('/')
+        queue = list(target.parts[1:] if target.is_absolute() else target.parts) + queue
+    return None if off_limits(resolved, mounts) else resolved
+
+
+def usable(path: pathlib.Path, mounts: list[pathlib.Path]) -> pathlib.Path | None:
+    """Return the realpath of a folder that is not on the robot side, spelled or resolved; None otherwise."""
+    return None if off_limits(path, mounts) else safe_real(path, mounts)
+
+
+def local_dir(path: pathlib.Path, mounts: list[pathlib.Path]) -> bool:
+    real = usable(path, mounts)
+    return bool(real) and real.is_dir()
 
 
 def workspace_of(path: pathlib.Path) -> pathlib.Path:
@@ -195,32 +277,449 @@ def git_mtime(d: pathlib.Path) -> float:
         return 0.0
 
 
-def clone_workdir(repo: str, mounts: list[pathlib.Path] | None = None) -> pathlib.Path:
-    """Where to work on owner/repo: the colcon workspace of a local clone, or the clone."""
-    mounts = home_mounts() if mounts is None else mounts
-    name = repo.split('/')[1]
-    candidates = [HOME / name, HOME / 'Documents' / name]
+def origin_url(d: pathlib.Path) -> str | None:
+    """Return remote "origin"'s url in d/.git/config, read as a file (no git). None for a .git that is a file."""
+    git = d / '.git'
+    if git.is_symlink() or not git.is_dir():
+        return None
     try:
-        tops = sorted(HOME.iterdir())
+        lines = (git / 'config').read_text(errors='replace').splitlines()
     except OSError:
-        tops = []
-    for top in tops:
-        if top.name.startswith('.') or off_limits(top, mounts) or not top.is_dir():
+        return None
+    section = None
+    for line in lines:
+        line = line.strip()
+        head = re.match(r'\[\s*([\w.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]', line)
+        if head:
+            section = (head.group(1).lower(), head.group(2))
             continue
-        src = top / 'src'
-        if off_limits(src, mounts) or not src.is_dir():
-            continue
-        candidates += [src / name, *src.glob(f'*/{name}')]
+        kv = re.match(r'(\w[\w-]*)\s*=\s*(.*)', line)
+        if section == ('remote', 'origin') and kv and kv.group(1).lower() == 'url':
+            return kv.group(2).strip().strip('"')
+    return None
+
+
+def origin_repo(d: pathlib.Path) -> str | None:
+    """owner/repo (lower case) of the clone d when its origin is on github.com."""
+    m = GITHUB_REMOTE.fullmatch(origin_url(d) or '')
+    return f'{m.group(1)}/{m.group(2)}'.lower() if m else None
+
+
+def entries(d: pathlib.Path, mounts: list[pathlib.Path]) -> list[pathlib.Path]:
+    """Folders in d, without hidden ones and the robot side (a link to it included)."""
     found = []
-    for d in candidates:
-        if off_limits(d, mounts) or not (d / '.git').exists():
+    try:
+        with os.scandir(d) as it:
+            items = sorted(it, key=lambda e: e.name)
+    except OSError:
+        return found
+    for e in items:
+        p = pathlib.Path(e.path)
+        if e.name.startswith('.') or off_limits(p, mounts):
             continue
-        origin = subprocess.run(['git', '-C', str(d), 'remote', 'get-url', 'origin'], capture_output=True,
-                                text=True).stdout
-        if re.search(rf'[:/]{re.escape(repo)}(\.git)?$', origin.strip(), re.I):
-            ws = workspace_of(d)
-            found.append(((ws / 'install').is_dir(), git_mtime(d), str(ws)))
-    return pathlib.Path(max(found)[2]) if found else HOME
+        try:
+            if e.is_symlink() and safe_real(p, mounts) is None:
+                continue
+            if e.is_dir():
+                found.append(p)
+        except OSError:
+            continue
+    return found
+
+
+def workspaces(mounts: list[pathlib.Path]) -> list[tuple[pathlib.Path, bool]]:
+    """(~/<ws>, built) of each folder with src that is not a Python venv; built: it has install, build or log."""
+    found = []
+    for top in entries(HOME, mounts):
+        if not local_dir(top / 'src', mounts) or os.path.lexists(top / 'pyvenv.cfg'):
+            continue
+        found.append((top, any(local_dir(top / d, mounts) for d in ('install', 'build', 'log'))))
+    return found
+
+
+def ros_package(d: pathlib.Path) -> bool:
+    """Whether the clone d holds a package.xml at its top or up to two levels down."""
+    return any(next(d.glob(pattern), None) for pattern in ('package.xml', '*/package.xml', '*/*/package.xml'))
+
+
+def clones_in(d: pathlib.Path, mounts: list[pathlib.Path], depth: int) -> Iterator[pathlib.Path]:
+    for p in entries(d, mounts):
+        git = p / '.git'
+        if git.is_dir() and not git.is_symlink():
+            yield p
+        elif not os.path.lexists(git) and depth > 1:
+            yield from clones_in(p, mounts, depth - 1)
+
+
+def clone_index(mounts: list[pathlib.Path] | None = None) -> dict:
+    """{owner/repo: [('ws', clone) or ('work', clone)]} of the clones in the workspaces' src and in ~/work."""
+    mounts = home_mounts() if mounts is None else mounts
+    index: dict = {}
+    for ws, built in workspaces(mounts):
+        clones = list(clones_in(ws / 'src', mounts, 3))
+        # A workspace never built counts when it holds a ROS package (~/soar does; ~/mmseg-venv/src does not).
+        if not built and not any(ros_package(d) for d in clones):
+            continue
+        for d in clones:
+            repo = origin_repo(d)
+            if repo:
+                index.setdefault(repo, []).append(('ws', d))
+    work = HOME / 'work'
+    if local_dir(work, mounts):
+        for d in clones_in(work, mounts, 1):
+            repo = origin_repo(d)
+            if repo:
+                index.setdefault(repo, []).append(('work', d))
+    return index
+
+
+def children(d: pathlib.Path, name: str) -> list[pathlib.Path]:
+    """Entries of d named name, case ignored (targets from the daemon are lower case)."""
+    try:
+        return sorted(c for c in d.iterdir() if c.name.lower() == name.lower())
+    except OSError:
+        return []
+
+
+def home_clone(repo: str, mounts: list[pathlib.Path]) -> pathlib.Path | None:
+    """Return a clone of owner/repo at ~/<repo> or ~/Documents/<repo>."""
+    name = repo.split('/')[1]
+    places = [HOME] + ([HOME / 'Documents'] if local_dir(HOME / 'Documents', mounts) else [])
+    for d in (c for place in places for c in children(place, name)):
+        if usable(d, mounts) and origin_repo(d) == repo.lower():
+            return d
+    return None
+
+
+def gh_json(path: str) -> object:
+    """Run a GET of the GitHub API; None when it failed."""
+    try:
+        out = subprocess.run(['gh', 'api', '--method', 'GET', path],
+                             capture_output=True,
+                             text=True,
+                             timeout=60,
+                             stdin=subprocess.DEVNULL)
+        return json.loads(out.stdout) if out.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def target_parts(target: str) -> tuple[str, str, str]:
+    """(head branch, title, body) of a pull request ('' for the branch of an issue); all empty when unknown."""
+    repo, num = target.split('#')
+    item = gh_json(f'repos/{repo}/pulls/{num}')
+    if not isinstance(item, dict):
+        item = gh_json(f'repos/{repo}/issues/{num}')
+    if not isinstance(item, dict):
+        return '', '', ''
+    head = item.get('head') if isinstance(item.get('head'), dict) else {}
+    return str(head.get('ref') or ''), str(item.get('title') or ''), str(item.get('body') or '')
+
+
+def words(text: str) -> list[str]:
+    return [w for w in re.split(r'[^a-z0-9]+', text.lower()) if w]
+
+
+def named(name: str, tokens: list[str]) -> bool:
+    """Whether the words of name come one after another in tokens (albion_ws in "fix/albion-ws-x")."""
+    want = words(name)
+    return bool(want) and any(tokens[i:i + len(want)] == want for i in range(len(tokens)))
+
+
+def pick_workspace(clones: list[pathlib.Path], target: str | None) -> tuple[pathlib.Path, list[pathlib.Path]]:
+    """Return the workspace to open and the other workspaces with a clone.
+
+    With several, the one named in the head branch or in [] in the title, else in the body
+    (words split at anything but letters and digits; GENERIC_WS names are not looked for);
+    else (or among several named) one with an install directory, then the clone touched last.
+    """
+    newest: dict = {}
+    for d in clones:
+        ws = workspace_of(d)
+        newest[ws] = max(newest.get(ws, 0.0), git_mtime(d))
+    spaces = list(newest)
+    if len(spaces) == 1:
+        return spaces[0], []
+    branch, title, body = target_parts(target) if target else ('', '', '')
+    marked = words(branch) + [w for m in re.findall(r'\[([^\]]*)\]', title) for w in ['|', *words(m)]]
+    body_words = words(body)
+    lookable = [ws for ws in spaces if ws.name.lower() not in GENERIC_WS]
+    pool = ([ws for ws in lookable if named(ws.name, marked)] or
+            [ws for ws in lookable if named(ws.name, body_words)] or spaces)
+    best = max(pool, key=lambda ws: ((ws / 'install').is_dir(), newest[ws], str(ws)))
+    return best, [ws for ws in spaces if ws != best]
+
+
+def repo_is_ros(repo: str, max_age: float = ROS_TTL) -> bool | None:
+    """Whether owner/repo has a package.xml anywhere; None when that cannot be told.
+
+    A cached answer younger than max_age is used; only a sure answer is cached.
+    """
+    key = repo.lower()
+    cache = load_cache()
+    hit = cache.get(key)
+    if isinstance(hit, dict) and time.time() - hit.get('at', 0) < max_age:
+        return bool(hit.get('ros'))
+    tree = gh_json(f'repos/{repo}/git/trees/HEAD?recursive=1')
+    if not isinstance(tree, dict) or not isinstance(tree.get('tree'), list):
+        return None
+    paths = [e.get('path') or '' for e in tree['tree'] if isinstance(e, dict)]
+    ros = any(p == 'package.xml' or p.endswith('/package.xml') for p in paths)
+    if not ros and tree.get('truncated'):
+        return None
+    cache = load_cache()
+    cache[key] = {'ros': ros, 'at': time.time()}
+    try:
+        ROS_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        write_json(ROS_CACHE, cache)
+    except OSError:
+        pass
+    return ros
+
+
+def load_cache() -> dict:
+    try:
+        value = json.loads(ROS_CACHE.read_text())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def allowed(repo: str) -> bool:
+    return repo.split('/')[0].lower() in ALLOWED_OWNERS
+
+
+class Place(NamedTuple):
+    """Where a session on a repository opens: cwd, with add_dirs; clone_to when it has to be cloned first.
+
+    why is set when no session can open: 'needs-clone' (a ROS repository with no clone in a
+    workspace), 'not-allowed' (no clone, and an owner not in ALLOWED_OWNERS), 'unknown' (GitHub
+    could not tell whether it is a ROS one), 'taken' (~/work/<repo> holds another repository) or
+    'off-limits' (~/work is on the robot side).
+    """
+    cwd: pathlib.Path | None
+    add_dirs: tuple = ()
+    clone_to: pathlib.Path | None = None
+    why: str | None = None
+
+
+def found_place(repo: str, target: str | None, mounts: list[pathlib.Path], index: dict) -> Place | None:
+    """Return the Place of an existing clone, or None."""
+    found = index.get(repo.lower(), [])
+    in_ws = [d for kind, d in found if kind == 'ws']
+    if in_ws:
+        ws, others = pick_workspace(in_ws, target)
+        return Place(ws, tuple(others))
+    in_work = [d for kind, d in found if kind == 'work']
+    if in_work:
+        name = repo.split('/')[1].lower()
+        return Place(min(in_work, key=lambda d: (d.name.lower() != name, d.name)))
+    d = home_clone(repo, mounts)
+    return Place(d) if d else None
+
+
+def locate(repo: str, target: str | None = None, mounts: list[pathlib.Path] | None = None) -> Place:
+    mounts = home_mounts() if mounts is None else mounts
+    place = found_place(repo, target, mounts, clone_index(mounts))
+    if place:
+        return place
+    if not allowed(repo):
+        return Place(None, why='not-allowed')
+    ros = repo_is_ros(repo)
+    if ros is None:
+        return Place(None, why='unknown')
+    if ros:
+        return Place(None, why='needs-clone')
+    work = HOME / 'work'
+    if os.path.lexists(work) and not local_dir(work, mounts):
+        return Place(None, why='off-limits')
+    name = repo.split('/')[1]
+    if children(work, name):
+        return Place(None, why='taken')
+    return Place(work / name, clone_to=work / name)
+
+
+def offline_state(repo: str,
+                  index: dict,
+                  mounts: list[pathlib.Path] | None = None,
+                  marked: bool = False) -> str | None:
+    """'needs-clone' or 'not-allowed' when a session on owner/repo would not start, told without GitHub.
+
+    From the local clones (index from clone_index) and the cached ROS check only; marked is the
+    patrol's needs_clone mark. None when a session may start, or when only GitHub could tell.
+    """
+    mounts = home_mounts() if mounts is None else mounts
+    if found_place(repo, None, mounts, index):
+        return None
+    if not allowed(repo):
+        return 'not-allowed'
+    hit = load_cache().get(repo.lower())
+    return 'needs-clone' if marked or (isinstance(hit, dict) and hit.get('ros')) else None
+
+
+def run_clone(repo: str, dest: pathlib.Path) -> str | None:
+    """Clone owner/repo to dest with gh; the error, or None. The whole process group goes on a timeout."""
+    try:
+        proc = subprocess.Popen(['gh', 'repo', 'clone', repo, str(dest)],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE,
+                                text=True,
+                                start_new_session=True,
+                                env=dict(os.environ, GIT_TERMINAL_PROMPT='0'))
+    except OSError as e:
+        return str(e)
+    try:
+        _, err = proc.communicate(timeout=CLONE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        return f'timed out after {CLONE_TIMEOUT} s'
+    return None if proc.returncode == 0 else (err or '').strip()[-300:] or f'exit {proc.returncode}'
+
+
+def clone_repo(repo: str, dest: pathlib.Path) -> None:
+    """Clone to a hidden folder next to dest and rename it once done; the hidden one goes on failure."""
+    if not allowed(repo):
+        sys.exit(f'claude-handoff-notify: {repo} is not of an allowed owner; not cloned')
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f'.{dest.name}.cloning-{os.getpid()}'
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        error = run_clone(repo, tmp)
+        if error is None and origin_repo(tmp) != repo.lower():
+            error = f'the clone has another origin: {origin_url(tmp)}'
+        if error is None:
+            os.rename(tmp, dest)
+    except OSError as e:
+        error = str(e)
+    if error is not None:
+        shutil.rmtree(tmp, ignore_errors=True)
+        sys.exit(f'claude-handoff-notify: could not clone {repo} to {dest}: {error}')
+
+
+def log(text: str) -> None:
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open('a') as f:
+            f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} claude-handoff-notify: {text}\n")
+    except OSError:
+        pass
+
+
+def send(title: str, url: str, message: str) -> None:
+    """notify(), with a failure logged instead of raised: the caller's exit code must stand."""
+    try:
+        notify(title, url, message)
+    except Exception as e:  # noqa: BLE001 - ntfy or the topic file; the exit code tells the caller
+        log(f'could not send "{title}": {e!r}')
+
+
+def place_for(repo: str, target: str, title_url: str, dry_run: bool) -> Place:
+    """Where to open; clones a missing repository that is not a ROS one. Exits when none can open."""
+    with target_lock(f'clone-{repo}'):
+        place = locate(repo, target)
+        if place.clone_to:
+            clone_repo(repo, place.clone_to)
+    if place.why in ('needs-clone', 'not-allowed'):
+        print(f'claude-handoff-notify: needs-clone {repo}' +
+              (' (owner not allowed)' if place.why == 'not-allowed' else ''))
+        if not dry_run:
+            text = NEEDS_CLONE_TEXT if place.why == 'needs-clone' else NOT_ALLOWED_TEXT
+            private = repo_private(repo)
+            if place.why == 'needs-clone':
+                message = 'どの ws に clone するか決める' if private else f'{repo} をどの ws に clone するか決める'
+            else:
+                message = '自分で clone するか決める' if private else f'{repo} を自分で clone するか決める'
+            send(ntfy_title(target, text, target, text), 'https://github.com/notifications' if private else title_url,
+                 message)
+        raise SystemExit(NEEDS_CLONE)
+    if place.why == 'unknown':
+        print(f'claude-handoff-notify: unknown {repo}')
+        raise SystemExit(UNKNOWN)
+    if place.why == 'taken':
+        sys.exit(f'claude-handoff-notify: ~/work/{repo.split("/")[1]} holds another repository; left it alone')
+    if place.why == 'off-limits':
+        sys.exit('claude-handoff-notify: ~/work is on the robot side; left it alone')
+    return place
+
+
+def claude_config() -> pathlib.Path:
+    """Claude Code's global settings, where the session started with session_env() reads them."""
+    config = os.environ.get('CLAUDE_CONFIG_DIR')
+    return pathlib.Path(config) / '.claude.json' if config else HOME / '.claude.json'
+
+
+def trust_folders(folders: list[pathlib.Path], mounts: list[pathlib.Path] | None = None) -> str | None:
+    """Mark the folders trusted, so the unattended session does not stop at "trust this folder".
+
+    Returns why that failed, or None once a read after the write shows every folder trusted.
+    Claude Code writes the file too, without this lock: the read and the replace are kept close,
+    and a file that changed in between is read again.
+    """
+    mounts = home_mounts() if mounts is None else mounts
+    wanted = [str(r) for r in (usable(d, mounts) for d in folders) if r]
+    f = claude_config()
+
+    def trusted(data: object) -> bool:
+        projects = data.get('projects') if isinstance(data, dict) else None
+        return isinstance(projects, dict) and all(
+            isinstance(projects.get(d), dict) and projects[d].get('hasTrustDialogAccepted') is True for d in wanted)
+
+    with target_lock('claude-json'):
+        for _ in range(3):
+            try:
+                before = f.stat()
+                data = json.loads(f.read_text())
+            except (OSError, ValueError) as e:
+                return f'could not read {f}: {e}'
+            projects = data.setdefault('projects', {}) if isinstance(data, dict) else None
+            if not isinstance(projects, dict):
+                return f'{f} has no projects table'
+            if trusted(data):
+                return None
+            for d in wanted:
+                entry = projects.get(d)
+                if isinstance(entry, dict):
+                    entry['hasTrustDialogAccepted'] = True
+                else:
+                    projects[d] = {'hasTrustDialogAccepted': True}
+            mode = stat.S_IMODE(before.st_mode)
+            tmp = f.with_name(f'.{f.name}.{os.getpid()}.tmp')
+            try:
+                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), 'w') as out:
+                    os.fchmod(out.fileno(), mode)
+                    json.dump(data, out, indent=2, ensure_ascii=False)
+                now = f.stat()
+                if (now.st_ino, now.st_size, now.st_mtime_ns) != (before.st_ino, before.st_size, before.st_mtime_ns):
+                    tmp.unlink(missing_ok=True)
+                    continue
+                os.replace(tmp, f)
+            except OSError as e:
+                tmp.unlink(missing_ok=True)
+                return f'could not write {f}: {e}'
+            break
+        try:
+            if trusted(json.loads(f.read_text())):
+                return None
+        except (OSError, ValueError) as e:
+            return f'could not read {f} again: {e}'
+        return f'the trust entries did not stay in {f}'
+
+
+@functools.cache
+def title_hook() -> types.ModuleType:
+    loader = importlib.machinery.SourceFileLoader('session_title_prefix', str(TITLE_HOOK))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def folder_label(path: pathlib.Path) -> str:
+    """Return the text inside 【】 for a session started in path, as session_title_prefix.py writes it."""
+    return title_hook().folder_label(str(path))
 
 
 def workdir(meta: dict, mounts: list[pathlib.Path] | None = None) -> pathlib.Path | None:
@@ -228,43 +727,17 @@ def workdir(meta: dict, mounts: list[pathlib.Path] | None = None) -> pathlib.Pat
     mounts = home_mounts() if mounts is None else mounts
     for p in as_list(meta.get('paths')):
         d = HOME / p
-        if off_limits(d, mounts):
+        if not usable(d, mounts):
             continue
         ws = workspace_of(d)
-        if ws.is_dir():
+        if local_dir(ws, mounts):
             return ws
     return None
 
 
-def fix_workdir(repo: str) -> pathlib.Path:
-    d = PATROL_REPOS / repo
-    if d.is_dir():
-        return d
-    PATROL_REPOS.mkdir(parents=True, exist_ok=True)
-    return PATROL_REPOS
-
-
-def fable_percent(usage: dict) -> float | None:
-    """Fable's weekly percent, matched the way usage.py does (any scope with "fable")."""
-    try:
-        scoped = usage['claude']['scoped'] or {}
-        return next(float(v['percent']) for k, v in scoped.items() if 'fable' in k.lower())
-    except (KeyError, TypeError, ValueError, StopIteration):
-        return None
-
-
-def model_args(percent: float | None) -> list[str]:
-    """Fable below FABLE_LIMIT; Opus at or above it, or when unknown."""
-    model = 'fable' if percent is not None and percent < FABLE_LIMIT else 'opus'
-    return ['--model', model, '--effort', 'high']
-
-
-def read_usage() -> dict:
-    out = subprocess.run(['python3', str(HOME / '.claude' / 'hooks' / 'usage.py')], capture_output=True, text=True)
-    try:
-        return json.loads(out.stdout)
-    except ValueError:
-        return {}
+def model_args() -> list[str]:
+    """Return Opus with high effort: rules/model-routing.md stopped using Fable on 2026-12-23."""
+    return ['--model', 'opus', '--effort', 'high']
 
 
 _private: dict = {}
@@ -273,10 +746,15 @@ _private: dict = {}
 def repo_private(repo: str) -> bool:
     """Whether owner/repo is private; unknown counts as private."""
     if repo not in _private:
-        out = subprocess.run(['gh', 'repo', 'view', repo, '--json', 'isPrivate', '--jq', '.isPrivate'],
-                             capture_output=True,
-                             text=True)
-        _private[repo] = out.returncode != 0 or out.stdout.strip() != 'false'
+        try:
+            out = subprocess.run(['gh', 'repo', 'view', repo, '--json', 'isPrivate', '--jq', '.isPrivate'],
+                                 capture_output=True,
+                                 text=True,
+                                 timeout=30,
+                                 stdin=subprocess.DEVNULL)
+            _private[repo] = out.returncode != 0 or out.stdout.strip() != 'false'
+        except (OSError, subprocess.SubprocessError):
+            _private[repo] = True
     return _private[repo]
 
 
@@ -296,27 +774,62 @@ def transcript(session: str, cwd: pathlib.Path) -> pathlib.Path | None:
     return next((config / 'projects').glob(f'*/{session}.jsonl'), None)
 
 
-def questions(path: pathlib.Path | None) -> tuple[bool, bool]:
-    """Return (an AskUserQuestion waits for an answer, one has been answered) from a transcript."""
-    open_ids, answered = set(), False
+# How the transcript records background work (Bash run_in_background, a command moved to the background,
+# an async agent, Monitor) starting, and ending: a <task-notification> with a final status, or TaskStop.
+BG_STARTED = re.compile(r'Command running in background with ID: (\w+)|moved to the background \(ID: (\w+)\)'
+                        r'|Async agent launched[^\n]*\nagentId: (\w+)|Monitor started \(task (\w+)')
+BG_ENDED = re.compile(r'<task-id>(\w+)</task-id>.*?<status>(?:completed|failed|killed|stopped)</status>', re.S)
+BG_STOPPED = re.compile(r'Successfully stopped task: (\w+)')
+
+
+def block_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return '\n'.join(
+            b.get('text') or '' for b in content if isinstance(b, dict) and isinstance(b.get('text'), str))
+    return ''
+
+
+class Transcript(NamedTuple):
+    waiting: bool  # an AskUserQuestion waits for an answer
+    answered: bool  # one has been answered
+    background: frozenset  # ids of background work started and not ended
+
+
+def read_transcript(path: pathlib.Path | None) -> Transcript:
+    open_ids, answered, running = set(), False, set()
     try:
         lines = path.read_text().splitlines() if path else []
     except OSError:
         lines = []
     for line in lines:
         try:
-            content = (json.loads(line).get('message') or {}).get('content')
+            message = json.loads(line).get('message') or {}
+            content = message.get('content')
         except (ValueError, AttributeError):
             continue
+        if message.get('role') == 'user' and '<task-notification>' in block_text(content):
+            running -= set(BG_ENDED.findall(block_text(content)))
         for block in content if isinstance(content, list) else []:
             if not isinstance(block, dict):
                 continue
             if block.get('type') == 'tool_use' and block.get('name') == 'AskUserQuestion':
                 open_ids.add(block.get('id'))
-            elif block.get('type') == 'tool_result' and block.get('tool_use_id') in open_ids:
-                open_ids.discard(block.get('tool_use_id'))
-                answered = True
-    return bool(open_ids), answered
+            elif block.get('type') == 'tool_result':
+                if block.get('tool_use_id') in open_ids:
+                    open_ids.discard(block.get('tool_use_id'))
+                    answered = True
+                text = block_text(block.get('content'))
+                running |= {next(g for g in m.groups() if g) for m in BG_STARTED.finditer(text)}
+                running -= set(BG_STOPPED.findall(text))
+    return Transcript(bool(open_ids), answered, frozenset(running))
+
+
+def questions(path: pathlib.Path | None) -> tuple[bool, bool]:
+    """Return (an AskUserQuestion waits for an answer, one has been answered) from a transcript."""
+    state = read_transcript(path)
+    return state.waiting, state.answered
 
 
 def live_status(pid: int) -> str | None:
@@ -327,16 +840,20 @@ def live_status(pid: int) -> str | None:
 
 
 def wait_for_question(pid: int, session: str, cwd: pathlib.Path, timeout: float = 900) -> str:
-    """'asked', 'stopped' (turn ended without a question), 'exited' or 'timeout'."""
+    """'asked', 'stopped' (turn ended without a question), 'exited' or 'timeout'.
+
+    A session idle with background work still running (status "shell", or work the transcript shows
+    started and not ended) has not stopped: the work's end starts its next turn.
+    """
     seen_busy, quiet, deadline = False, 0, time.time() + timeout
     while time.time() < deadline:
-        waiting, _ = questions(transcript(session, cwd))
-        if waiting:
+        state = read_transcript(transcript(session, cwd))
+        if state.waiting:
             return 'asked'
         status = live_status(pid)
         if status is None:
             return 'exited'
-        if status == 'busy':
+        if status in ('busy', 'shell') or state.background:
             seen_busy, quiet = True, 0
         elif seen_busy:
             quiet += 1
@@ -551,7 +1068,7 @@ def main() -> None:
     ap.add_argument('--task', help='OWNER/REPO#N to draft first')
     ap.add_argument('--kind', choices=[*KINDS, 'pr', 'issue'], help='what to draft (pr/issue: old names)')
     ap.add_argument('--mine', action='store_true', help='with --kind pr: the pull request is mine (reply)')
-    ap.add_argument('--label', help='text inside 【】 (default: the target or the project of the memo)')
+    ap.add_argument('--label', help='text inside 【】 (default: the folder the session opens in)')
     ap.add_argument('--dry-run', action='store_true', help='start the session but do not notify')
     ap.add_argument('--gc', action='store_true', help='remove sessions of finished or old memos')
     args = ap.parse_args()
@@ -562,14 +1079,12 @@ def main() -> None:
         github = parse_target(args.task)
         if not github:
             ap.error('--task takes OWNER/REPO#N')
-        repo = github.split('#')[0]
         kind = task_kind(args.kind, args.mine, github)
         url = task_url(github, kind, args.kind)
-        memo = None
-        name = f'【{args.label or github}】{TITLES[kind]}'
+        memo = meta = None
+        heading = f'{github} の{TITLES[kind]}'
         title = ntfy_title(args.label or github, TITLES[kind], github, TITLES[kind])
         tmux_name = safe_name(github.lower())
-        cwd = fix_workdir(repo) if kind == 'fix' else clone_workdir(repo)
         prompt = TASK_PROMPT.format(title=TITLES[kind], url=url, target=github, kind=kind)
     elif args.memo:
         memo = pathlib.Path(args.memo).expanduser().resolve()
@@ -578,11 +1093,10 @@ def main() -> None:
         meta = frontmatter(memo)
         targets = memo_targets(memo)
         github = targets[0] if targets else None
-        label = args.label or meta.get('project') or 'handoff'
-        name = f"【{label}】{meta.get('title') or memo.stem}"
-        title = ntfy_title(label, meta.get('title') or memo.stem, github, '下書きの確認')
+        url = task_url(github, 'review', None) if github else ''
+        heading = meta.get('title') or memo.stem
+        title = ntfy_title(args.label or meta.get('project') or 'handoff', heading, github, '下書きの確認')
         tmux_name = safe_name(memo.stem)
-        cwd = workdir(meta) or (clone_workdir(github.split('#')[0]) if github else HOME)
         prompt = MEMO_PROMPT.format(memo=memo)
     else:
         ap.error('MEMO or --task is required')
@@ -593,17 +1107,36 @@ def main() -> None:
         claude = shutil.which('claude')
         if not claude:
             sys.exit('claude-handoff-notify: claude is not on PATH')
+        add_dirs: tuple = ()
+        cwd = workdir(meta) if meta else None
+        if cwd is None and github:
+            place = place_for(github.split('#')[0], github, url, args.dry_run)
+            cwd, add_dirs = place.cwd, place.add_dirs
+        # Only a memo with neither paths nor a GitHub target opens in HOME.
+        cwd = cwd or HOME
+        mounts = home_mounts()
+        if any(usable(d, mounts) is None for d in (cwd, *add_dirs)):
+            sys.exit(f'claude-handoff-notify: {cwd} is on the robot side; no session')
+        name = f'【{args.label or folder_label(cwd)}】{heading}'
         with target_lock(github or tmux_name):
             why = existing(github, tmux_name)
             if why:
                 print(why)
                 return
+            why = trust_folders([cwd, *add_dirs], mounts)
+            if why:
+                print(f'claude-handoff-notify: {why}')
+                if not args.dry_run:
+                    send(title.replace('】', '】信頼の設定に失敗: ', 1), 'https://github.com/notifications',
+                         '~/.claude/.claude.json を確かめる。セッションは起動していない')
+                raise SystemExit(f'claude-handoff-notify: could not mark {cwd} trusted; no session')
             session = str(uuid.uuid4())
             UNTIL_USER.mkdir(parents=True, exist_ok=True)
             until_user_path(session).write_text(str(int(time.time())))
             cmd = [
                 'env', '-i', *session_env(), claude, '--remote-control', name, '--name', name, '--session-id', session,
-                *model_args(fable_percent(read_usage())), '--permission-mode', 'auto', prompt
+                *model_args(), *(a for d in add_dirs for a in ('--add-dir', str(d))), '--permission-mode', 'auto',
+                prompt
             ]
             try:
                 subprocess.run(

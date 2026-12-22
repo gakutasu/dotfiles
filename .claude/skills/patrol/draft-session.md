@@ -2,8 +2,9 @@
 
 パトロール（`SKILL.md`）が `claude-handoff-notify --task <owner>/<repo>#<番号> --kind <kind>` で起動するセッションの手順。最初の指示は「<対象と URL>。進め方は ~/.claude/skills/patrol/draft-session.md の「<kind>」の節に従う。」の形で届く。下書きを作り、要点を見せて、承認か直しかを聞く。
 
-- モデルはスクリプトが選ぶ（Fable。Fable の週の枠が 90% 以上なら Opus。effort high）
-- 作業フォルダもスクリプトが選ぶ: `fix` はパトロールの clone、ほかはユーザーの clone のワークスペース（無ければホーム）
+- モデルはスクリプトが決める（Opus、effort high）
+- 作業フォルダもスクリプトが選ぶ（`kind` によらず同じ）: origin が対象のリポの clone のある ws（`~/<ws>`）、無ければ `~/work/<repo>`。どこにも無ければ、許可した owner の ROS でないリポだけ、スクリプトが `~/work/<repo>` に clone する。ほかの ws にも clone があれば `--add-dir` で足してある。どの clone も、ユーザーの作業用のもの
+- `--add-dir` で足したフォルダは書き込みもできるが、読むだけにする。直すのは作業フォルダの clone だけ
 
 ## 共通
 
@@ -21,7 +22,8 @@
 承認を待たずに PC の外へ出してよいのは、次の 2 つだけ（2026-12-20 承認。2026-12-23 に CLAUDE.md からここへ移し、パトロールから裏のセッションへ移した）。フック（bash_guard）が守る。
 
 - 保留中のレビューを `pending_review.py` で置く・置き直す・消す（下の「保留中のレビュー」）。投稿（Submit）はユーザーが GitHub で行う
-- パトロールの clone（`~/.claude/patrol/repos/`）で作った自分のブランチを push する（「fix」の節）。2 回目以降の push も含む。force push とブランチの削除はしない。PR の作成は承認を得てから
+- 「fix」の節で、このセッションがその clone で切ったブランチを、ローカルの clone（ws か `~/work`。実機側でないもの）から push する。2 回目以降の push も含む。force push とブランチの削除はしない。PR の作成は承認を得てから
+  - フックは、ブランチを切った時（`git switch -c`、`checkout -b`、`branch <名前>`）にセッションと clone ごとに記録し、記録したブランチの push だけを通す。ユーザーのブランチ、ほかのセッションのブランチ、origin に既にあるブランチ（前にこの規則で push したものを除く）は通さない
 
 ## review
 
@@ -84,11 +86,15 @@ assign された issue に書かれた小さい直しを、このセッション
   - 文書、CI、設定ファイル、typo、ビルドの要らない小さいスクリプトの直しで、差分がおよそ 100 行以内
   - 確かめるのにビルドが要らない（C++ や ROS のパッケージのコードを変えない）。テストは、ビルドなしで動くもの（pytest、lint、pre-commit）だけ実行する
   - その issue を参照する PR やブランチが、まだ無い（`gh pr list -R <owner>/<repo> --search "<番号>" --state all`、`gh api repos/<owner>/<repo>/issues/<番号>/timeline` の `cross-referenced`、clone で `git branch -r --list "*<番号>*"`）
-- 作業の場所: 開発 PC のパトロール専用の clone `~/.claude/patrol/repos/<owner>/<repo>`（無ければ `git clone`、あれば `git fetch`）。ユーザーの作業用のリポジトリ、実機側（sshfs、ssh 先）には触らない
-- ブランチ: リポジトリの既定ブランチの最新から切る。名前はリポジトリの慣習に合わせる（`git branch -r` で多い接頭辞。`feature/`、`fix/`、`hotfix/`、`docs/` など。CONTRIBUTING があれば従う）。例: `fix/123-readme-steps`。`git ls-remote --heads origin <ブランチ>` が空であること（ほかの人のブランチに積まないため）。空でなければ、別の名前にする。フックは、origin にまだ無いブランチか、前にフックが通したパトロールのブランチにだけ push を通す。作業の前に clone がきれいか（`git status --porcelain` が空）を確かめ、前の回の残りがあれば、その下書きを見てから既定ブランチに戻す
+- 作業の場所: 作業フォルダ（ws の `src` の下か `~/work/<repo>`）にある、その issue のリポジトリの clone。ユーザーの作業用の clone なので、コードを直すのは clone が「きれい」な時だけ。`--add-dir` で足した、選ばれなかった ws の clone は書き換えない。実機側（sshfs、ssh 先）には触らない
+  - きれい: `git status --porcelain --untracked-files=all` が空で、デフォルトのブランチにいる（`git branch --show-current` が、`git symbolic-ref --short refs/remotes/origin/HEAD` から `origin/` を除いた名前と同じ。origin/HEAD が無い時は `git remote set-head origin --auto` で設定する）
+  - フックも同じことを確かめる: ブランチを切るコマンドは、きれいな時だけ通る（拒否の理由は「clone が作業中なので、直し方の案だけにする」）。`git stash`、`reset`、`clean`、`restore`、ほかのブランチへの `switch` / `checkout`（ファイルの `checkout -- <path>` も）は、いつも拒否する。自分で切ったブランチどうしと、デフォルトのブランチとの行き来だけ通る。git の確認に失敗した時も拒否する
+  - きれいな時: `git fetch origin` のあと、`git switch -c fix/<番号>-<短い名前> origin/<デフォルトのブランチ>` で切って直し、コミットして push する。ブランチは切り替えたまま残す（デフォルトのブランチに戻さない）。質問の中で「<clone のパス> を fix/<番号>-<短い名前> に切り替えた」と書く
+  - きれいでない時（未コミットの変更がある、ほかのブランチにいる）: コードに触らない（ブランチの切り替え、stash もしない）。直し方の案（変えるファイル、変える中身、差分の形）を下書きに書き、「<clone のパス> が作業中なので直していない」と添えて質問する。選択肢は「clone を片付けたので直して」「案のまま自分で直す」など
+- ブランチ: `fix/<番号>-<短い名前>`（例: `fix/123-readme-steps`）。`git ls-remote --heads origin <ブランチ>` が空であること（ほかの人のブランチに積まないため）。空でなければ、別の名前にする。手元に同じ名前のブランチがある時も、フックが拒否するので別の名前にする
 - コミット: commit スキルに従う。リポジトリの pre-commit があれば通す。pre-commit を通すのに issue の範囲の外の直しが要る時は、push せずに中止して調査メモ（「triage」の節）にする
 - push: `git push -u origin <ブランチ>`（接頭辞の付いた名前だけ。フックがそれ以外を止める）。同じブランチへの 2 回目以降の push もよい。force push、ほかのブランチへの push、ブランチの削除はしない。PR の作成と issue へのコメントは、ユーザーの承認の後。push が拒否されたら（権限、保護、早送りでない）、別の手段を試さず、理由を下書きと要点に書いて聞く
-- 下書き: `~/ai-memory/handoff/<プロジェクト>-<リポジトリ>-issue<番号>-fix.md`（書式は `rules/handoff.md`、60 行まで）。issue の URL、ブランチ名と比較の URL（`https://github.com/<owner>/<repo>/compare/<ブランチ>`）、直したこと、実行したテストと結果、確かめていないこと、PR の本文の下書き（pr スキルの形）
-- タスクボードの `next`: 「<repo>#<番号> の修正を確かめて PR を出して」と比較の URL
+- 下書き: `~/ai-memory/handoff/<プロジェクト>-<リポジトリ>-issue<番号>-fix.md`（書式は `rules/handoff.md`、60 行まで）。issue の URL、clone のパス、ブランチ名と比較の URL（`https://github.com/<owner>/<repo>/compare/<ブランチ>`）、直したこと、実行したテストと結果、確かめていないこと、PR の本文の下書き（pr スキルの形）。直さなかった時は、ブランチと比較の URL の代わりに直し方の案
+- タスクボードの `next`: 「<repo>#<番号> の修正を確かめて PR を出して」と比較の URL、「<clone のパス> は fix/<…> のまま」。直さなかった時は「<clone のパス> を片付けて、<repo>#<番号> を直して と言う」
 - push すると、CI が動くリポジトリがある。sbgisen のリポジトリでは、同僚にもブランチが見える
 - 片付け: パトロールの朝のまとめ（`SKILL.md` の 4 の 1）で行う。ユーザーが要らないと言ったブランチは、ユーザーが消す（ブランチを消さない）

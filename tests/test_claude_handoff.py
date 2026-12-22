@@ -1,6 +1,8 @@
+import contextlib
 import http.client
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import pathlib
@@ -193,6 +195,13 @@ class Status(TempHome):
         self.patch(daemon, 'REQUESTED', self.home / 'requested')
         self.patch(daemon.notify_mod, 'MEMOS', self.home / 'memos')
         self.patch(daemon, 'patrol_blocked', lambda: None)
+        # Never look at the real clones or GitHub from here.
+        self.patch(daemon, 'clone_cache', {})
+        self.patch(daemon.notify_mod, 'HOME', self.home)
+        self.patch(daemon.notify_mod, 'ROS_CACHE', self.home / 'ros.json')
+        self.patch(daemon.notify_mod, 'home_mounts', lambda *a: [])
+        self.patch(daemon.notify_mod, 'ALLOWED_OWNERS', ('o',))
+        self.patch(daemon.notify_mod, 'gh_json', self.no_github)
         (self.home / 'patrol').mkdir()
         (self.home / 'memos').mkdir()
         self.patch(daemon, 'github_cache', {})
@@ -231,6 +240,61 @@ class Status(TempHome):
         (self.home / 'patrol' / 'pending.json').write_text(json.dumps({target: {'id': 7}}))
         self.assertEqual(daemon.status([])['targets'][target]['state'], 'draft')
 
+    def no_github(self, path: str) -> object:
+        raise AssertionError(f'status() asked GitHub: {path}')
+
+    def test_repository_without_a_clone_offers_no_draft(self) -> None:
+        # The ROS check is read from notify's cache, however old; GitHub is never asked.
+        old = time.time() - 10 * daemon.notify_mod.ROS_TTL
+        (self.home / 'ros.json').write_text(
+            json.dumps({
+                'o/drv': {
+                    'ros': True,
+                    'at': old
+                },
+                'o/r': {
+                    'ros': False,
+                    'at': old
+                }
+            }))
+        scans = []
+        real_index = daemon.notify_mod.clone_index
+        self.patch(daemon.notify_mod, 'clone_index', lambda: scans.append(1) or real_index())
+        targets_asked = ['O/drv#1', 'o/r#2', 'x/y#3', 'o/new#4']
+        for target in targets_asked:
+            daemon.github_cache[target.lower()] = (time.time() + 3600, daemon.github_state(pr(users=['me']), 'me'))
+        targets = daemon.status(targets_asked)['targets']
+        self.assertEqual(targets['o/drv#1']['state'], 'needs_clone')
+        self.assertEqual(targets['o/drv#1']['reason'], 'ws に clone が要る')
+        self.assertNotIn('request', targets['o/drv#1'])
+        self.assertNotIn('patrol', targets['o/drv#1'])
+        self.assertTrue(targets['o/r#2']['request'])
+        self.assertEqual((targets['x/y#3']['state'], targets['x/y#3']['reason']),
+                         ('needs_clone', 'clone が無い（許可外の owner）'))
+        # Not in the cache: notify decides when ▶ is pressed.
+        self.assertEqual((targets['o/new#4']['state'], targets['o/new#4']['request']), ('todo', True))
+        spawned = []
+        self.patch(daemon, 'spawn_session', lambda *a: spawned.append(a))
+        self.assertEqual(daemon.draft('o/drv#1')[0], 409)
+        self.assertEqual(daemon.draft('x/y#3')[0], 409)
+        self.assertEqual(daemon.draft('o/r#2')[0], 200)
+        self.assertEqual([a[0] for a in spawned], ['o/r#2'])
+        # The local clones are scanned once per CLONE_TTL.
+        self.assertEqual(len(scans), 1)
+        # Patrol's mark labels it too; once cloned (any owner, any folder name), the draft is offered again.
+        (self.home / 'patrol' / 'seen.json').write_text(
+            json.dumps({'pr:o/new#4': {
+                'needs_clone': True,
+                'reason': 'x'
+            }}))
+        self.assertEqual(daemon.status(['o/new#4'])['targets']['o/new#4']['state'], 'needs_clone')
+        git_clone(self.home / 'work' / 'other-name', 'git@github.com:o/new.git')
+        git_clone(self.home / 'work' / 'y', 'https://github.com/X/Y')
+        self.patch(daemon, 'clone_cache', {})
+        targets = daemon.status(['o/new#4', 'x/y#3'])['targets']
+        self.assertTrue(targets['o/new#4']['request'])
+        self.assertTrue(targets['x/y#3']['request'])
+
     def test_malformed_log_lines_are_skipped(self) -> None:
         (self.home / 'patrol' / 'log.jsonl').write_text('nope\n{"x": 1}\n{"ts": "bad"}\n')
         self.assertEqual(daemon.status([])['targets'], {})
@@ -254,25 +318,408 @@ class Workdir(TempHome):
 
     def test_mounts_file_is_parsed(self) -> None:
         f = self.home / 'mounts'
-        f.write_text(f'a {self.home}/pochi\\040robot fuse.sshfs rw 0 0\nb / ext4 rw 0 0\nc {self.home} ext4 rw 0 0\n')
-        self.assertEqual(notify.home_mounts(str(f)), [self.home / 'pochi robot'])
+        f.write_text(f'a {self.home}/pochi\\040robot fuse.sshfs rw 0 0\nb / ext4 rw 0 0\nc {self.home} ext4 rw 0 0\n'
+                     'd /mnt/robot fuse.sshfs rw 0 0\ne /mnt/disk ext4 rw 0 0\n')
+        self.assertEqual(notify.home_mounts(str(f)), [self.home / 'pochi robot', pathlib.Path('/mnt/robot')])
 
-    def git(self, d: pathlib.Path, origin: str) -> None:
-        d.mkdir(parents=True)
-        subprocess.run(['git', 'init', '-q', str(d)], check=True)
-        subprocess.run(['git', '-C', str(d), 'remote', 'add', 'origin', origin], check=True)
+    def test_memo_path_through_a_link_to_the_robot_is_skipped(self) -> None:
+        (self.home / 'albion_robot' / 'ros' / 'src' / 'x').mkdir(parents=True)
+        (self.home / 'ros').symlink_to(self.home / 'albion_robot' / 'ros')
+        self.assertIsNone(notify.workdir({'paths': ['ros/src/x']}, mounts=[]))
 
-    def test_clone_workdir(self) -> None:
-        self.git(self.home / 'ws' / 'src' / 'group' / 'repo', 'git@github.com:o/repo.git')
-        self.git(self.home / 'x_robot' / 'src' / 'repo', 'git@github.com:o/repo.git')
-        self.git(self.home / 'other' / 'src' / 'repo', 'git@github.com:someone/repo.git')
+
+def git_clone(d: pathlib.Path, origin: str, built: bool = True) -> pathlib.Path:
+    """Make a clone with the origin; with built, the workspace above its src gets a build folder."""
+    d.mkdir(parents=True)
+    subprocess.run(['git', 'init', '-q', str(d)], check=True)
+    subprocess.run(['git', '-C', str(d), 'remote', 'add', 'origin', origin], check=True)
+    for p in d.parents:
+        if built and p.name == 'src':
+            (p.parent / 'build').mkdir(exist_ok=True)
+            break
+    return d
+
+
+class Locate(TempHome):
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.patch(notify, 'HOME', self.home)
+        self.patch(notify, 'ROS_CACHE', self.home / 'ros.json')
+        self.patch(notify, 'ALLOWED_OWNERS', ('o', 'sbgisen'))
+        self.gh = {}
+        self.asked = []
+        self.patch(notify, 'gh_json', self.fake_gh)
+
+    def fake_gh(self, path: str) -> object:
+        self.asked.append(path)
+        return self.gh.get(path)
+
+    def tree(self, *paths: str, truncated: bool = False, repo: str = 'o/repo') -> None:
+        self.gh[f'repos/{repo}/git/trees/HEAD?recursive=1'] = {
+            'tree': [{
+                'path': p
+            } for p in paths],
+            'truncated': truncated
+        }
+
+    def test_workspace_clone(self) -> None:
+        git_clone(self.home / 'ws' / 'src' / 'group' / 'repo', 'git@github.com:o/repo.git')
+        git_clone(self.home / 'x_robot' / 'src' / 'repo', 'git@github.com:o/repo.git')
+        git_clone(self.home / 'other' / 'src' / 'repo', 'git@github.com:someone/repo.git')
+        git_clone(self.home / 'mnt' / 'src' / 'repo', 'git@github.com:o/repo.git')
         (self.home / 'sub' / 'src' / 'repo').mkdir(parents=True)
+        (self.home / 'sub' / 'build').mkdir()
         (self.home / 'sub' / 'src' / 'repo' / '.git').write_text('gitdir: elsewhere\n')
-        self.assertEqual(notify.clone_workdir('o/repo', mounts=[]), self.home / 'ws')
+        self.assertEqual(notify.locate('o/repo', 'o/repo#1', mounts=[self.home / 'mnt']),
+                         notify.Place(self.home / 'ws'))
+        self.assertEqual(notify.locate('O/Repo', mounts=[self.home / 'mnt']).cwd, self.home / 'ws')
+        self.assertEqual(self.asked, [])
 
-    def test_clone_workdir_skips_mounted_tops(self) -> None:
-        self.git(self.home / 'ws' / 'src' / 'repo', 'https://github.com/o/repo')
-        self.assertEqual(notify.clone_workdir('o/repo', mounts=[self.home / 'ws']), self.home)
+    def test_clones_are_found_by_origin_not_folder_name(self) -> None:
+        git_clone(self.home / 'soar' / 'src' / 'emcl2', 'git@github.com:sbgisen/emcl2_ros2.git', built=False)
+        (self.home / 'soar' / 'src' / 'emcl2' / 'package.xml').write_text('')
+        git_clone(self.home / 'deep' / 'src' / 'a' / 'b' / 'drv', 'ssh://git@github.com/SBGISEN/Drv/')
+        git_clone(self.home / 'deeper' / 'src' / 'a' / 'b' / 'c' / 'far', 'git@github.com:sbgisen/far.git')
+        self.assertEqual(notify.locate('sbgisen/emcl2_ros2', mounts=[]), notify.Place(self.home / 'soar'))
+        self.assertEqual(notify.locate('sbgisen/drv', mounts=[]).cwd, self.home / 'deep')
+        self.tree('package.xml', repo='sbgisen/far')
+        self.assertEqual(notify.locate('sbgisen/far', mounts=[]).why, 'needs-clone')
+        self.assertEqual(notify.origin_repo(self.home / 'soar' / 'src' / 'emcl2'), 'sbgisen/emcl2_ros2')
+
+    def test_folders_with_src_that_are_not_workspaces(self) -> None:
+        git_clone(self.home / 'mmseg-venv' / 'src' / 'repo', 'git@github.com:o/repo.git', built=False)
+        (self.home / 'mmseg-venv' / 'pyvenv.cfg').write_text('')
+        (self.home / 'mmseg-venv' / 'build').mkdir()
+        (self.home / 'mmseg-venv' / 'src' / 'repo' / 'package.xml').write_text('')
+        git_clone(self.home / 'tools' / 'src' / 'repo', 'git@github.com:o/repo.git', built=False)
+        self.tree('package.xml')
+        self.assertEqual(notify.locate('o/repo', mounts=[]).why, 'needs-clone')
+        # Built once, or never built but holding a ROS package (~/soar).
+        (self.home / 'tools' / 'log').mkdir()
+        self.assertEqual(notify.locate('o/repo', mounts=[]).cwd, self.home / 'tools')
+        (self.home / 'tools' / 'log').rmdir()
+        git_clone(self.home / 'tools' / 'src' / 'pkgs', 'git@github.com:o/pkgs.git', built=False)
+        (self.home / 'tools' / 'src' / 'pkgs' / 'a' / 'b').mkdir(parents=True)
+        (self.home / 'tools' / 'src' / 'pkgs' / 'a' / 'b' / 'package.xml').write_text('')
+        self.assertEqual(notify.locate('o/repo', mounts=[]).cwd, self.home / 'tools')
+
+    def test_links_to_the_robot_side_are_left_out(self) -> None:
+        git_clone(self.home / 'albion_robot' / 'ros' / 'src' / 'repo', 'git@github.com:o/repo.git')
+        (self.home / 'albion').symlink_to(self.home / 'albion_robot' / 'ros')
+        git_clone(self.home / 'pochi' / 'src' / 'real', 'git@github.com:o/other.git')
+        (self.home / 'pochi' / 'src' / 'repo').symlink_to(self.home / 'albion_robot' / 'ros' / 'src' / 'repo')
+        git_clone(self.home / 'mnt' / 'work' / 'repo', 'git@github.com:o/repo.git')
+        (self.home / 'work').symlink_to(self.home / 'mnt' / 'work')
+        mounts = [self.home / 'mnt']
+        self.tree('README.md')
+        # Neither the linked workspace, the linked clone, nor ~/work on a mount; nothing to clone into either.
+        self.assertEqual(notify.locate('o/repo', mounts=mounts).why, 'off-limits')
+        self.assertEqual(notify.clone_index(mounts), {'o/other': [('ws', self.home / 'pochi' / 'src' / 'real')]})
+        self.assertIsNone(notify.usable(self.home / 'work' / 'repo', mounts))
+        self.assertEqual(notify.usable(self.home / 'pochi', mounts), self.home / 'pochi')
+
+    def two_workspaces(self) -> None:
+        git_clone(self.home / 'albion' / 'src' / 'repo', 'https://github.com/o/repo')
+        git_clone(self.home / 'orion' / 'src' / 'drivers' / 'repo', 'git@github.com:o/repo.git')
+        (self.home / 'albion' / 'install').mkdir()
+
+    def test_several_workspaces_go_by_the_pull_request(self) -> None:
+        self.two_workspaces()
+        self.gh['repos/o/repo/pulls/5'] = {'title': 'Fix timestamps', 'body': 'Seen on Orion.', 'head': {'ref': 'x'}}
+        self.assertEqual(notify.locate('o/repo', 'o/repo#5', mounts=[]),
+                         notify.Place(self.home / 'orion', (self.home / 'albion',)))
+        self.gh['repos/o/repo/pulls/5'] = {'title': 'Fix', 'body': None, 'head': {'ref': 'feature/orion_imu'}}
+        self.assertEqual(notify.locate('o/repo', 'o/repo#5', mounts=[]).cwd, self.home / 'orion')
+        # The branch or a [] in the title goes before the body.
+        self.gh['repos/o/repo/issues/6'] = {'title': '[orion] bridge', 'body': 'Like on albion.'}
+        self.assertEqual(notify.locate('o/repo', 'o/repo#6', mounts=[]).cwd, self.home / 'orion')
+        self.assertEqual(self.asked[-2:], ['repos/o/repo/pulls/6', 'repos/o/repo/issues/6'])
+        # Both named: the one with an install directory, as without any.
+        self.gh['repos/o/repo/issues/6'] = {'title': 'bridge', 'body': 'albion-orion'}
+        self.assertEqual(notify.locate('o/repo', 'o/repo#6', mounts=[]).cwd, self.home / 'albion')
+
+    def test_workspace_names_with_separators_and_generic_names(self) -> None:
+        git_clone(self.home / 'albion_ws' / 'src' / 'repo', 'git@github.com:o/repo.git')
+        git_clone(self.home / 'ws' / 'src' / 'repo', 'git@github.com:o/repo.git')
+        (self.home / 'ws' / 'install').mkdir()
+        self.gh['repos/o/repo/pulls/1'] = {'title': 'x', 'body': '', 'head': {'ref': 'fix/albion-ws-imu'}}
+        self.assertEqual(notify.locate('o/repo', 'o/repo#1', mounts=[]).cwd, self.home / 'albion_ws')
+        # "ws" is too common a word to pick ~/ws by; the old rule (install) picks it.
+        self.gh['repos/o/repo/pulls/2'] = {'title': 'x', 'body': 'build the ws, not albion', 'head': {'ref': 'x'}}
+        self.assertEqual(notify.locate('o/repo', 'o/repo#2', mounts=[]).cwd, self.home / 'ws')
+        self.gh['repos/o/repo/pulls/3'] = {'title': 'x', 'body': 'albion_ws only', 'head': {'ref': 'x'}}
+        self.assertEqual(notify.locate('o/repo', 'o/repo#3', mounts=[]).cwd, self.home / 'albion_ws')
+
+    def test_several_workspaces_without_a_name_keep_the_old_rule(self) -> None:
+        self.two_workspaces()
+        self.gh['repos/o/repo/pulls/5'] = {'title': 'orion', 'body': 'albionic', 'head': {'ref': 'fix/1'}}
+        self.assertEqual(notify.locate('o/repo', 'o/repo#5', mounts=[]),
+                         notify.Place(self.home / 'albion', (self.home / 'orion',)))
+        # Reading GitHub failed: the old rule too.
+        self.assertEqual(notify.locate('o/repo', 'o/repo#7', mounts=[]).cwd, self.home / 'albion')
+        (self.home / 'albion' / 'install').rmdir()
+        for ws, at in (('albion/src/repo', 2000), ('orion/src/drivers/repo', 1000)):
+            (self.home / ws / '.git' / 'index').write_text('')
+            os.utime(self.home / ws / '.git' / 'index', (at, at))
+        self.assertEqual(notify.locate('o/repo', 'o/repo#7', mounts=[]).cwd, self.home / 'albion')
+        os.utime(self.home / 'orion/src/drivers/repo/.git/index', (3000, 3000))
+        self.assertEqual(notify.locate('o/repo', 'o/repo#7', mounts=[]).cwd, self.home / 'orion')
+
+    def test_work_clone(self) -> None:
+        git_clone(self.home / 'work' / 'repo', 'https://github.com/o/repo.git')
+        self.assertEqual(notify.locate('o/repo', mounts=[]), notify.Place(self.home / 'work' / 'repo'))
+        self.assertEqual(self.asked, [])
+
+    def test_other_clone_in_home(self) -> None:
+        git_clone(self.home / 'Documents' / 'repo', 'git@github.com:o/repo.git')
+        self.assertEqual(notify.locate('o/repo', mounts=[]), notify.Place(self.home / 'Documents' / 'repo'))
+
+    def test_missing_ros_repository_needs_a_clone(self) -> None:
+        self.tree('README.md', 'src/pkg/package.xml')
+        self.assertEqual(notify.locate('o/repo', mounts=[]), notify.Place(None, why='needs-clone'))
+        self.assertEqual(notify.offline_state('o/repo', notify.clone_index([]), mounts=[]), 'needs-clone')
+
+    def test_missing_other_repository_is_cloned_to_work(self) -> None:
+        self.tree('README.md', 'setup.py', 'docs/package.xml.md')
+        self.assertEqual(notify.locate('o/repo', mounts=[]),
+                         notify.Place(self.home / 'work' / 'repo', clone_to=self.home / 'work' / 'repo'))
+        self.assertIsNone(notify.offline_state('o/repo', {}, mounts=[]))
+
+    def test_unknown_is_not_taken_for_ros(self) -> None:
+        self.assertEqual(notify.locate('o/repo', mounts=[]).why, 'unknown')
+        self.tree('README.md', truncated=True)
+        self.assertEqual(notify.locate('o/repo', mounts=[]).why, 'unknown')
+        self.assertFalse((self.home / 'ros.json').exists())
+        self.assertIsNone(notify.offline_state('o/repo', {}, mounts=[]))
+
+    def test_ros_check_is_cached_for_a_day(self) -> None:
+        self.tree('README.md')
+        self.assertIs(notify.repo_is_ros('o/repo'), False)
+        self.tree('package.xml')
+        self.assertIs(notify.repo_is_ros('O/Repo'), False)
+        self.assertEqual(len(self.asked), 1)
+        cache = json.loads((self.home / 'ros.json').read_text())
+        cache['o/repo']['at'] -= notify.ROS_TTL + 1
+        (self.home / 'ros.json').write_text(json.dumps(cache))
+        # A day after "not ROS", it is asked again before cloning.
+        self.assertEqual(notify.locate('o/repo', mounts=[]).why, 'needs-clone')
+
+    def test_other_owners_are_not_cloned(self) -> None:
+        self.tree('README.md', repo='stranger/repo')
+        self.assertEqual(notify.locate('stranger/repo', mounts=[]), notify.Place(None, why='not-allowed'))
+        self.assertEqual(self.asked, [])
+        self.assertEqual(notify.offline_state('stranger/repo', {}, mounts=[]), 'not-allowed')
+        # A clone the user put there opens, whoever owns the repository.
+        git_clone(self.home / 'work' / 'theirs', 'git@github.com:stranger/repo.git')
+        self.assertEqual(notify.locate('stranger/repo', mounts=[]), notify.Place(self.home / 'work' / 'theirs'))
+        self.assertIsNone(notify.offline_state('stranger/repo', notify.clone_index([]), mounts=[]))
+
+    def test_work_folder_of_another_repository_is_left_alone(self) -> None:
+        git_clone(self.home / 'work' / 'repo', 'git@github.com:someone/repo.git')
+        self.tree('README.md')
+        self.assertEqual(notify.locate('o/repo', mounts=[]).why, 'taken')
+
+    def test_target_parts(self) -> None:
+        self.gh['repos/o/repo/pulls/1'] = {'title': 'T', 'body': 'B', 'head': {'ref': 'feature/x'}}
+        self.assertEqual(notify.target_parts('o/repo#1'), ('feature/x', 'T', 'B'))
+        self.gh['repos/o/repo/issues/2'] = {'title': 'T', 'body': None}
+        self.assertEqual(notify.target_parts('o/repo#2'), ('', 'T', ''))
+        self.assertEqual(notify.target_parts('o/repo#3'), ('', '', ''))
+
+    def test_origin_url_parsing(self) -> None:
+        d = self.home / 'c'
+        (d / '.git').mkdir(parents=True)
+        (d / '.git' / 'config').write_text(
+            '[core]\n\turl = nope\n[remote "upstream"]\n\turl = git@github.com:a/b.git\n'
+            '[remote "origin"]\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n'
+            '\turl = https://user@github.com/O/R.git\n')
+        self.assertEqual(notify.origin_repo(d), 'o/r')
+        (d / '.git' / 'config').write_text('[remote "origin"]\n\turl = git@gitlab.com:o/r.git\n')
+        self.assertIsNone(notify.origin_repo(d))
+
+
+class Clone(TempHome):
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.patch(notify, 'ALLOWED_OWNERS', ('o',))
+        self.dest = self.home / 'work' / 'tool'
+
+    def test_clone_goes_to_a_hidden_folder_first(self) -> None:
+        seen = []
+
+        def run_clone(repo: str, dest: pathlib.Path) -> None:
+            seen.append(dest)
+            git_clone(dest, f'https://github.com/{repo}.git')
+
+        self.patch(notify, 'run_clone', run_clone)
+        notify.clone_repo('o/tool', self.dest)
+        self.assertEqual(seen, [self.home / 'work' / f'.tool.cloning-{os.getpid()}'])
+        self.assertEqual(notify.origin_repo(self.dest), 'o/tool')
+        self.assertEqual(sorted(p.name for p in (self.home / 'work').iterdir()), ['tool'])
+
+    def test_failure_removes_the_hidden_folder(self) -> None:
+        for error, origin in (('boom', 'https://github.com/o/tool.git'), (None, 'https://github.com/o/other.git')):
+
+            def run_clone(repo: str, dest: pathlib.Path) -> str | None:
+                git_clone(dest, origin)
+                return error
+
+            self.patch(notify, 'run_clone', run_clone)
+            with self.assertRaises(SystemExit):
+                notify.clone_repo('o/tool', self.dest)
+            self.assertEqual(list((self.home / 'work').iterdir()), [])
+
+    def test_timeout_kills_the_clone_and_removes_the_folder(self) -> None:
+        real = subprocess.Popen
+        self.patch(notify, 'CLONE_TIMEOUT', 0.3)
+        self.patch(notify.subprocess, 'Popen',
+                   lambda cmd, **k: real(['sh', '-c', f'mkdir -p {cmd[4]}; sleep 30'], **k))
+        start = time.time()
+        with self.assertRaises(SystemExit) as raised:
+            notify.clone_repo('o/tool', self.dest)
+        self.assertLess(time.time() - start, 10)
+        self.assertIn('timed out', str(raised.exception.code))
+        self.assertEqual(list((self.home / 'work').iterdir()), [])
+
+    def test_other_owners_are_never_cloned(self) -> None:
+        self.patch(notify, 'run_clone', lambda *a: self.fail('cloned'))
+        with self.assertRaises(SystemExit):
+            notify.clone_repo('stranger/tool', self.dest)
+
+
+class GhJson(unittest.TestCase):
+
+    def test_get_only(self) -> None:
+        done = subprocess.CompletedProcess([], 0, '{"a": 1}', '')
+        with mock.patch.object(notify.subprocess, 'run', return_value=done) as run:
+            self.assertEqual(notify.gh_json('repos/o/r'), {'a': 1})
+        self.assertEqual(run.call_args[0][0], ['gh', 'api', '--method', 'GET', 'repos/o/r'])
+        with mock.patch.object(notify.subprocess,
+                               'run',
+                               return_value=subprocess.CompletedProcess([], 1, '', 'HTTP 404')):
+            self.assertIsNone(notify.gh_json('repos/o/r'))
+
+
+class Trust(TempHome):
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.patch(notify, 'HOME', self.home)
+        self.patch(notify, 'LOCKS', self.home / 'locks')
+        self.ws = self.home / 'ws'
+        self.ws.mkdir()
+        self.f = self.home / '.claude.json'
+
+    def write(self, value: object, mode: int = 0o600) -> None:
+        self.f.write_text(value if isinstance(value, str) else json.dumps(value))
+        os.chmod(self.f, mode)
+
+    def trust(self, *folders: pathlib.Path, mounts: list | None = None) -> str | None:
+        env = {k: v for k, v in os.environ.items() if k != 'CLAUDE_CONFIG_DIR'}
+        with mock.patch.dict(os.environ, env, clear=True):
+            return notify.trust_folders(list(folders) or [self.ws], mounts=mounts or [])
+
+    def test_creates_a_missing_entry_and_keeps_the_rest(self) -> None:
+        other = {'allowedTools': ['x'], 'hasTrustDialogAccepted': False}
+        self.write({'numStartups': 3, 'projects': {'/elsewhere': {'a': 1}, str(self.ws): other}})
+        robot = self.home / 'x_robot'
+        robot.mkdir()
+        self.assertIsNone(self.trust(self.ws, self.home / 'new', robot))
+        data = json.loads(self.f.read_text())
+        self.assertEqual(data['numStartups'], 3)
+        self.assertEqual(
+            data['projects'], {
+                '/elsewhere': {
+                    'a': 1
+                },
+                str(self.ws): {
+                    **other, 'hasTrustDialogAccepted': True
+                },
+                str(self.home / 'new'): {
+                    'hasTrustDialogAccepted': True
+                },
+            })
+        self.assertEqual(oct(os.stat(self.f).st_mode & 0o777), '0o600')
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), ['.claude.json', 'locks', 'ws', 'x_robot'])
+        self.assertTrue((self.home / 'locks' / 'claude-json.lock').exists())
+
+    def test_projects_key_is_added(self) -> None:
+        self.write({'numStartups': 1}, mode=0o640)
+        self.trust()
+        self.assertEqual(json.loads(self.f.read_text())['projects'], {str(self.ws): {'hasTrustDialogAccepted': True}})
+        self.assertEqual(oct(os.stat(self.f).st_mode & 0o777), '0o640')
+
+    def test_already_trusted_is_not_written(self) -> None:
+        self.write({'projects': {str(self.ws): {'hasTrustDialogAccepted': True}}})
+        os.utime(self.f, (1, 1))
+        self.trust()
+        self.assertEqual(os.stat(self.f).st_mtime, 1)
+
+    def test_broken_or_missing_file_is_left_alone(self) -> None:
+        self.write('{"projects": ')
+        self.assertIn('could not read', self.trust())
+        self.assertEqual(self.f.read_text(), '{"projects": ')
+        self.f.unlink()
+        self.assertIn('could not read', self.trust())
+        self.assertFalse(self.f.exists())
+        self.write({'projects': []})
+        self.assertIn('no projects', self.trust())
+        self.assertEqual(json.loads(self.f.read_text()), {'projects': []})
+
+    def test_a_write_in_between_is_read_again(self) -> None:
+        self.write({'numStartups': 1})
+        real_dump, calls = json.dump, []
+
+        def dump(data: object, out: object, **k: object) -> None:
+            calls.append(1)
+            if len(calls) == 1:
+                # Claude Code writes the file while this one is being written.
+                self.f.write_text(json.dumps({'numStartups': 2, 'extra': True}))
+            real_dump(data, out, **k)
+
+        with mock.patch.object(notify.json, 'dump', dump):
+            self.assertIsNone(self.trust())
+        data = json.loads(self.f.read_text())
+        self.assertEqual((data['numStartups'], data['extra']), (2, True))
+        self.assertEqual(data['projects'], {str(self.ws): {'hasTrustDialogAccepted': True}})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([p.name for p in self.home.iterdir() if p.name.endswith('.tmp')], [])
+
+    def test_entry_lost_after_the_write_is_reported(self) -> None:
+        self.write({'numStartups': 1})
+        real_replace = os.replace
+
+        def replace(src: object, dst: object) -> None:
+            real_replace(src, dst)
+            # Claude Code puts back what it had read before.
+            self.f.write_text(json.dumps({'numStartups': 1}))
+
+        with mock.patch.object(notify.os, 'replace', replace):
+            self.assertIn('did not stay', self.trust())
+
+    def test_place_follows_claude_config_dir(self) -> None:
+        with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': '/c'}):
+            self.assertEqual(notify.claude_config(), pathlib.Path('/c/.claude.json'))
+        env = {k: v for k, v in os.environ.items() if k != 'CLAUDE_CONFIG_DIR'}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(notify.claude_config(), self.home / '.claude.json')
+        self.assertIn('CLAUDE_CONFIG_DIR', notify.KEEP_ENV)
+
+
+class Labels(TempHome):
+
+    def test_same_as_the_title_hook(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            'stp', BIN.parent.parent / '.claude' / 'hooks' / 'session_title_prefix.py')
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)
+        with mock.patch.dict(os.environ, {'HOME': str(self.home)}):
+            for p in (self.home / 'albion', self.home / 'work' / 'lidar-colorization', self.home,
+                      pathlib.Path('/opt/x')):
+                self.assertEqual(notify.folder_label(p), hook.folder_label(str(p)), p)
+            self.assertEqual(notify.folder_label(self.home / 'work' / 'lidar-colorization'), 'work/lidar-colorization')
 
 
 class MemoTargets(TempHome):
@@ -325,14 +772,9 @@ class Kinds(unittest.TestCase):
 
 class Models(unittest.TestCase):
 
-    def test_thresholds(self) -> None:
-        usage = lambda k, v: {'claude': {'scoped': {k: {'percent': v}}}}  # noqa: E731
-        self.assertEqual(notify.fable_percent(usage('Claude Fable 5', 35)), 35)
-        self.assertEqual(notify.model_args(89), ['--model', 'fable', '--effort', 'high'])
-        self.assertEqual(notify.model_args(90), ['--model', 'opus', '--effort', 'high'])
-        self.assertEqual(notify.model_args(None), ['--model', 'opus', '--effort', 'high'])
-        self.assertIsNone(notify.fable_percent({'claude': None}))
-        self.assertIsNone(notify.fable_percent(usage('Opus', 10)))
+    def test_always_opus(self) -> None:
+        self.assertEqual(notify.model_args(), ['--model', 'opus', '--effort', 'high'])
+        self.assertFalse(hasattr(notify, 'FABLE_LIMIT'))
 
 
 class Questions(TempHome):
@@ -349,6 +791,85 @@ class Questions(TempHome):
         f.write_text('\n'.join([self.line(use), self.line({'type': 'tool_result', 'tool_use_id': 'a'}, role='user')]))
         self.assertEqual(notify.questions(f), (False, True))
         self.assertEqual(notify.questions(None), (False, False))
+
+    def result(self, text: str) -> str:
+        return json.dumps({
+            'type': 'user',
+            'message': {
+                'role': 'user',
+                'content': [{
+                    'type': 'tool_result',
+                    'tool_use_id': 't',
+                    'content': [{
+                        'type': 'text',
+                        'text': text
+                    }]
+                }]
+            }
+        })
+
+    def notification(self, task: str, status: str) -> str:
+        text = (f'<task-notification>\n<task-id>{task}</task-id>\n<tool-use-id>t</tool-use-id>\n'
+                f'<status>{status}</status>\n<summary>x</summary>\n</task-notification>')
+        return json.dumps({'type': 'user', 'message': {'role': 'user', 'content': text}})
+
+    def test_background_work(self) -> None:
+        f = self.home / 't.jsonl'
+        started = [
+            self.result('Command running in background with ID: bo0uvb38f. Output is being written to: /tmp/x'),
+            self.result(
+                'Command did not complete within its 120s timeout and was moved to the background (ID: bks2nw309).'),
+            self.result('Async agent launched successfully. (internal)\nagentId: agentnine (internal ID)'),
+            self.result('Monitor started (task b3kx7fd8i, expires in 30m unless the source ends first)'),
+        ]
+        f.write_text('\n'.join(started))
+        self.assertEqual(notify.read_transcript(f).background, {'bo0uvb38f', 'bks2nw309', 'agentnine', 'b3kx7fd8i'})
+        ended = [
+            self.notification('bo0uvb38f', 'completed'),
+            self.notification('agentnine', 'failed'),
+            self.notification('b3kx7fd8i', 'running'),
+            self.result('{"message":"Successfully stopped task: bks2nw309 (sleep 30)"}'),
+        ]
+        f.write_text('\n'.join(started + ended))
+        self.assertEqual(notify.read_transcript(f).background, {'b3kx7fd8i'})
+        # The text quoted in a prompt or a reply does not count.
+        f.write_text(
+            json.dumps({
+                'type': 'assistant',
+                'message': {
+                    'role': 'assistant',
+                    'content': [{
+                        'type': 'text',
+                        'text': 'Command running in background with ID: bx'
+                    }]
+                }
+            }))
+        self.assertEqual(notify.read_transcript(f).background, frozenset())
+
+    def wait(self, steps: list) -> tuple[str, int]:
+        """wait_for_question over (status, background ids) per poll; the outcome and the polls used."""
+        polls = iter(steps)
+        current = {}
+
+        def status(pid: int) -> str | None:
+            current['step'] = next(polls, (None, ()))
+            return current['step'][0]
+
+        self.patch(notify, 'live_status', status)
+        self.patch(notify, 'transcript', lambda session, cwd: None)
+        self.patch(notify, 'read_transcript',
+                   lambda path: notify.Transcript(False, False, frozenset(current.get('step', (None, ()))[1])))
+        self.patch(notify.time, 'sleep', lambda s: None)
+        outcome = notify.wait_for_question(1, 's', self.home, timeout=60)
+        return outcome, len(steps) - len(list(polls))
+
+    def test_idle_with_background_work_is_not_stopped(self) -> None:
+        # The session ended its turn while Codex ran in the background (orion_electrical#48, 2026-12-23).
+        steps = [('busy', ())] + [('idle', ('bo0uvb38f',))] * 20 + [('busy', ())] + [('idle', ())] * 3
+        self.assertEqual(self.wait(steps), ('stopped', len(steps)))
+        steps = [('busy', ())] + [('shell', ())] * 20 + [('idle', ())] * 3
+        self.assertEqual(self.wait(steps), ('stopped', len(steps)))
+        self.assertEqual(self.wait([('busy', ())] + [('idle', ())] * 5)[1], 4)
 
     def test_transcript_path(self) -> None:
         self.patch(notify, 'HOME', self.home)
@@ -547,6 +1068,181 @@ class NotifyMain(TempHome):
             with self.assertRaises(SystemExit):
                 notify.main()
         self.assertFalse(marker.exists())
+
+    def start(self, *argv: str, private: bool = False) -> None:
+        """Run main with tmux, claude and ntfy faked; fills self.tmux, self.sent and self.out."""
+        self.patch(notify, 'HOME', self.home)
+        self.config = self.home / '.claude'
+        self.config.mkdir(exist_ok=True)
+        if not (self.config / '.claude.json').exists():
+            (self.config / '.claude.json').write_text('{}')
+        for name in ('STATE', 'REQUESTED', 'LOCKS', 'UNTIL_USER'):
+            self.patch(notify, name, self.home / '.claude' / name.lower())
+        self.patch(notify, 'MEMOS', self.home / 'memos')
+        self.patch(notify, 'ROS_CACHE', self.home / 'ros.json')
+        self.patch(notify, 'LOG', self.home / 'notify.log')
+        self.patch(notify, 'ALLOWED_OWNERS', ('o', 'sbgisen'))
+        (self.home / 'topic').write_text('t')
+        self.patch(notify, 'TOPIC_FILE', self.home / 'topic')
+        self.patch(notify, 'repo_private', lambda repo: private)
+        self.patch(notify, 'gh_json', lambda path: self.gh.get(path))
+        self.patch(notify, 'home_mounts', lambda: [])
+        self.patch(notify, 'existing', lambda github, tmux_name: None)
+        self.patch(notify, 'wait_for_question', lambda *a, **k: 'asked')
+        self.patch(notify, 'session_record', lambda session, name: (1, {'bridgeSessionId': 'session_x'}))
+        self.tmux, self.sent, self.cloned, real = [], [], [], subprocess.run
+        if not getattr(self, 'keep_notify', False):
+            self.patch(notify, 'notify', lambda *a: self.sent.append(a))
+
+        def run_clone(repo: str, dest: pathlib.Path) -> None:
+            self.cloned.append((repo, dest))
+            git_clone(dest, f'https://github.com/{repo}.git')
+
+        self.patch(notify, 'run_clone', run_clone)
+
+        def run(cmd: list, *a: object, **k: object) -> subprocess.CompletedProcess:
+            if cmd[:3] == ['gh', 'repo', 'clone']:
+                raise AssertionError('cloned outside run_clone')
+            if cmd[:2] != ['tmux', '-L']:
+                return real(cmd, *a, **k)
+            self.tmux.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+
+        self.patch(notify.subprocess, 'run', run)
+        out = io.StringIO()
+        try:
+            with mock.patch.object(sys, 'argv', ['x', *argv]), \
+                    mock.patch.object(notify.shutil, 'which', lambda c: '/c'), \
+                    mock.patch.dict(os.environ, {'HOME': str(self.home), 'CLAUDE_CONFIG_DIR': str(self.config)}), \
+                    contextlib.redirect_stdout(out):
+                notify.main()
+        finally:
+            self.out = out.getvalue()
+
+    def opened(self, cmd: list) -> tuple[pathlib.Path, str, list]:
+        """(cwd, name, --add-dir values) of a tmux new-session command."""
+        cwd = pathlib.Path(cmd[cmd.index('-c') + 1])
+        name = cmd[cmd.index('--name') + 1]
+        return cwd, name, [cmd[i + 1] for i, a in enumerate(cmd) if a == '--add-dir']
+
+    def test_every_kind_opens_the_workspace_named_like_the_title_hook(self) -> None:
+        git_clone(self.home / 'albion' / 'src' / 'albion', 'git@github.com:sbgisen/albion.git')
+        self.gh = {}
+        for kind, text in (('review', 'レビューの下書き'), ('fix', '修正の下書き'), ('triage', '調査メモ')):
+            self.start('--task', 'sbgisen/albion#250', '--kind', kind)
+            self.assertEqual(self.opened(self.tmux[0]),
+                             (self.home / 'albion', f'【albion】sbgisen/albion#250 の{text}', []))
+            self.assertEqual(self.sent[0][0], f'【sbgisen/albion#250】{text}')
+
+    def test_other_workspaces_are_added(self) -> None:
+        git_clone(self.home / 'albion' / 'src' / 'livox', 'git@github.com:o/livox.git')
+        git_clone(self.home / 'orion' / 'src' / 'livox', 'git@github.com:o/livox.git')
+        self.gh = {'repos/o/livox/pulls/9': {'title': 'For Orion', 'body': '', 'head': {'ref': 'x'}}}
+        self.start('--task', 'o/livox#9', '--kind', 'review')
+        self.assertEqual(self.opened(self.tmux[0]),
+                         (self.home / 'orion', '【orion】o/livox#9 のレビューの下書き', [str(self.home / 'albion')]))
+        self.assertLess(self.tmux[0].index('--add-dir'), self.tmux[0].index('--permission-mode'))
+        projects = json.loads((self.config / '.claude.json').read_text())['projects']
+        self.assertEqual(
+            projects,
+            {str(d.resolve()): {
+                 'hasTrustDialogAccepted': True
+             } for d in (self.home / 'orion', self.home / 'albion')})
+
+    def test_missing_ros_repository_does_not_start(self) -> None:
+        self.gh = {'repos/o/drv/git/trees/HEAD?recursive=1': {'tree': [{'path': 'src/a/package.xml'}]}}
+        with self.assertRaises(SystemExit) as raised:
+            self.start('--task', 'o/drv#3', '--kind', 'review')
+        self.assertEqual(raised.exception.code, notify.NEEDS_CLONE)
+        self.assertIn('claude-handoff-notify: needs-clone o/drv', self.out)
+        self.assertEqual(self.tmux, [])
+        self.assertFalse((self.home / 'work').exists())
+        self.assertEqual(self.sent[0][:2], ('【o/drv#3】ws に clone が要る', 'https://github.com/o/drv/pull/3'))
+
+    def test_needs_clone_message_hides_a_private_repository(self) -> None:
+        self.gh = {'repos/o/drv/git/trees/HEAD?recursive=1': {'tree': [{'path': 'package.xml'}]}}
+        with self.assertRaises(SystemExit) as raised:
+            self.start('--task', 'o/drv#3', '--kind', 'fix', private=True)
+        self.assertEqual(raised.exception.code, notify.NEEDS_CLONE)
+        self.assertEqual(self.sent[0][:2], ('【非公開】ws に clone が要る', 'https://github.com/notifications'))
+        self.assertNotIn('drv', self.sent[0][2])
+        with self.assertRaises(SystemExit):
+            self.start('--dry-run', '--task', 'o/drv#3', '--kind', 'fix')
+        self.assertEqual(self.sent, [])
+
+    def test_unknown_does_not_start_nor_send(self) -> None:
+        self.gh = {}
+        with self.assertRaises(SystemExit) as raised:
+            self.start('--task', 'o/drv#3', '--kind', 'review')
+        self.assertEqual(raised.exception.code, notify.UNKNOWN)
+        self.assertIn('claude-handoff-notify: unknown o/drv', self.out)
+        self.assertEqual((self.tmux, self.sent, self.cloned), ([], [], []))
+
+    def test_other_owner_without_a_clone_does_not_start(self) -> None:
+        self.gh = {'repos/stranger/tool/git/trees/HEAD?recursive=1': {'tree': [{'path': 'README.md'}]}}
+        with self.assertRaises(SystemExit) as raised:
+            self.start('--task', 'stranger/tool#1', '--kind', 'fix')
+        self.assertEqual(raised.exception.code, notify.NEEDS_CLONE)
+        self.assertIn('needs-clone stranger/tool', self.out)
+        self.assertEqual(self.sent[0][:2],
+                         ('【stranger/tool#1】clone が無い（許可外の owner）', 'https://github.com/stranger/tool/issues/1'))
+        self.assertEqual((self.tmux, self.cloned), ([], []))
+        self.assertEqual(json.loads((self.config / '.claude.json').read_text()), {})
+        # A clone the user put in ~/work opens, and is trusted.
+        git_clone(self.home / 'work' / 'tool', 'git@github.com:stranger/tool.git')
+        self.start('--task', 'stranger/tool#1', '--kind', 'review')
+        self.assertEqual(self.opened(self.tmux[0])[0], self.home / 'work' / 'tool')
+        self.assertIn(str(self.home / 'work' / 'tool'),
+                      json.loads((self.config / '.claude.json').read_text())['projects'])
+
+    def test_failed_message_keeps_the_exit_code(self) -> None:
+        self.keep_notify = True
+        self.gh = {'repos/o/drv/git/trees/HEAD?recursive=1': {'tree': [{'path': 'package.xml'}]}}
+        with mock.patch.object(notify.urllib.request, 'urlopen', side_effect=TimeoutError('slow')):
+            with self.assertRaises(SystemExit) as raised:
+                self.start('--task', 'o/drv#3', '--kind', 'review')
+        self.assertEqual(raised.exception.code, notify.NEEDS_CLONE)
+        self.assertIn('slow', (self.home / 'notify.log').read_text())
+
+    def test_trust_failure_does_not_start(self) -> None:
+        git_clone(self.home / 'albion' / 'src' / 'albion', 'git@github.com:sbgisen/albion.git')
+        self.gh = {}
+        self.config = self.home / '.claude'
+        self.config.mkdir()
+        (self.config / '.claude.json').write_text('not json')
+        with self.assertRaises(SystemExit) as raised:
+            self.start('--task', 'sbgisen/albion#1', '--kind', 'review')
+        self.assertIn('trusted', str(raised.exception.code))
+        self.assertEqual(self.tmux, [])
+        self.assertIn('信頼の設定に失敗', self.sent[0][0])
+
+    def test_missing_other_repository_is_cloned_to_work(self) -> None:
+        self.gh = {'repos/o/tool/git/trees/HEAD?recursive=1': {'tree': [{'path': 'README.md'}]}}
+        self.start('--task', 'o/tool#4', '--kind', 'fix')
+        self.assertEqual(self.cloned, [('o/tool', self.home / 'work' / f'.tool.cloning-{os.getpid()}')])
+        name = '【work/tool】o/tool#4 の修正の下書き'
+        self.assertEqual(self.opened(self.tmux[0]), (self.home / 'work' / 'tool', name, []))
+        self.start('--task', 'o/tool#5', '--kind', 'review')
+        self.assertEqual(self.cloned, [])
+        self.assertEqual(self.opened(self.tmux[0])[0], self.home / 'work' / 'tool')
+        self.assertIn('--model', self.tmux[0])
+        self.assertEqual(self.tmux[0][self.tmux[0].index('--model') + 1], 'opus')
+
+    def test_memo_opens_its_paths_named_like_the_title_hook(self) -> None:
+        (self.home / 'pochi' / 'src' / 'pochi').mkdir(parents=True)
+        memo = self.memo('m.md', '---\nproject: pochi\ntitle: EKF\npaths:\n  - pochi/src/pochi\n---\n')
+        self.gh = {}
+        self.start(str(memo))
+        self.assertEqual(self.opened(self.tmux[0]), (self.home / 'pochi', '【pochi】EKF', []))
+        self.assertEqual(self.sent[0][0], '【pochi】EKF')
+
+    def test_work_folder_of_another_repository_does_not_start(self) -> None:
+        git_clone(self.home / 'work' / 'tool', 'git@github.com:someone/tool.git')
+        self.gh = {'repos/o/tool/git/trees/HEAD?recursive=1': {'tree': []}}
+        with self.assertRaises(SystemExit) as raised:
+            self.start('--task', 'o/tool#4', '--kind', 'fix')
+        self.assertIn('another repository', str(raised.exception.code))
+        self.assertEqual(self.tmux, [])
 
     def test_private_title(self) -> None:
         self.patch(notify, '_private', {'sbgisen-confidential/x': True, 'o/r': False})
