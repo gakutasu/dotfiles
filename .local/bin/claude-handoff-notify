@@ -33,7 +33,9 @@ GITHUB_REF = re.compile(r'https://github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/
 PROMPT = ('引き継ぎメモ {memo} を読み、そこにある下書きへの作業を始めて。'
           '下書きの要点（何の下書きか、中身、決めること）を短く示し、'
           '承認するか直すかを AskUserQuestion で聞いて。'
-          '投稿や push など外へ出る操作は、承認の後だけ行う。')
+          '投稿や push など外へ出る操作は、承認の後だけ行う。'
+          'このセッションは、ユーザーが最初に答えるまで離席モード（BASH_GUARD_NIGHT=until-user）で動く。'
+          'ユーザーが答えたら、ほかのコマンドより先に `: bash_guard away-off` を単独で実行して切る。')
 
 
 def frontmatter(path: pathlib.Path) -> dict:
@@ -148,12 +150,16 @@ def main() -> None:
     name = f"【{label}】{meta.get('title') or memo.stem}"
     tmux_name = re.sub(r'[^\w-]', '_', memo.stem)
     if tmux_alive(tmux_name):
-        sys.exit(f'claude-handoff-notify: a session for {memo.name} is already running '
-                 f'(tmux -L handoff attach -t {tmux_name})')
+        # The draft changed since that session read it.
+        subprocess.run(TMUX + ['kill-session', '-t', f'={tmux_name}'], capture_output=True)
+        for f in STATE.glob('*.json'):
+            if json.loads(f.read_text()).get('tmux') == tmux_name:
+                f.unlink()
     if not args.dry_run and not TOPIC_FILE.exists():
         sys.exit(f'claude-handoff-notify: put the ntfy topic in {TOPIC_FILE}')
 
-    env = [f'{k}={os.environ[k]}' for k in KEEP_ENV if k in os.environ] + ['TERM=xterm-256color']
+    env = [f'{k}={os.environ[k]}' for k in KEEP_ENV if k in os.environ
+          ] + ['TERM=xterm-256color', 'BASH_GUARD_NIGHT=until-user']
     cmd = [
         'env', '-i', *env,
         shutil.which('claude') or 'claude', '--remote-control', name, '--name', name, '--model', 'opus',
