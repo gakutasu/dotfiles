@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
 // @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      11
+// @version      12
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
@@ -66,6 +66,11 @@
     .chb-reason { flex:none; width:10em; min-width:10em; text-align:right; justify-content:flex-end; }
     .chb-muted { --chb-fg:var(--fgColor-muted,#59636e); --chb-bg:transparent;
       --chb-border:var(--borderColor-muted,#d1d9e0b3); border-style:dashed; opacity:.75; }
+    .chb-group { display:inline-flex; align-items:center; gap:4px; vertical-align:middle; }
+    .chb-group .chb { margin-left:0; }
+    .chb-run { display:inline-flex; align-items:center; justify-content:center; width:24px; height:24px;
+      border-radius:6px; color:var(--fgColor-accent,#0969da); cursor:pointer; transition:background .12s, color .12s; }
+    .chb-run:hover { background:var(--bgColor-accent-muted,#ddf4ff); color:var(--fgColor-accent,#0969da); }
     .chb-card { position:absolute; z-index:1000; display:grid; grid-template-columns:auto 1fr; gap:4px 12px;
       margin:0; padding:8px 12px; max-width:420px; border:1px solid var(--borderColor-default,#d1d9e0);
       border-radius:6px; background:var(--overlay-bgColor,var(--bgColor-default,#fff));
@@ -92,10 +97,10 @@
   };
 
   let card;
-  const showCard = (el, s) => {
+  const showCard = (el, s, withAction, onlyAction) => {
     card?.remove();
-    const [, does] = action(s);
-    const rows = [
+    const does = s.action || (withAction && action(s)[1]);
+    const rows = onlyAction ? [['押すと', does]] : [
       ['状態', (LABELS[s.state] || [s.state])[0]],
       ['理由', s.reason],
       ['下書き', s.draft],
@@ -120,23 +125,42 @@
     card.style.top = `${r.bottom + 6 + window.scrollY}px`;
   };
 
+  const PLAY = 'M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Zm4.879-2.773 4.264 2.559a.25.25 0 0 1 0 .428l-4.264 2.559A.25.25 0 0 1 6 10.559V5.442a.25.25 0 0 1 .379-.215Z';
+
+  const go = (el, url) => {
+    el.href = url;
+    el.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      window.open(url, '_blank');
+    });
+  };
+
+  // A label, plus a run button when Claude can be asked to draft it.
   const badge = (s) => {
     const [text, tone] = LABELS[s.state] || [s.state, 'neutral'];
-    const [url] = action(s);
-    const el = document.createElement(url ? 'a' : 'span');
-    el.className = `chb chb-${tone} claude-handoff-btn`;
+    const [url, does] = action(s);
+    const run = !s.url && !s.start && url;
+    const group = document.createElement('span');
+    group.className = 'chb-group claude-handoff-btn';
+    const el = document.createElement(url && !run ? 'a' : 'span');
+    el.className = `chb chb-${tone}`;
     el.textContent = text;
-    el.addEventListener('mouseenter', () => showCard(el, s));
+    el.addEventListener('mouseenter', () => showCard(el, s, !run));
     el.addEventListener('mouseleave', () => card?.remove());
-    if (url) {
-      el.href = url;
-      el.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        window.open(url, '_blank');
-      });
+    if (url && !run) go(el, url);
+    group.appendChild(el);
+    if (run) {
+      const b = document.createElement('a');
+      b.className = 'chb-run';
+      b.setAttribute('aria-label', does);
+      b.innerHTML = `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="${PLAY}"></path></svg>`;
+      b.addEventListener('mouseenter', () => showCard(b, { state: s.state, action: does }, true, true));
+      b.addEventListener('mouseleave', () => card?.remove());
+      go(b, url);
+      group.appendChild(b);
     }
-    return el;
+    return group;
   };
 
   // The "owner/repo #123" line of a notification row.
