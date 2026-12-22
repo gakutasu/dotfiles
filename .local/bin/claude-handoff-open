@@ -286,7 +286,14 @@ def status(wanted: list[str] = ()) -> dict:
             skipped.setdefault(target.lower(), entry)
 
     asked = [t.lower() for t in wanted if TARGET.fullmatch(t)]
-    for target, entry in github_status([t for t in asked if t not in targets]).items():
+    from_github = github_status(asked)
+    # A merged or closed one is done, whatever drafts are still lying around.
+    for target, entry in from_github.items():
+        if entry['state'] == 'done':
+            targets[target] = entry
+    for target, entry in from_github.items():
+        if target in targets:
+            continue
         if entry['state'] == 'todo' and target in skipped:
             entry = {**entry, **skipped[target]}
         put(target, **entry)
