@@ -79,6 +79,28 @@ class ParseClaudeTest(unittest.TestCase):
         self.assertIsNone(usage.parse_claude('{"type": "result"}\n'))
         self.assertIsNone(usage.parse_claude(""))
 
+    def test_text_when_limits_are_null(self):
+        text = ("You are currently using your subscription\n\n"
+                "Current session: 2% used · 22m of 5h · resets Dec 23, 1am (Asia/Tokyo)\n"
+                "Current week (all models): 85% used · day 6 of 7 · resets Dec 24, 10am (Asia/Tokyo)\n"
+                "Current week (Fable): 96.5% used · resets Dec 24, 10:30pm (Asia/Tokyo)\n")
+        stream = "\n".join([
+            json.dumps({"type": "assistant", "usage_report": {"rate_limits": {"limits": None}}}),
+            json.dumps({"type": "result", "result": text})])
+        now = 1797938000  # 2026-12-22 20:13 JST
+        c = usage.parse_claude(stream, now)
+        self.assertEqual(c["session"], {"percent": 2, "resets_at": 1797955200})
+        self.assertEqual(c["weekly_all"], {"percent": 85, "resets_at": 1798074000})
+        self.assertEqual(c["scoped"], {"Fable": {"percent": 96.5, "resets_at": 1798074000 + 45000}})
+
+    def test_text_reset_rolls_into_next_year(self):
+        now = 1798686000  # 2026-12-31 12:00 JST
+        self.assertEqual(usage.text_reset("Jan 2", "9", None, "am", "Asia/Tokyo", now), 1798848000)
+
+    def test_text_without_limits(self):
+        stream = json.dumps({"type": "result", "result": "What's contributing to your usage?"})
+        self.assertIsNone(usage.parse_claude(stream))
+
 
 class CodexTest(unittest.TestCase):
     def test_last_value_wins(self):

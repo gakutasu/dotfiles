@@ -15,9 +15,11 @@ import glob
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
+import zoneinfo
 
 CACHE = os.path.expanduser("~/.cache/claude-statusline/usage.json")
 CODEX_SESSIONS = os.path.expanduser("~/.codex/sessions")
@@ -86,13 +88,59 @@ def window(percent, resets_at):
     return {"percent": percent, "resets_at": epoch(resets_at)}
 
 
-def parse_claude(text):
+TEXT_LIMIT = re.compile(r"^Current (session|week \((.+?)\)): (\d+(?:\.\d+)?)% used"
+                        r"(?:.*?· resets (\w{3} \d{1,2}), (\d{1,2})(?::(\d{2}))?(am|pm) \(([\w/+-]+)\))?")
+
+
+def text_reset(day, hour, minute, ampm, tz, now):
+    """Epoch of 'Dec 24', 10, None, 'am', 'Asia/Tokyo': the next such time from about now."""
+    try:
+        zone = zoneinfo.ZoneInfo(tz)
+        h = int(hour) % 12 + (12 if ampm == "pm" else 0)
+        year = datetime.datetime.fromtimestamp(now, zone).year
+        for y in (year, year + 1):
+            t = datetime.datetime.strptime(f"{day} {y}", "%b %d %Y").replace(
+                hour=h, minute=int(minute or 0), tzinfo=zone).timestamp()
+            if t > now - 86400:
+                return int(t)
+    except (ValueError, zoneinfo.ZoneInfoNotFoundError):
+        pass
+    return None
+
+
+def parse_claude_text(text, now=None):
+    """Fallback for when the report has no rate_limits: the lines `/usage` prints."""
+    now = time.time() if now is None else now
+    result, found = {"session": None, "weekly_all": None, "scoped": {}}, False
+    for line in text.splitlines():
+        m = TEXT_LIMIT.match(line.strip())
+        if not m:
+            continue
+        found = True
+        pct = float(m.group(3))
+        w = {"percent": int(pct) if pct.is_integer() else pct,
+             "resets_at": text_reset(*m.group(4, 5, 6, 7, 8), now) if m.group(4) else None}
+        scope = m.group(2)
+        if scope is None:
+            result["session"] = w
+        elif scope == "all models":
+            result["weekly_all"] = w
+        else:
+            result["scoped"][scope] = w
+    return result if found else None
+
+
+def parse_claude(text, now=None):
     """Parse the stream-json output of `claude -p /usage`."""
+    printed = []
     for line in text.splitlines():
         try:
-            limits = find_rate_limits(json.loads(line))
+            event = json.loads(line)
         except ValueError:
             continue
+        if isinstance(event, dict) and isinstance(event.get("result"), str):
+            printed.append(event["result"])
+        limits = find_rate_limits(event)
         if limits is None:
             continue
         result = {"session": None, "weekly_all": None, "scoped": {}}
@@ -112,7 +160,8 @@ def parse_claude(text):
                 if name:
                     result["scoped"][str(name)] = w
         return result
-    return None
+    # The report sometimes comes with "limits": null while the printed text has the numbers.
+    return parse_claude_text("\n".join(printed), now)
 
 
 def parse_codex_lines(lines):
