@@ -1,4 +1,6 @@
+import base64
 import contextlib
+import hashlib
 import http.client
 import importlib.machinery
 import importlib.util
@@ -28,6 +30,53 @@ def load(name: str) -> types.ModuleType:
 
 notify = load('claude-handoff-notify')
 daemon = load('claude-handoff-open')
+link = daemon.link
+
+
+class FakeGitHub:
+    """The git refs and blobs of the repository the PCs share."""
+
+    def __init__(self) -> None:
+        self.refs, self.blobs, self.down = {}, {}, False
+
+    def __call__(self, method: str, path: str, body: dict | None = None) -> tuple[bool, object]:
+        if self.down:
+            raise link.UnreachableError('down')
+        path = path.removeprefix(f'repos/{link.REPO}').removeprefix('/git/')
+        if path == 'blobs':
+            sha = hashlib.sha256(body['content'].encode()).hexdigest()
+            self.blobs[sha] = body['content']
+            return True, {'sha': sha}
+        if path.startswith('blobs/'):
+            return True, {'content': base64.b64encode(self.blobs[path[6:]].encode()).decode()}
+        if path.startswith('matching-refs/'):
+            prefix = 'refs/' + path.removeprefix('matching-refs/')
+            return True, [{'ref': r, 'object': {'sha': s}} for r, s in self.refs.items() if r.startswith(prefix)]
+        if path == 'refs':
+            if body['ref'] in self.refs:
+                return False, {'message': 'Reference already exists'}
+            self.refs[body['ref']] = body['sha']
+            return True, {}
+        if path == 'graphql':
+            update = body['variables']['i']['refUpdates'][0]
+            if self.refs.get(update['name']) != update['beforeOid']:
+                return False, {}
+            self.refs[update['name']] = update['afterOid']
+            return True, {}
+        if path == '':
+            return True, {'node_id': 'R'}
+        if path not in self.refs:
+            return False, {'message': 'Reference does not exist'}
+        if method == 'DELETE':
+            del self.refs[path]
+        else:
+            self.refs[path] = body['sha']
+        return True, {}
+
+
+# The tests act as the development PC and never reach the real repository.
+link.HOST = link.DEV
+link.gh = FakeGitHub()
 
 
 def pr(state: str = 'OPEN',
@@ -1265,6 +1314,26 @@ class NotifyMain(TempHome):
         name = cmd[cmd.index('--name') + 1]
         return cwd, name, [cmd[i + 1] for i, a in enumerate(cmd) if a == '--add-dir']
 
+    def test_target_of_another_pc_does_not_start(self) -> None:
+        self.gh = {}
+        self.patch(notify.link, 'gh', FakeGitHub())
+        with mock.patch.object(link, 'HOST', 'laptop'):
+            link.claim('o/r#1')
+        with self.assertRaises(SystemExit) as e:
+            self.start('--task', 'o/r#1', '--kind', 'review')
+        self.assertEqual(e.exception.code, notify.CLAIMED)
+        self.assertIn('claimed o/r#1 laptop', self.out)
+        self.assertEqual((self.tmux, self.sent), ([], []))
+
+    def test_without_an_answer_from_github_it_does_not_start(self) -> None:
+        self.gh = {}
+        github = FakeGitHub()
+        github.down = True
+        self.patch(notify.link, 'gh', github)
+        with self.assertRaises(SystemExit) as e:
+            self.start('--task', 'o/r#1', '--kind', 'review')
+        self.assertEqual((e.exception.code, self.tmux), (notify.UNKNOWN, []))
+
     def test_every_kind_opens_the_workspace_named_like_the_title_hook(self) -> None:
         git_clone(self.home / 'albion' / 'src' / 'albion', 'git@github.com:sbgisen/albion.git')
         self.gh = {}
@@ -1833,6 +1902,205 @@ class Reask(TempHome):
             self.assertEqual((out.returncode, out.stderr), (0, ''))
 
 
+class Claims(TempHome):
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.github = FakeGitHub()
+        self.patch(link, 'gh', self.github)
+        self.patch(link, 'blobs', {})
+
+    def host(self, name: str) -> None:
+        self.patch(link, 'HOST', name)
+
+    def test_only_the_first_pc_gets_a_target(self) -> None:
+        self.assertIsNone(link.claim('O/r#1'))
+        self.assertIsNone(link.claim('o/r#1'))
+        self.host('laptop')
+        self.assertEqual(link.claim('o/r#1'), 'main')
+        link.release('o/r#1')
+        self.assertEqual(link.claim('o/r#1'), 'main')
+        self.assertIsNone(link.claim('o/r#2'))
+
+    def test_claim_of_a_pc_gone_for_long_is_taken_over(self) -> None:
+        old = time.time() - 2 * link.CLAIM_MAX
+        name = link.claim_name('o/r#1')
+        link.create(name, {'target': 'o/r#1', 'host': 'laptop', 'at': old})
+        link.put('state/laptop', {'host': 'laptop', 'at': time.time()})
+        self.assertEqual(link.claim('o/r#1'), 'laptop')
+        link.put('state/laptop', {'host': 'laptop', 'at': old})
+        self.assertIsNone(link.claim('o/r#1'))
+        self.assertEqual(link.snapshot()[name]['host'], 'main')
+
+    def test_takeover_is_lost_when_another_was_faster(self) -> None:
+        name = link.claim_name('o/r#1')
+        link.create(name, {'target': 'o/r#1', 'host': 'laptop', 'at': 0})
+        old = link.refs()[name]
+        link.put(name, {'target': 'o/r#1', 'host': 'third', 'at': time.time()})
+        self.assertFalse(link.swap(name, old, {'host': 'main'}))
+        self.assertEqual(link.snapshot()[name]['host'], 'third')
+
+    def test_no_answer_is_not_a_claim(self) -> None:
+        self.github.down = True
+        with self.assertRaises(link.UnreachableError):
+            link.claim('o/r#1')
+
+
+class TwoPcs(TempHome):
+    """The daemons of the development PC and of a laptop, taking turns in this process."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.github = FakeGitHub()
+        self.patch(link, 'gh', self.github)
+        self.patch(link, 'blobs', {})
+        self.patch(daemon, 'patrol_blocked', lambda: None)
+        self.patch(daemon, 'clone_state', lambda target, marked=False: self.clones[link.HOST].get(target))
+        self.patch(daemon, 'github_status', lambda wanted: {t: dict(self.todo) for t in wanted})
+        self.patch(daemon, 'spawn_session', lambda target, *a: self.spawned.append((link.HOST, target)))
+        self.patch(daemon, 'live_here', lambda: self.live[link.HOST])
+        self.patch(daemon.notify_mod, 'MEMOS', self.home / 'memos')
+        self.todo = {'state': 'todo', 'kind': 'pr', 'reason': 'レビュー依頼'}
+        self.spawned = []
+        self.live = {'main': {}, 'laptop': {}, 'third': {}}
+        self.clones = {'main': {}, 'laptop': {}, 'third': {}}
+        self.syncs = {
+            h: {
+                'shared': {},
+                'view': (0, []),
+                'asked': {},
+                'results': {},
+                'sent': (0, None),
+                'error': None
+            } for h in self.live
+        }
+
+    @contextlib.contextmanager
+    def on(self, host: str) -> None:
+        with mock.patch.object(link, 'HOST', host), \
+                mock.patch.object(daemon, 'sync', self.syncs[host]), \
+                mock.patch.object(daemon, 'PATROL', self.home / f'patrol-{host}'), \
+                mock.patch.object(daemon, 'REQUESTED', self.home / f'requested-{host}'), \
+                mock.patch.object(daemon, 'STATE', self.home / f'state-{host}'):
+            (self.home / f'patrol-{host}').mkdir(exist_ok=True)
+            yield
+
+    def rounds(self, *hosts: str) -> None:
+        for host in hosts:
+            with self.on(host):
+                daemon.sync_once()
+
+    def label(self, host: str, target: str = 'o/r#1') -> dict:
+        with self.on(host):
+            daemon.view([target])
+            return daemon.status([target])['targets'].get(target) or {}
+
+    def test_work_on_one_pc_shows_on_the_other_and_is_not_started_there(self) -> None:
+        for here, there, name in (('main', 'laptop', '開発 PC'), ('laptop', 'main', 'laptop')):
+            with self.subTest(here=here):
+                self.live[here] = {'o/r#1': {'state': 'working', 'session': 'n', 'url': 'u'}}
+                self.rounds(here, there)
+                entry = self.label(there)
+                self.assertEqual((entry['state'], entry['pc'], entry['url']), ('working', name, 'u'))
+                self.assertNotIn('request', entry)
+                with self.on(there):
+                    self.assertEqual(daemon.draft('o/r#1')[0], 409)
+                    self.assertEqual(link.claim('o/r#1'), here)
+                self.live[here] = {}
+                # The claim outlives the session only for the grace period.
+                with mock.patch.object(daemon, 'CLAIM_GRACE', 0), mock.patch.object(daemon, 'SYNC_IDLE', 0):
+                    self.rounds(here, there)
+                self.assertTrue(self.label(there)['request'])
+        self.assertEqual(self.spawned, [])
+
+    def test_open_session_elsewhere_keeps_the_label_but_offers_no_run(self) -> None:
+        self.live['main'] = {'o/r#1': {'state': 'idle', 'session': 'n', 'url': 'u'}}
+        self.rounds('main', 'laptop')
+        entry = self.label('laptop')
+        self.assertEqual((entry['state'], entry['pc']), ('todo', '開発 PC'))
+        self.assertNotIn('request', entry)
+
+    def test_run_here(self) -> None:
+        self.rounds('main', 'laptop')
+        with self.on('laptop'):
+            self.assertEqual(daemon.draft('o/r#1')[0], 200)
+        self.assertEqual(self.spawned, [('laptop', 'o/r#1')])
+
+    def test_run_on_the_development_pc_from_any_other(self) -> None:
+        for host in ('laptop', 'third'):
+            self.spawned.clear()
+            with self.on(host):
+                self.assertEqual(daemon.ask_dev('o/r#1', 'draft')[0], 200)
+                daemon.ask_dev('o/r#1', 'draft')
+            self.assertEqual(self.label(host)['state'], 'asked')
+            self.rounds('laptop', 'main', 'main')
+            self.assertEqual(self.spawned, [('main', 'o/r#1')])
+            self.rounds(host)
+            self.assertEqual(self.label(host)['state'], 'todo')
+            self.assertFalse([r for r in self.github.refs if '/req/' in r])
+
+    def test_refused_request_tells_why(self) -> None:
+        with self.on('laptop'):
+            daemon.ask_dev('o/r#1', 'start')
+        self.rounds('main', 'laptop')
+        self.assertEqual(self.label('laptop')['answer'], '下書きがありません。')
+        self.assertEqual(self.spawned, [])
+
+    def test_old_request_is_not_started(self) -> None:
+        request = {'id': 'x', 'target': 'o/r#1', 'action': 'draft', 'host': 'laptop', 'at': 0}
+        link.create('req/x', request)
+        self.rounds('main')
+        self.assertEqual(self.spawned, [])
+
+    def test_bad_requests(self) -> None:
+        for target, action in (('o/r', 'draft'), ('o/r#1; x', 'draft'), ('o/r#1', 'open')):
+            with self.on('laptop'):
+                self.assertEqual(daemon.ask_dev(target, action)[0], 404)
+            link.create('req/x', {'id': 'x', 'target': target, 'action': action, 'at': time.time()})
+            self.rounds('main')
+        self.assertEqual(self.spawned, [])
+
+    def test_clones_decide_where_it_can_run(self) -> None:
+        for main, laptop, state, runs in ((None, 'needs-clone', 'todo', True), ('needs-clone', None, 'needs_clone',
+                                                                                True), ('needs-clone', 'needs-clone',
+                                                                                        'needs_clone', False)):
+            self.clones = {'main': {'o/r#1': main}, 'laptop': {'o/r#1': laptop}}
+            self.label('laptop')
+            self.syncs['laptop']['sent'] = self.syncs['main']['sent'] = (0, None)
+            self.rounds('laptop', 'main', 'laptop')
+            entry = self.label('laptop')
+            self.assertEqual((entry['state'], entry.get('request', False)), (state, runs))
+            if runs:
+                self.assertEqual((bool(entry['dev']), bool(entry['here'])), (bool(main), bool(laptop)))
+            with self.on('laptop'):
+                self.assertEqual(daemon.draft('o/r#1')[0], 409 if laptop else 200)
+
+    def test_patrol_state_comes_from_the_development_pc(self) -> None:
+        with self.on('main'):
+            (daemon.PATROL / 'pending.json').write_text(json.dumps({'o/r#2': {'id': 7, 'snapshot': ['x']}}))
+            (daemon.PATROL / 'seen.json').write_text(json.dumps({'notif:5': {'reason': 'bot', 'updated_at': 'y'}}))
+        self.rounds('main', 'laptop')
+        self.assertEqual(self.label('laptop', 'o/r#2')['state'], 'draft')
+        with self.on('laptop'):
+            self.assertEqual(daemon.status([])['notifs']['5']['state'], 'skip')
+
+    def test_state_is_sent_only_when_it_changes(self) -> None:
+        self.rounds('main')
+        sent = self.syncs['main']['sent']
+        self.rounds('main')
+        self.assertEqual(self.syncs['main']['sent'], sent)
+
+    def test_unreachable_github_keeps_what_was_known(self) -> None:
+        self.live['main'] = {'o/r#1': {'state': 'working'}}
+        self.rounds('main', 'laptop')
+        self.github.down = True
+        with self.assertRaises(link.UnreachableError):
+            self.rounds('laptop')
+        self.assertEqual(self.label('laptop')['state'], 'working')
+        with self.on('laptop'):
+            self.assertEqual(daemon.ask_dev('o/r#2', 'draft')[0], 502)
+
+
 class Server(unittest.TestCase):
 
     def setUp(self) -> None:
@@ -1863,8 +2131,16 @@ class Server(unittest.TestCase):
         self.assertEqual(code, 404)
         self.assertNotIn('script', body)
 
+    def test_userscript_has_its_body_and_a_growing_version(self) -> None:
+        code, _, body = self.request('GET', '/claude-handoff-open.user.js', {'Host': f'127.0.0.1:{self.port}'})
+        self.assertEqual(code, 200)
+        self.assertRegex(body, r'// @version +26\.\d+\n')
+        self.assertNotIn('file://', body)
+        self.assertIn('GM_xmlhttpRequest({', body)
+
     def test_refusals(self) -> None:
         headers = {'Host': f'127.0.0.1:{self.port}'}
+        self.assertEqual(self.request('POST', '/ask?github=o/r%231&action=draft', headers)[0], 403)
         self.assertEqual(self.request('POST', '/start?github=o/r%231', headers)[0], 403)
         self.assertEqual(self.request('GET', '/start?github=o/r%231', {**headers, 'X-Claude-Handoff': '1'})[0], 405)
         self.assertEqual(self.request('GET', '/status', {'Host': 'rebind.example'})[0], 403)

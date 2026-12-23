@@ -29,6 +29,8 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 ├── lib/common.sh                   # 共通関数(ログ、バックアップ付き link、apt 導入 / 更新、GitHub リリースの版取得、.deb 導入、snap 削除、PATH)
 ├── lib/codex_sync.py               # Claude Code の設定を Codex に同期(codex.sh から実行)
 ├── lib/claude_migrate.py           # フォルダ別だった Claude Code の履歴とメモリを共通フォルダへ移行(claude.sh から実行)
+├── lib/handoff_link.py             # 「作業中」の共有(claude-handoff-open と claude-handoff-notify が使う。置き場は ai-memory の refs/handoff/)
+├── lib/tampermonkey.py             # userscript を自動で取り込ませる Chrome ポリシーを作る(claude-handoff.sh から実行)
 ├── lib/memsync/                    # メモリと引き継ぎメモをマシン間、Claude Code と Codex の間で同期(.claude/hooks/memory_sync.py から実行)
 ├── tests/memsync/                  # lib/memsync のテスト(unittest)
 ├── modules/                        # 実行順に記載。すべて再実行可
@@ -50,7 +52,7 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 │   ├── systemd.sh                  # systemd ユーザーユニット(sshfs 自動マウント、Claude 設定リンク復元、vscode-pets パッチ)
 │   ├── nodejs.sh                   # Node.js LTS(NodeSource apt、sudo)
 │   ├── claude.sh                   # Claude Code CLI、設定リンク、メモリのリポジトリの clone、履歴とメモリの移行、プラグイン導入
-│   ├── claude-handoff.sh           # 下書きの通知(ntfy)と GitHub 通知の札: 常駐の起動、ntfy のトピック、tmux、Tampermonkey
+│   ├── claude-handoff.sh           # 下書きの通知(ntfy)と GitHub 通知の札: 常駐の起動、ntfy のトピック、tmux、Tampermonkey と userscript の登録、PC 間の「作業中」の共有
 │   ├── codex.sh                    # Codex CLI、Claude Code 設定の同期
 │   └── solidcraft.sh               # SolidCraft(公式 AppImage を ~/.local/bin に配置、設定プロファイルの配布、デザインフォルダとエージェント接続の設定、アプリ内チャットのアダプタ、Claude Code と Codex に MCP 登録)
 ├── .bashrc
