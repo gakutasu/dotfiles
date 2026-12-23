@@ -84,9 +84,11 @@ description: 開発 PC に常駐するパトロールのセッションの手順
    - その対象で、作業が 2 回失敗している（`seen.json`）。タスクボードに「パトロールが下書きを作れなかった」と理由を書き、以後は起動しない
    - 順番: タスクボードにタスクがあれば、優先度が高いもの。無いか同じなら、依頼が新しいもの
    - 起動: Bash の `run_in_background: true` で `claude-handoff-notify --task <owner>/<repo>#<番号> --kind <kind>`。依頼文は足さない（スクリプトが「この PR のレビューをお願いします」に当たる文と、`draft-session.md` の節の名前を渡す）。モデル（Opus、effort high）、作業フォルダ（`fix` は issue ごとに専用の ws `~/work/auto/<repo>-<番号>` を作る。ほかは、origin が対象のリポの clone のある ws、無ければ `~/work/<repo>`。どこにも無く、owner が gakutasu、sbgisen、sbgisen-confidential で ROS でないリポは、`~/work` に clone する）、同じ対象の重複はスクリプトが決める。開発 PC にセッションを立てて最初の質問まで進め、ユーザーのスマホに ntfy で知らせる（質問が出るまで数分から 1 時間）
-6. **終わった作業を反映する**: `claude-handoff-notify` が終わった知らせを受けたら、終了コードを見る。0、3、4 以外は、`seen.json` のその対象の回数を 1 増やす。下書きとタスクボードの更新は、裏のセッションが行う
+6. **終わった作業を反映する**: `claude-handoff-notify` が終わった知らせを受けたら、終了コードを見る。0、3、4、5 以外は、`seen.json` のその対象の回数を 1 増やす。下書きとタスクボードの更新は、裏のセッションが行う
    - 3（出力に `needs-clone <owner>/<repo>`）: どこにも clone が無い ROS のリポか、clone が無い許可外の owner のリポ（出力に `(owner not allowed)`）。セッションは起動していない。スクリプトがスマホに「ws に clone が要る」か「clone が無い（許可外の owner）」と知らせている。失敗に数えない。タスクボードに、タイトル「<repo> を ws に clone する（どの ws か決める）」（許可外の owner は「<repo> を clone するか決める」）のタスクを足す（`links` に対象の URL、`next` に「`~/<ws>/src` に clone する。済んだら done にする（パトロールが頼み直す）」。同じリポのタスクがあれば足さない）。`seen.json` のその対象に `"needs_clone": true` を付け、以後は頼まない。そのタスクが `done` になったら、印を消して仕分け直す
    - 4（出力に `unknown <owner>/<repo>`）: ROS のリポか、GitHub から分からなかった（API の失敗など）。セッションは起動しておらず、知らせも送っていない。失敗に数えず、`needs_clone` の印も付けない。次の見回りでまた頼む
+     - 出力が `unknown <owner>/<repo>#<番号>` の時は、ほかの PC が作業中かを GitHub で確かめられなかった。扱いは同じ
+   - 5（出力に `claimed <owner>/<repo>#<番号> <ホスト名>`）: ほかの PC がその対象で作業中。セッションは起動していない。失敗に数えない。`queued` を付けて残し、次の見回りでまた頼む
    - タスクボードの `meta/patrol` に生存の印を書く（無ければ `set` で作る。あれば読んで `ifVersion` を付けて `merge`）: `{"last_seen_at": "<`date -u +%Y-%m-%dT%H:%M:%SZ` の出力>", "host": "<`hostname` の出力>", "state": "idle か working か blocked", "note": "<blocked の時の理由>"}`。ほかの `meta` の文書には触らない。クラウドの routine「タスクボード同期」が、この時刻が 2 時間より古いとスマホに知らせる
 7. **記録する**: `~/.claude/patrol/log.jsonl` に 1 行足す。週次の見直しで数えるので、キーの名前を毎回そろえる
    - `{"ts": "<UTC の ISO 時刻>", "usage": {"session": 40, "weekly": 48, "fable": 92}, "new": {"notifications": 9, "review_requests": 12, "assigned": 3}, "started": {"kind": "review", "target": "<owner>/<repo>#<番号>"}, "skipped": null, "finished": null}`

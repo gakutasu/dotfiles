@@ -7,6 +7,7 @@ claude-handoff-open serves the link on a PC and moves the session to VS Code.
 
 Usage: claude-handoff-notify [--dry-run] [--label HOGE] MEMO
        claude-handoff-notify [--dry-run] --task OWNER/REPO#N --kind review|follow|reply|triage|fix
+       claude-handoff-notify --take ...        (from a PC that has been silent for long)
        claude-handoff-notify --gc
        claude-handoff-notify --watch SESSION   (run by handoff_reask.py)
 
@@ -31,6 +32,11 @@ A target keeps one session (TARGETS, with its link): the next request goes on in
 in tmux, it is resumed in tmux. Open in VS Code, busy or waiting for an answer, it is left running and
 the request is put in INBOX: handoff_reask.py hands it over once the session is idle, and has --watch
 send the message. --gc starts a request whose session ended before that.
+
+One PC at a time works on a target: before anything else this claims it on GitHub (lib/handoff_link.py).
+When another PC has it, it prints "claude-handoff-notify: claimed OWNER/REPO#N HOST" and exits with
+CLAIMED; when GitHub does not answer, "claude-handoff-notify: unknown OWNER/REPO#N" and UNKNOWN.
+claude-handoff-open gives the claim up once the session has ended.
 
 The session runs on Opus with effort high (rules/model-routing.md, 2026-12-23: no Fable).
 
@@ -62,6 +68,9 @@ import urllib.parse
 import urllib.request
 import uuid
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent / 'lib'))
+import handoff_link as link  # noqa: E402
+
 HOME = pathlib.Path.home()
 STATE = HOME / '.claude' / 'handoff' / 'sessions'
 REQUESTED = HOME / '.claude' / 'handoff' / 'requested'
@@ -76,6 +85,7 @@ LOG = HOME / '.claude' / 'handoff' / 'notify.log'
 ROS_TTL = 24 * 3600
 NEEDS_CLONE = 3
 UNKNOWN = 4
+CLAIMED = 5
 NEEDS_CLONE_TEXT = 'ws に clone が要る'
 NOT_ALLOWED_TEXT = 'clone が無い（許可外の owner）'
 # Only these owners' repositories are cloned and trusted unattended: a stranger's .claude/settings.json
@@ -1324,6 +1334,29 @@ def gc() -> None:
                 marker.unlink(missing_ok=True)
 
 
+def take(github: str, by_hand: bool) -> bool:
+    """Claim the target for this PC, or exit. Return whether this PC did not have it before."""
+    try:
+        host, new = link.claim(github, take=by_hand)
+    except link.UnreachableError as e:
+        print(f'claude-handoff-notify: unknown {github}')
+        log(f'{github}: could not claim it: {e}')
+        raise SystemExit(UNKNOWN) from e
+    if host:
+        print(f'claude-handoff-notify: claimed {github} {host}')
+        log(f'{github}: {host} works on it')
+        raise SystemExit(CLAIMED)
+    return new
+
+
+def give_up(github: str) -> None:
+    try:
+        link.release(github)
+    except link.UnreachableError as e:
+        # claude-handoff-open releases it later.
+        log(f'{github}: could not release it: {e}')
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument('memo', nargs='?')
@@ -1331,6 +1364,7 @@ def main() -> None:
     ap.add_argument('--kind', choices=[*KINDS, 'pr', 'issue'], help='what to draft (pr/issue: old names)')
     ap.add_argument('--mine', action='store_true', help='with --kind pr: the pull request is mine (reply)')
     ap.add_argument('--label', help='text inside 【】 (default: the folder the session opens in)')
+    ap.add_argument('--take', action='store_true', help='take the target over from a PC that has been silent')
     ap.add_argument('--dry-run', action='store_true', help='start the session but do not notify')
     ap.add_argument('--gc', action='store_true', help='remove sessions of finished or old memos')
     ap.add_argument('--watch', metavar='SESSION', help='notify once this session asks or stops')
@@ -1366,12 +1400,16 @@ def main() -> None:
     else:
         ap.error('MEMO or --task is required')
 
+    claimed = False
     try:
         if not args.dry_run and not TOPIC_FILE.exists():
             sys.exit(f'claude-handoff-notify: put the ntfy topic in {TOPIC_FILE}')
         claude = shutil.which('claude')
         if not claude:
             sys.exit('claude-handoff-notify: claude is not on PATH')
+        if github:
+            # A session that runs here already keeps the claim, whatever becomes of this start.
+            claimed = take(github, args.take)
         add_dirs: tuple = ()
         cwd = workdir(meta) if meta else None
         if cwd is None and github:
@@ -1400,6 +1438,7 @@ def main() -> None:
                 # A second process on the same session would split its transcript.
                 running = before
             if running:
+                claimed = False
                 hand_over(key, running, prompt, args.dry_run)
                 return
             why = trust_folders([cwd, *add_dirs], mounts)
@@ -1448,6 +1487,8 @@ def main() -> None:
             }
             write_json(record_file, saved)
             remember(key, saved)
+            # From here on the claim goes with the session.
+            claimed = False
             if github:
                 # The daemon's "starting" marker; the session record stands in for it now.
                 requested_path(github).unlink(missing_ok=True)
@@ -1465,6 +1506,8 @@ def main() -> None:
         if not args.dry_run:
             notify(name, url, NOTES[outcome])
     finally:
+        if claimed:
+            give_up(github)
         if github:
             requested_path(github).unlink(missing_ok=True)
 

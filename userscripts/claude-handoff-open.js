@@ -1,4 +1,4 @@
-// Body of claude-handoff-open.user.js, which loads it with @require.
+// Body of claude-handoff-open.user.js; the daemon serves the two as one file.
 (() => {
   const base = 'http://127.0.0.1:47613';
   const HEADERS = { 'X-Claude-Handoff': '1' };
@@ -48,6 +48,7 @@
     ready: ['下書きあり', 'success'],
     working: ['Claude が下書き中', 'attention'],
     draft: ['下書きあり', 'success'],
+    asked: ['開発 PC に依頼中', 'attention'],
     todo: ['未着手', 'severe'],
     needs_clone: ['ws に clone が要る', 'severe'],
     waiting: ['相手待ち', 'neutral'],
@@ -100,9 +101,16 @@
     .chb-card dd { margin:0; color:var(--fgColor-default,#1f2328); }
     .chb-tip { position:absolute; z-index:1000; padding:4px 8px; border-radius:6px; font-size:12px; line-height:16px;
       background:var(--tooltip-bgColor,#25292e); color:var(--tooltip-fgColor,#fff); white-space:nowrap; }
+    .chb-menu { position:absolute; z-index:1001; padding:4px; border:1px solid var(--borderColor-default,#d1d9e0);
+      border-radius:8px; background:var(--overlay-bgColor,var(--bgColor-default,#fff));
+      box-shadow:var(--shadow-floating-medium,0 8px 24px rgba(66,74,83,.2)); font-size:12px; line-height:20px; }
+    .chb-menu button { display:block; width:100%; padding:4px 12px; border:0; border-radius:6px; background:none;
+      color:var(--fgColor-default,#1f2328); font:inherit; text-align:left; white-space:nowrap; cursor:pointer; }
+    .chb-menu button:hover:enabled { background:var(--bgColor-accent-muted,#ddf4ff); }
+    .chb-menu button:disabled { color:var(--fgColor-muted,#59636e); cursor:default; opacity:.7; }
     @keyframes chb-pulse { 50% { opacity:.25; } }
   `;
-  let status = { targets: {}, notifs: {} };
+  let status = { targets: {}, notifs: {}, pc: { dev: true } };
 
   const style = () => {
     if (document.getElementById('chb-style') || !document.head) return;
@@ -112,12 +120,14 @@
     document.head.appendChild(el);
   };
 
-  // [POST path, what pressing does] of the label. The daemon answers on this PC only, so a session opens in VS Code.
+  // [POST path, what pressing does, whether it runs Claude] of the label. A session of this PC opens in VS Code.
   const opens = (s) => {
     const id = s.url?.match(/session_[A-Za-z0-9]+/)?.[0];
     const target = encodeURIComponent(s.target);
+    // Another PC has it: its session opens in the browser.
+    if (s.pc) return [null, id ? 'claude.ai で開く' : null];
     if (id) return [`/open?id=${id}`, 'VS Code で開く'];
-    if (s.start) return [`/start?github=${target}`, s.known ? '前のセッションを VS Code で開く' : 'Claude Code で開く'];
+    if (s.start) return [`/start?github=${target}`, s.known ? '前のセッションを VS Code で開く' : 'Claude Code で開く', !s.known];
     // s.known: a session that handled it before can be opened again.
     if (s.known) return [`/open?github=${target}`, '前のセッションを VS Code で開く'];
     return [null, null];
@@ -128,12 +138,40 @@
     : [null, null];
 
   let card;
-  const float = (el) => {
-    document.body.appendChild(card);
+  const float = (el, box = card) => {
+    document.body.appendChild(box);
     const r = el.getBoundingClientRect();
-    const left = Math.min(r.left, window.innerWidth - card.offsetWidth - 16);
-    card.style.left = `${Math.max(8, left) + window.scrollX}px`;
-    card.style.top = `${r.bottom + 6 + window.scrollY}px`;
+    const left = Math.min(r.left, window.innerWidth - box.offsetWidth - 16);
+    box.style.left = `${Math.max(8, left) + window.scrollX}px`;
+    box.style.top = `${r.bottom + 6 + window.scrollY}px`;
+  };
+
+  let menu;
+  const closeMenu = () => { menu?.remove(); menu = null; };
+  document.addEventListener('click', (e) => menu && !menu.contains(e.target) && closeMenu(), true);
+  document.addEventListener('keydown', (e) => e.key === 'Escape' && closeMenu());
+
+  // Ask which PC runs it: [text, why not, what to do] each.
+  const showMenu = (el, items) => {
+    closeMenu();
+    card?.remove();
+    menu = document.createElement('div');
+    menu.className = 'chb-menu';
+    for (const [text, why, act] of items) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = why ? `${text} — ${why}` : text;
+      b.disabled = Boolean(why);
+      b.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!e.isTrusted) return;
+        closeMenu();
+        act();
+      });
+      menu.appendChild(b);
+    }
+    float(el, menu);
   };
 
   const showTip = (el, text) => {
@@ -159,6 +197,10 @@
       ['セッション', s.session],
       ['パトロール', s.patrol],
       ['再開', s.resume],
+      ['開いている所', s.open],
+      ['結果', s.answer],
+      ['その PC', s.silent],
+      ['開発 PC', status.pc.stale],
       ['押すと', opens(s)[1]],
     ].filter(([, v]) => v);
     for (const [k, v] of rows) {
@@ -174,45 +216,64 @@
 
   const PLAY = 'M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Zm4.879-2.773 4.264 2.559a.25.25 0 0 1 0 .428l-4.264 2.559A.25.25 0 0 1 6 10.559V5.442a.25.25 0 0 1 .379-.215Z';
 
-  const go = (el, path) => {
+  // choose: { target, action, here, dev } when it runs Claude, so that another PC than the development PC asks where.
+  const go = (el, path, choose) => {
     let sent = false;
-    el.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
+    const send = (to) => {
       if (sent) return;
       sent = true;
       showTip(el, '送っています…');
-      post(path, (text) => {
+      post(to, (text) => {
         sent = false;
         showTip(el, text);
         setTimeout(() => card?.remove(), 4000);
         load();
       });
+    };
+    el.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      // Only a real press, not one made by a script of the page.
+      if (!e.isTrusted) return;
+      if (!choose || status.pc.dev) {
+        send(path);
+        return;
+      }
+      const ask = `/ask?github=${encodeURIComponent(choose.target)}&action=${choose.action}`;
+      showMenu(el, [
+        [`開発 PC で実行${status.pc.stale ? `（${status.pc.stale}）` : ''}`, choose.dev, () => send(ask)],
+        [`この PC で実行（${status.pc.name}）`, choose.here, () => send(path)],
+      ]);
     });
   };
 
   // A label, plus a run button when Claude can be asked to draft it.
   const badge = (s) => {
     const [text, tone] = LABELS[s.state] || [s.state, 'neutral'];
-    const [path] = opens(s);
+    const [path, , claude] = opens(s);
+    const link = s.pc && /^https:\/\/claude\.ai\/code\/session_\w+$/.test(s.url) && s.url;
     const [run, does] = runs(s);
     const group = document.createElement('span');
     group.className = 'chb-group claude-handoff-btn';
-    const el = document.createElement(path ? 'a' : 'span');
+    const el = document.createElement(path || link ? 'a' : 'span');
     el.className = `chb chb-${tone}`;
-    el.textContent = text;
-    el.addEventListener('mouseenter', () => showCard(el, s));
+    el.textContent = s.pc && s.state === 'working' ? `${s.pc} で作業中` : text;
+    el.addEventListener('mouseenter', () => !menu && showCard(el, s));
     el.addEventListener('mouseleave', () => card?.remove());
-    if (path) go(el, path);
+    if (path) go(el, path, claude && { target: s.target, action: 'start', dev: s.dev });
+    if (link) {
+      Object.assign(el, { href: link, target: '_blank', rel: 'noopener' });
+      el.addEventListener('click', (e) => e.stopPropagation());
+    }
     group.appendChild(el);
     if (run) {
       const b = document.createElement('a');
       b.className = 'chb-run';
       b.setAttribute('aria-label', does);
       b.innerHTML = `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="${PLAY}"></path></svg>`;
-      b.addEventListener('mouseenter', () => showTip(b, does));
+      b.addEventListener('mouseenter', () => !menu && showTip(b, does));
       b.addEventListener('mouseleave', () => card?.remove());
-      go(b, run);
+      go(b, run, { target: s.target, action: 'draft', here: s.here, dev: s.dev });
       group.appendChild(b);
     }
     return group;

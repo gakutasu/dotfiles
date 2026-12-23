@@ -1,9 +1,9 @@
 #!/bin/sh
 # Claude handoff: the daemon that labels GitHub notifications and opens draft
 # sessions (claude-handoff-open), the notifier (claude-handoff-notify), the
-# ntfy topic, and Tampermonkey for the userscript. Safe to re-run. sudo is
-# used only when tmux is missing or Chrome has neither Tampermonkey nor its
-# install policy file.
+# ntfy topic, Tampermonkey and the userscript in it. Safe to re-run. sudo is
+# used only when tmux is missing, Chrome has neither Tampermonkey nor its
+# install policy file, or the policy that imports the userscript is missing.
 
 set -eu
 
@@ -15,10 +15,10 @@ DOTFILES_DIR="$(cd "$MODULE_DIR/.." && pwd)"
 UNIT_SRC="$DOTFILES_DIR/.config/systemd/user"
 UNIT_DEST="$HOME/.config/systemd/user"
 TOPIC_FILE="$HOME/.config/claude-handoff/ntfy-topic"
-PORT=47613
 TAMPERMONKEY_ID=dhdgffkkebhmkfjojejmpbldmpobfkfo
 CHROME_POLICY_DIR=/usr/share/google-chrome/extensions
 CHROME_POLICY='{ "external_update_url": "https://clients2.google.com/service/update2/crx" }'
+IMPORT_POLICY=/etc/opt/chrome/policies/managed/claude-handoff.json
 
 install_tmux() {
     section "tmux"
@@ -117,13 +117,28 @@ ensure_tampermonkey() {
     fi
 }
 
-show_userscript_steps() {
-    section "Userscript (manual, once per Chrome profile)"
-    echo "  1. Restart Chrome and enable Tampermonkey if Chrome asks"
-    echo "  2. chrome://extensions > Tampermonkey > Details: turn on 'Allow User Scripts'"
-    echo "  3. chrome://extensions > Tampermonkey > Details: turn on \"Allow access to file URLs\","
-    echo "     then open http://127.0.0.1:$PORT/claude-handoff-open.user.js and press Install"
-    echo "  Tampermonkey then updates it from the same URL."
+# Chrome has Tampermonkey import the userscript; it then updates itself from
+# the daemon. Chrome shows "Managed by your organization" because of the policy.
+ensure_userscript() {
+    section "Userscript in Tampermonkey"
+    command -v google-chrome >/dev/null 2>&1 || return 0
+    if ! wanted="$(python3 "$DOTFILES_DIR/lib/tampermonkey.py" policy)"; then
+        problem "could not make the Chrome policy for the userscript"
+        return
+    fi
+    if [ "$(cat "$IMPORT_POLICY" 2>/dev/null)" = "$wanted" ]; then
+        log_ok "$IMPORT_POLICY (exists)"
+    else
+        sudo mkdir -p "$(dirname "$IMPORT_POLICY")"
+        echo "$wanted" | sudo tee "$IMPORT_POLICY" >/dev/null
+        log_ok "wrote $IMPORT_POLICY"
+    fi
+    if ! ls -d "$HOME"/.config/google-chrome/*/Extensions/"$TAMPERMONKEY_ID" >/dev/null 2>&1; then
+        problem "restart Chrome, enable Tampermonkey when it asks, then run: sh setup.sh claude-handoff"
+    elif ! off="$(python3 "$DOTFILES_DIR/lib/tampermonkey.py" toggle)"; then
+        # Chrome has no policy for this switch.
+        problem "chrome://extensions > Tampermonkey > Details: turn on 'Allow User Scripts' (profile: $off)"
+    fi
 }
 
 main() {
@@ -132,7 +147,7 @@ main() {
     ensure_topic
     enable_units
     ensure_tampermonkey
-    show_userscript_steps
+    ensure_userscript
     check_commands
     if [ -n "$PROBLEMS" ]; then
         section "Claude handoff is not ready"
