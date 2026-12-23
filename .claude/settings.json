@@ -88,7 +88,7 @@
           {
             "type": "command",
             "command": "[ -f ~/.claude/hooks/handoff_reask.py ] && python3 ~/.claude/hooks/handoff_reask.py || exit $?",
-            "timeout": 10,
+            "timeout": 604800,
             "asyncRewake": true
           }
         ]
@@ -132,6 +132,12 @@
             "type": "command",
             "command": "python3 ~/.claude/hooks/memory_sync.py rewake",
             "timeout": 900,
+            "asyncRewake": true
+          },
+          {
+            "type": "command",
+            "command": "[ -f ~/.claude/hooks/handoff_reask.py ] && python3 ~/.claude/hooks/handoff_reask.py || exit $?",
+            "timeout": 604800,
             "asyncRewake": true
           }
         ]
