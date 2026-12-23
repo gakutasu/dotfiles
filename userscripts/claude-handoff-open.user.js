@@ -1,10 +1,11 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
 // @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      18
+// @version      19
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
+// @grant        window.close
 // @connect      127.0.0.1
 // @run-at       document-start
 // @downloadURL  http://127.0.0.1:47613/claude-handoff-open.user.js
@@ -19,12 +20,13 @@
       onload, onerror, ontimeout: onerror,
     });
   const get = (path, onload) => call('GET', path, onload);
-  // POST and hand the daemon's text (or an error) to done.
+  // POST and hand the daemon's text (or an error) and whether it worked to done.
   const post = (path, done) => call('POST', path, (res) => {
     let text = `エラー ${res.status}`;
-    try { text = JSON.parse(res.responseText).text || text; } catch (e) { /* not JSON */ }
-    done(text);
-  }, () => done('claude-handoff-open に届きません'));
+    let ok = false;
+    try { ({ text = text, ok = false } = JSON.parse(res.responseText)); } catch (e) { /* not JSON */ }
+    done(text, ok);
+  }, () => done('claude-handoff-open に届きません', false));
 
   if (location.hostname === 'claude.ai') {
     const id = location.pathname.match(/session_[A-Za-z0-9]+/)?.[0];
@@ -39,7 +41,10 @@
     if (id) get(`/has?id=${id}`, (res) => {
       if (res.status !== 200) return;
       note('VS Code へ移しています…');
-      post(`/open?id=${id}`, note);
+      post(`/open?id=${id}`, (text, ok) => {
+        note(text);
+        if (ok) window.close();
+      });
     });
     return;
   }
@@ -116,11 +121,12 @@
     document.head.appendChild(el);
   };
 
-  // [url to open, or POST path], what pressing does.
+  // [POST path, what pressing does]. The daemon answers on this PC only, so a session opens in VS Code.
   const action = (s) => {
-    if (s.url) return [{ url: s.url }, 'Claude Code で開く'];
-    if (s.start) return [{ post: `/start?github=${encodeURIComponent(s.target)}` }, 'Claude Code で開く'];
-    if (s.request) return [{ post: `/draft?github=${encodeURIComponent(s.target)}` }, 'Claude Code で下書き'];
+    const id = s.url?.match(/session_[A-Za-z0-9]+/)?.[0];
+    if (id) return [`/open?id=${id}`, 'VS Code で開く'];
+    if (s.start) return [`/start?github=${encodeURIComponent(s.target)}`, 'Claude Code で開く'];
+    if (s.request) return [`/draft?github=${encodeURIComponent(s.target)}`, 'Claude Code で下書き'];
     return [null, null];
   };
 
@@ -171,16 +177,16 @@
 
   const PLAY = 'M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Zm4.879-2.773 4.264 2.559a.25.25 0 0 1 0 .428l-4.264 2.559A.25.25 0 0 1 6 10.559V5.442a.25.25 0 0 1 .379-.215Z';
 
-  const go = (el, act) => {
-    if (act.url) el.href = act.url;
+  const go = (el, path) => {
+    let sent = false;
     el.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      if (act.url) {
-        window.open(act.url, '_blank');
-        return;
-      }
-      post(act.post, (text) => {
+      if (sent) return;
+      sent = true;
+      showTip(el, '送っています…');
+      post(path, (text) => {
+        sent = false;
         showTip(el, text);
         setTimeout(() => card?.remove(), 4000);
         load();
@@ -191,16 +197,16 @@
   // A label, plus a run button when Claude can be asked to draft it.
   const badge = (s) => {
     const [text, tone] = LABELS[s.state] || [s.state, 'neutral'];
-    const [url, does] = action(s);
-    const run = !s.url && !s.start && url;
+    const [path, does] = action(s);
+    const run = !s.url && !s.start && path;
     const group = document.createElement('span');
     group.className = 'chb-group claude-handoff-btn';
-    const el = document.createElement(url && !run ? 'a' : 'span');
+    const el = document.createElement(path && !run ? 'a' : 'span');
     el.className = `chb chb-${tone}`;
     el.textContent = text;
     el.addEventListener('mouseenter', () => showCard(el, s, !run));
     el.addEventListener('mouseleave', () => card?.remove());
-    if (url && !run) go(el, url);
+    if (path && !run) go(el, path);
     group.appendChild(el);
     if (run) {
       const b = document.createElement('a');
@@ -209,7 +215,7 @@
       b.innerHTML = `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="${PLAY}"></path></svg>`;
       b.addEventListener('mouseenter', () => showTip(b, does));
       b.addEventListener('mouseleave', () => card?.remove());
-      go(b, url);
+      go(b, path);
       group.appendChild(b);
     }
     return group;

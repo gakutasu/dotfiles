@@ -871,6 +871,10 @@ class Questions(TempHome):
         self.assertEqual(self.wait(steps), ('stopped', len(steps)))
         self.assertEqual(self.wait([('busy', ())] + [('idle', ())] * 5)[1], 4)
 
+    def test_waiting_status_is_a_question(self) -> None:
+        # The question is not in the transcript until it is answered (Claude Code 2.1.357).
+        self.assertEqual(self.wait([('busy', ()), ('waiting', ())]), ('asked', 2))
+
     def test_transcript_path(self) -> None:
         self.patch(notify, 'HOME', self.home)
         d = self.home / 'projects' / 'all'
@@ -1281,6 +1285,84 @@ class Requests(unittest.TestCase):
         self.assertIsNone(check('GET', '/claude-handoff-open.user.js', {'Host': self.host()}))
         self.assertEqual(check('GET', '/claude-handoff-open.user.js', {'Host': 'x'})[0], 403)
         self.assertEqual(check('GET', '/nope', ok)[0], 404)
+
+
+class OpenSession(TempHome):
+
+    SESSION = '0f9f5a3e-1111-4222-8333-444455556666'
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.patch(daemon, 'STATE', self.home / 'sessions')
+        self.patch(daemon, 'MOVED', self.home / 'moved')
+        self.patch(daemon.shutil, 'which', lambda name: f'/usr/bin/{name}')
+        self.patch(daemon.time, 'sleep', lambda s: None)
+        (self.home / 'sessions').mkdir()
+        self.record = self.home / 'sessions' / 'session_x.json'
+        self.record.write_text(
+            json.dumps({
+                'name': 'n',
+                'tmux': 'o_r_1',
+                'cwd': '/w',
+                'session': self.SESSION,
+                'pid': 0
+            }))
+        self.calls, self.status = [], 'waiting'
+        self.patch(daemon, 'session_status', lambda rec: self.status)
+
+        def run(cmd: list, **k: object) -> subprocess.CompletedProcess:
+            self.calls.append(cmd)
+            if 'send-keys' in cmd:
+                self.status = 'idle'
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+
+        self.patch(daemon.subprocess, 'run', run)
+
+    def test_question_is_closed_before_the_session_stops(self) -> None:
+        self.assertEqual(daemon.open_session('session_x')[0], 200)
+        self.assertEqual([c[3] for c in self.calls if c[0] == 'tmux'], ['send-keys', 'kill-session'])
+        self.assertTrue((self.home / 'moved' / self.SESSION).exists())
+        self.assertTrue(self.calls[-1][-1].endswith(f'/open?session={self.SESSION}'))
+        self.assertFalse(self.record.exists())
+
+    def test_no_question_is_asked_again_when_none_waited(self) -> None:
+        self.status = 'idle'
+        self.assertEqual(daemon.open_session('session_x')[0], 200)
+        self.assertFalse((self.home / 'moved').exists())
+
+    def test_working_session_is_left_alone(self) -> None:
+        for self.status in ('busy', 'shell'):
+            self.assertEqual(daemon.open_session('session_x')[0], 409)
+        self.assertEqual(self.calls, [])
+
+
+class Reask(TempHome):
+
+    HOOK = BIN.parent.parent / '.claude' / 'hooks' / 'handoff_reask.py'
+
+    def run_hook(self, stdin: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(self.HOOK)],
+                              input=stdin,
+                              capture_output=True,
+                              text=True,
+                              env={
+                                  **os.environ, 'HOME': str(self.home)
+                              })
+
+    def test_wakes_a_moved_session_once(self) -> None:
+        moved = self.home / '.claude' / 'handoff' / 'moved'
+        moved.mkdir(parents=True)
+        (moved / OpenSession.SESSION).write_text('')
+        stdin = json.dumps({'session_id': OpenSession.SESSION})
+        first = self.run_hook(stdin)
+        self.assertEqual(first.returncode, 2)
+        self.assertIn('AskUserQuestion', first.stderr)
+        self.assertEqual(self.run_hook(stdin).returncode, 0)
+
+    def test_other_input_does_nothing(self) -> None:
+        for stdin in ('', '[]', '{}', json.dumps({'session_id': '../x'})):
+            out = self.run_hook(stdin)
+            self.assertEqual((out.returncode, out.stderr), (0, ''))
 
 
 class Server(unittest.TestCase):

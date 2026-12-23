@@ -58,7 +58,7 @@ flowchart TD
   C -- 起動 --> W["watch.py<br>LLM を使わない監視役"]
   W -- "通知 60 秒ごと<br>PR の head 10 分ごと" --> GH["GitHub"]
   W -- 変化があれば終わる --> C
-  C -- "割り振り<br>claude-handoff-notify" --> N["裏のセッション<br>（Fable か Opus）"]
+  C -- "割り振り<br>claude-handoff-notify" --> N["裏のセッション<br>（Opus）"]
   N --> D["下書き<br>handoff/*-review.md<br>保留中のレビュー"]
   N --> B["タスクボード"]
   N -- ntfy --> P["スマホ"]
@@ -127,12 +127,11 @@ flowchart TD
 
 | モデル | 任せる作業 |
 |---|---|
-| `fable` | 設計の判断、安全に関わるレビュー、原因の分からない不具合 |
-| `opus` | 実装、通常のレビュー、調査（迷ったらこれ） |
+| `opus` | 実装、レビュー、調査、設計の判断（迷ったらこれ） |
 | `sonnet` | 見回り、検索、要約、ボードの記入（パトロールのメインもこれ） |
 | `haiku` | 一覧の取得、形式の変換 |
 
-セッションの既定のモデルは、PC 全体の設定 `etc/claude-code/managed-settings.d/50-defaults.json`（`fable`）が `settings.json`（`opus`）より優先される。前者は `modules/claude.sh` が root で入れる。
+セッションの既定のモデルは、PC 全体の設定 `etc/claude-code/managed-settings.d/50-defaults.json`（`opus`）が `settings.json` より優先される。前者は `modules/claude.sh` が root で入れる。
 
 利用率は `python3 ~/.claude/hooks/usage.py --line` で読む。枠が埋まってくると、パトロールと離席中の自走は新しい作業を始めない（`rules/model-routing.md`）。
 

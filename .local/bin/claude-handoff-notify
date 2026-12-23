@@ -843,7 +843,8 @@ def wait_for_question(pid: int, session: str, cwd: pathlib.Path, timeout: float 
     """'asked', 'stopped' (turn ended without a question), 'exited' or 'timeout'.
 
     A session idle with background work still running (status "shell", or work the transcript shows
-    started and not ended) has not stopped: the work's end starts its next turn.
+    started and not ended) has not stopped: the work's end starts its next turn. A waiting question
+    shows in the status only: Claude Code writes it to the transcript once it is answered.
     """
     seen_busy, quiet, deadline = False, 0, time.time() + timeout
     while time.time() < deadline:
@@ -853,6 +854,8 @@ def wait_for_question(pid: int, session: str, cwd: pathlib.Path, timeout: float 
         status = live_status(pid)
         if status is None:
             return 'exited'
+        if status == 'waiting':
+            return 'asked'
         if status in ('busy', 'shell') or state.background:
             seen_busy, quiet = True, 0
         elif seen_busy:

@@ -9,6 +9,7 @@ GM_xmlhttpRequest and the header X-Claude-Handoff: 1:
   GET  /status?targets=a/b#1,...  states of the targets
   GET  /has?id=session_...        200 when this PC can move the session
   POST /open?id=session_...       stop the tmux session and resume it in VS Code
+                                  (hooks/handoff_reask.py has it ask its question again)
   POST /start?github=a/b#1        have a session read an existing draft
   POST /draft?github=a/b#1        have a session write a draft (only when status() asks for one)
   GET  /claude-handoff-open.user.js  the userscript itself (no header needed)
@@ -31,11 +32,11 @@ import urllib.parse
 
 PORT = int(os.environ.get('CLAUDE_HANDOFF_PORT', '47613'))
 STATE = pathlib.Path.home() / '.claude' / 'handoff' / 'sessions'
+MOVED = pathlib.Path.home() / '.claude' / 'handoff' / 'moved'
 TMUX = ['tmux', '-L', 'handoff']
 ID = re.compile(r'session_[A-Za-z0-9]+')
 BIN = pathlib.Path(__file__).resolve().parent
 USERSCRIPT = BIN.parent.parent / 'userscripts' / 'claude-handoff-open.user.js'
-RESUME_PROMPT = 'さっきの質問をもう一度出して'
 HEADER = 'X-Claude-Handoff'
 POST_PATHS = ('/open', '/start', '/draft')
 GET_PATHS = ('/status', '/has')
@@ -125,8 +126,33 @@ def live_session(rec: dict) -> dict | None:
     return live if isinstance(live, dict) else None
 
 
+def session_status(rec: dict) -> str | None:
+    return (live_session(rec) or {}).get('status')
+
+
 def session_busy(rec: dict) -> bool:
-    return (live_session(rec) or {}).get('status') == 'busy'
+    """Whether stopping the session would lose work ("shell": idle with background work running)."""
+    return session_status(rec) in ('busy', 'shell')
+
+
+def dismiss_question(rec: dict) -> bool:
+    """Close the question the session waits on; True when there was one.
+
+    Claude Code writes a question to the transcript only once it is answered or dismissed, so
+    stopping the session before that loses it. The marker has handoff_reask.py ask again.
+    """
+    if session_status(rec) != 'waiting':
+        return False
+    MOVED.mkdir(parents=True, exist_ok=True)
+    (MOVED / rec['session']).write_text('')
+    for _ in range(3):
+        subprocess.run(TMUX + ['send-keys', '-t', f"={rec['tmux']}:", 'Escape'], capture_output=True)
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            if session_status(rec) != 'waiting':
+                return True
+            time.sleep(0.1)
+    return True
 
 
 def open_memos() -> dict:
@@ -422,7 +448,7 @@ def status(wanted: list[str] = ()) -> dict:
         live = live_session(rec)
         if not live:
             continue
-        busy = live.get('status') == 'busy'
+        busy = live.get('status') in ('busy', 'shell')
         doing = '下書きを読んでいる' if rec.get('memo') else '下書きを作っている'
         put(rec['github'],
             'working' if busy else 'ready',
@@ -533,9 +559,10 @@ def open_session(sid: str | None) -> tuple[int, str]:
             return 409, 'まだ作業中です。終わってから開いてください。'
         if not shutil.which('code'):
             return 500, 'VS Code（code）が見つかりません。'
+        dismiss_question(rec)
         if not stop_tmux(rec):
             return 500, 'tmux のセッションを止められませんでした。'
-        open_in_vscode(rec['cwd'], session=rec['session'], prompt=RESUME_PROMPT)
+        open_in_vscode(rec['cwd'], session=rec['session'])
         (STATE / f'{sid}.json').unlink(missing_ok=True)
         return 200, f"VS Code で開きました: {rec.get('name')}"
 
