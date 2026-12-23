@@ -2511,12 +2511,15 @@ class Server(unittest.TestCase):
         self.assertEqual(code, 404)
         self.assertNotIn('script', body)
 
-    def test_userscript_has_its_body_and_a_growing_version(self) -> None:
-        code, _, body = self.request('GET', '/claude-handoff-open.user.js', {'Host': f'127.0.0.1:{self.port}'})
+    def test_userscript_loads_its_body(self) -> None:
+        headers = {'Host': f'127.0.0.1:{self.port}'}
+        code, _, loader = self.request('GET', '/claude-handoff-open.user.js', headers)
         self.assertEqual(code, 200)
-        self.assertRegex(body, r'// @version +26\.\d+\n')
-        self.assertNotIn('file://', body)
-        self.assertIn('GM_xmlhttpRequest({', body)
+        self.assertRegex(loader, r'// @version +26\.\d+\n')
+        self.assertIn('/claude-handoff-open.js', loader)
+        self.assertEqual(self.request('GET', '/claude-handoff-open.js', headers)[0], 403)
+        code, _, body = self.request('GET', '/claude-handoff-open.js', {**headers, 'X-Claude-Handoff': '1'})
+        self.assertEqual((code, body), (200, daemon.BODY.read_text()))
 
     def test_refusals(self) -> None:
         headers = {'Host': f'127.0.0.1:{self.port}'}

@@ -1,4 +1,5 @@
-// Body of claude-handoff-open.user.js; the daemon serves the two as one file.
+// Body of claude-handoff-open.user.js, which loads it from the daemon and gives it
+// GM_xmlhttpRequest, restart() and close().
 (() => {
   const base = 'http://127.0.0.1:47613';
   const HEADERS = { 'X-Claude-Handoff': '1' };
@@ -32,7 +33,8 @@
       post(`/open?id=${id}`, (text, ok) => {
         note(text);
         if (!ok) return;
-        window.close();
+        // The loader's close(): the page's own cannot close a tab that no script opened.
+        close();
         // Tampermonkey does not close the last tab of a window.
         setTimeout(() => location.replace('about:blank'), 1000);
       });
@@ -151,10 +153,14 @@
     box.style.top = `${r.bottom + 6 + window.scrollY}px`;
   };
 
+  // Ends this copy of the script when a newer one takes over.
+  const life = new AbortController();
+  const { signal } = life;
+
   let menu;
   const closeMenu = () => { menu?.remove(); menu = null; };
-  document.addEventListener('click', (e) => menu && !menu.contains(e.target) && closeMenu(), true);
-  document.addEventListener('keydown', (e) => e.key === 'Escape' && closeMenu());
+  document.addEventListener('click', (e) => menu && !menu.contains(e.target) && closeMenu(), { capture: true, signal });
+  document.addEventListener('keydown', (e) => e.key === 'Escape' && closeMenu(), { signal });
 
   // Ask which PC runs it: [text, why not, what to do] each.
   const showMenu = (el, items) => {
@@ -371,6 +377,7 @@
   };
 
   let last = '';
+  let script;
   const load = () => {
     const wanted = new Set([...rows(), ...issueRows()].map((r) => r.target));
     const page = ref(location.href);
@@ -379,14 +386,25 @@
       if (res.status !== 200 || res.responseText === last) return;
       last = res.responseText;
       status = JSON.parse(res.responseText);
+      script ??= status.script;
+      if (status.script !== script && !signal.aborted && typeof restart === 'function') {
+        life.abort();
+        closeMenu();
+        card?.remove();
+        document.querySelectorAll('.chb-slot, .claude-handoff-btn, #chb-style').forEach((el) => el.remove());
+        restart();
+      }
+      if (signal.aborted) return;
       for (const [target, s] of Object.entries(status.targets)) s.target = target;
       decorate();
     });
   };
 
   load();
-  setInterval(() => document.visibilityState === 'visible' && load(), 5000);
-  document.addEventListener('DOMContentLoaded', load);
-  document.addEventListener('turbo:load', load);
-  new MutationObserver(decorate).observe(document, { childList: true, subtree: true });
+  const timer = setInterval(() => document.visibilityState === 'visible' && load(), 5000);
+  document.addEventListener('DOMContentLoaded', load, { signal });
+  document.addEventListener('turbo:load', load, { signal });
+  const observer = new MutationObserver(decorate);
+  observer.observe(document, { childList: true, subtree: true });
+  signal.addEventListener('abort', () => { clearInterval(timer); observer.disconnect(); });
 })();

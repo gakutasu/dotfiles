@@ -117,8 +117,8 @@ ensure_tampermonkey() {
     fi
 }
 
-# Chrome has Tampermonkey import the userscript; it then updates itself from
-# the daemon. Chrome shows "Managed by your organization" because of the policy.
+# Chrome has Tampermonkey import the userscript, which loads its code from the
+# daemon on every page. Chrome shows "Managed by your organization" because of the policy.
 ensure_userscript() {
     section "Userscript in Tampermonkey"
     command -v google-chrome >/dev/null 2>&1 || return 0

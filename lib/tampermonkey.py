@@ -5,7 +5,8 @@ Usage: tampermonkey.py policy   write the import file if there is none, and prin
        tampermonkey.py toggle   exit with 1 when a Chrome profile has Tampermonkey but not "Allow User Scripts"
 
 Tampermonkey (5.5 or later) imports the file at the policy's url once, when its hash matches. The file is
-therefore written once and kept; later versions of the userscript come through its @downloadURL.
+therefore written once and kept. The userscript loads its body from the daemon on every page, so only a change to
+the loader needs an update, which Tampermonkey gets from @downloadURL within a day.
 https://www.tampermonkey.net/documentation.php?q=deploying
 """
 import base64
@@ -40,10 +41,8 @@ def content_hash(value: object) -> str:
 
 
 def userscript() -> str:
-    """Return the userscript with its body, under a version that grows with every edit."""
-    body = SOURCE.with_name('claude-handoff-open.js')
-    edited = int(max(f.stat().st_mtime for f in (SOURCE, body)))
-    return SOURCE.read_text().replace('@@EDITED@@', str(edited)) + '\n' + body.read_text()
+    """Return the userscript under a version that grows with every edit."""
+    return SOURCE.read_text().replace('@@EDITED@@', str(int(SOURCE.stat().st_mtime)))
 
 
 def import_file(source: str) -> dict:

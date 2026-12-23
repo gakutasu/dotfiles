@@ -14,7 +14,8 @@ GM_xmlhttpRequest and the header X-Claude-Handoff: 1:
   POST /start?github=a/b#1        the same with a draft; a new session reads it when there was none
   POST /draft?github=a/b#1        have a session write a draft (only when status() asks for one)
   POST /ask?github=a/b#1&action=draft|start  have the development PC do it instead
-  GET  /claude-handoff-open.user.js  the userscript itself (no header needed)
+  GET  /claude-handoff-open.js    what the userscript runs; a new "script" in /status has open pages load it again
+  GET  /claude-handoff-open.user.js  the userscript itself, a loader (no header needed)
   GET  /tampermonkey.json         what modules/claude-handoff.sh has Tampermonkey import (no header needed)
 The PCs share what they work on through GitHub (lib/handoff_link.py, sync_loop): a target another PC
 works on is labelled so, and is not started here. What the patrol knows comes from the development PC.
@@ -48,10 +49,11 @@ TMUX = ['tmux', '-L', 'handoff']
 ID = re.compile(r'session_[A-Za-z0-9]+')
 BIN = pathlib.Path(__file__).resolve().parent
 USERSCRIPT = BIN.parent.parent / 'userscripts' / 'claude-handoff-open.user.js'
+BODY = USERSCRIPT.with_name('claude-handoff-open.js')
 PROVISION = pathlib.Path.home() / '.config' / 'claude-handoff' / 'tampermonkey.json'
 HEADER = 'X-Claude-Handoff'
 POST_PATHS = ('/open', '/start', '/draft', '/ask')
-GET_PATHS = ('/status', '/has')
+GET_PATHS = ('/status', '/has', '/claude-handoff-open.js')
 
 HOME = pathlib.Path.home()
 PATROL = HOME / '.claude' / 'patrol'
@@ -1249,7 +1251,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif url.path == '/status':
             wanted = query.get('targets', [''])[0].split(',')
             view(wanted)
-            self.reply_json(200, {**status(wanted), 'pc': pc_info()})
+            self.reply_json(200, {**status(wanted), 'pc': pc_info(), 'script': str(BODY.stat().st_mtime_ns)})
+        elif url.path == '/' + BODY.name:
+            self.reply(200, BODY.read_text(), 'text/javascript; charset=utf-8')
         elif url.path == '/ask':
             # On the development PC itself there is nobody to ask.
             action = query.get('action', [''])[0]
