@@ -52,6 +52,8 @@
     todo: ['未着手', 'severe'],
     needs_clone: ['ws に clone が要る', 'severe'],
     waiting: ['相手待ち', 'neutral'],
+    pr: ['PR 作成済み', 'accent'],
+    handled: ['対応済み', 'done'],
     done: ['完了', 'muted'],
     skip: ['対応不要', 'muted'],
   };
@@ -123,7 +125,9 @@
   // [POST path, what pressing does, whether it runs Claude] of the label. A session of this PC opens in VS Code.
   const opens = (s) => {
     const id = s.url?.match(/session_[A-Za-z0-9]+/)?.[0];
-    const target = encodeURIComponent(s.target);
+    // s.via: the issue whose session works on this pull request.
+    const target = encodeURIComponent(s.via || s.target);
+    if (s.link) return [null, 'PR を開く'];
     // Another PC has it: its session opens in the browser.
     if (s.pc) return [null, id ? 'claude.ai で開く' : null];
     if (id) return [`/open?id=${id}`, 'VS Code で開く'];
@@ -189,11 +193,12 @@
     card.className = `chb-card chb-${tone}`;
     const head = document.createElement('div');
     head.className = 'chb-card-head';
-    head.textContent = text;
+    head.textContent = s.label || text;
     const list = document.createElement('dl');
     const rows = [
       ['理由', s.reason],
       ['下書き', s.draft],
+      ['元の issue', s.via],
       ['セッション', s.session],
       ['パトロール', s.patrol],
       ['再開', s.resume],
@@ -251,16 +256,17 @@
   const badge = (s) => {
     const [text, tone] = LABELS[s.state] || [s.state, 'neutral'];
     const [path, , claude] = opens(s);
-    const link = s.pc && /^https:\/\/claude\.ai\/code\/session_\w+$/.test(s.url) && s.url;
+    const link = [s.link, s.pc && s.url].find((u) =>
+      /^https:\/\/(claude\.ai\/code\/session_\w+|github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+)$/.test(u));
     const [run, does] = runs(s);
     const group = document.createElement('span');
     group.className = 'chb-group claude-handoff-btn';
     const el = document.createElement(path || link ? 'a' : 'span');
     el.className = `chb chb-${tone}`;
-    el.textContent = s.pc && s.state === 'working' ? `${s.pc} で作業中` : text;
+    el.textContent = s.pc && s.state === 'working' ? `${s.pc} で作業中` : s.label || text;
     el.addEventListener('mouseenter', () => !menu && showCard(el, s));
     el.addEventListener('mouseleave', () => card?.remove());
-    if (path) go(el, path, claude && { target: s.target, action: 'start', dev: s.dev });
+    if (path) go(el, path, claude && { target: s.via || s.target, action: 'start', dev: s.dev });
     if (link) {
       Object.assign(el, { href: link, target: '_blank', rel: 'noopener' });
       el.addEventListener('click', (e) => e.stopPropagation());

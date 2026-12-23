@@ -231,6 +231,73 @@ def issue(author: str = 'alice', assignees: tuple = (), participants: tuple = ()
     }
 
 
+def fix_pr(number: int = 7,
+           state: str = 'OPEN',
+           branch: str = 'feature/1-x',
+           author: str = 'me',
+           repo: str = 'O/r',
+           merged: str | None = None) -> dict:
+    return {
+        'number': number,
+        'url': f'https://github.com/{repo}/pull/{number}',
+        'state': state,
+        'mergedAt': merged,
+        'headRefName': branch,
+        'author': {
+            'login': author
+        },
+        'repository': {
+            'nameWithOwner': repo
+        },
+    }
+
+
+class FixedIssue(unittest.TestCase):
+    """An issue whose work goes on at a pull request."""
+
+    def state(self, *prs: dict, last: str = 'me', linked: tuple = ()) -> dict:
+        item = issue(author='me', assignees=('me',), last=last)
+        item['mentions'] = {'nodes': [{'source': p} for p in prs] + [{'source': {}}, {}]}
+        item['closedByPullRequestsReferences'] = {'nodes': list(linked)}
+        return daemon.github_state(item, 'me', target='o/r#1')
+
+    def test_open_pull_request(self) -> None:
+        s = self.state(fix_pr())
+        self.assertEqual((s['state'], s['label'], s['link']), ('pr', 'PR 作成済み（#7）', 'https://github.com/O/r/pull/7'))
+        self.assertIn('bob', self.state(fix_pr(), last='bob')['reason'])
+        self.assertEqual(self.state(linked=(fix_pr(branch='any'),))['state'], 'pr')
+        self.assertEqual(self.state(fix_pr(), linked=(fix_pr(),))['label'], 'PR 作成済み（#7）')
+
+    def test_one_that_only_mentions_the_issue_does_not_count(self) -> None:
+        for other in (fix_pr(branch='feature/12-x'), fix_pr(branch='feature/x-1'), fix_pr(branch='main'),
+                      fix_pr(author='alice'), fix_pr(repo='o/other')):
+            self.assertEqual(self.state(other)['state'], 'todo', other)
+
+    def test_merged_and_closed(self) -> None:
+        merged = fix_pr(7, 'MERGED', merged='2026-12-21T00:00:00Z')
+        self.assertEqual(self.state(merged)['state'], 'handled')
+        self.assertEqual(self.state(merged, fix_pr(8, 'CLOSED'))['state'], 'handled')
+        self.assertEqual(self.state(fix_pr(8, 'CLOSED'))['state'], 'todo')
+        # All of them must be settled.
+        self.assertEqual(self.state(merged, fix_pr(8))['label'], 'PR 作成済み（#8）')
+        self.assertEqual(self.state(fix_pr(8), fix_pr(9))['label'], 'PR 作成済み（#9 ほか 1 件）')
+
+    def test_word_after_the_merge_is_my_turn_again(self) -> None:
+        self.assertEqual(self.state(fix_pr(7, 'MERGED', merged='2026-12-19T00:00:00Z'), last='bob')['state'], 'todo')
+        self.assertEqual(
+            self.state(fix_pr(7, 'MERGED', merged='2026-12-21T00:00:00Z'), last='bob')['state'], 'handled')
+
+    def test_closed_issue_is_done(self) -> None:
+        item = {**issue(author='me'), 'state': 'CLOSED', 'mentions': {'nodes': [{'source': fix_pr()}]}}
+        self.assertEqual(daemon.github_state(item, 'me', target='o/r#1')['state'], 'done')
+
+    def test_pull_request_knows_its_issues(self) -> None:
+        item = {**pr(author='me'), 'headRefName': 'feature/1-x'}
+        item['closingIssuesReferences'] = {'nodes': [{'number': 5, 'repository': {'nameWithOwner': 'O/r'}}]}
+        self.assertEqual(daemon.github_state(item, 'me', target='O/r#7')['issues'], ['o/r#5', 'o/r#1'])
+        self.assertEqual(daemon.github_state({**item, 'author': {'login': 'x'}}, 'me', target='o/r#7')['issues'], [])
+
+
 class GithubCache(unittest.TestCase):
 
     def setUp(self) -> None:
@@ -349,6 +416,27 @@ class Status(TempHome):
         self.assertEqual((entry['state'], entry['known'], entry['session']), ('waiting', True, 'n'))
         for live['status'], state in (('waiting', 'ready'), ('busy', 'working')):
             self.assertEqual(daemon.status(['o/r#1'])['targets']['o/r#1']['state'], state)
+
+    def test_session_of_an_issue_shows_at_its_pull_request(self) -> None:
+        github = {
+            'o/r#1': {'state': 'pr', 'kind': 'issue', 'label': 'PR 作成済み（#7）', 'link': 'l'},
+            'o/r#7': {'state': 'waiting', 'kind': 'pr', 'issues': ['o/r#1']},
+        }  # yapf: disable
+        self.patch(daemon, 'github_status', lambda wanted: {t: dict(github[t]) for t in wanted})
+        (self.home / 'memos' / 'x.md').write_text('---\nstatus: open\n---\nhttps://github.com/o/r/pull/7\n')
+        rec = {'session': 's1', 'github': 'o/r#1', 'name': 'n', 'url': 'https://claude.ai/code/session_x'}
+        daemon.notify_mod.remember('o/r#1', rec)
+        live = {'entrypoint': 'claude-vscode', 'status': 'waiting'}
+        self.patch(daemon.notify_mod, 'live_session', lambda session: live)
+        for wanted in (['o/r#7'], ['o/r#1', 'o/r#7']):
+            entry = daemon.status(wanted)['targets']['o/r#7']
+            self.assertEqual((entry['state'], entry['url'], entry['via']), ('ready', rec['url'], 'o/r#1'))
+            self.assertNotIn('issues', entry)
+        self.assertEqual(daemon.status(['o/r#1'])['targets']['o/r#1']['label'], 'PR 作成済み（#7）')
+        # Once the session has ended, the pull request opens that one again.
+        self.patch(daemon.notify_mod, 'live_session', lambda session: None)
+        entry = daemon.status(['o/r#7'])['targets']['o/r#7']
+        self.assertEqual((entry['known'], entry['via']), (True, 'o/r#1'))
 
     def test_repeated_calls_do_not_change_the_cache(self) -> None:
         target = 'o/r#1'
@@ -2097,6 +2185,15 @@ class TwoPcs(TempHome):
         entry = self.label('laptop')
         self.assertEqual((entry['state'], entry['pc']), ('todo', '開発 PC'))
         self.assertNotIn('request', entry)
+
+    def test_issue_session_of_another_pc_shows_at_the_pull_request(self) -> None:
+        self.todo['issues'] = ['o/r#1']
+        for state in ('ready', 'idle'):
+            self.live['main'] = {'o/r#1': {'state': state, 'session': 'n', 'url': 'u'}}
+            self.syncs['main']['sent'] = (0, None)
+            self.rounds('main', 'laptop')
+            entry = self.label('laptop', 'o/r#7')
+            self.assertEqual((entry['pc'], entry['url'], entry.get('request')), ('開発 PC', 'u', None))
 
     def test_run_here(self) -> None:
         self.rounds('main', 'laptop')
