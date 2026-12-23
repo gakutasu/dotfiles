@@ -1414,10 +1414,11 @@ def main() -> None:
             for left in (INBOX, MOVED):
                 (left / session).unlink(missing_ok=True)
             back_to_away(session)
+            # Remote Control comes from remoteControlAtStartup in settings.json: with --remote-control,
+            # claude.ai pushes "Remote Control is on" to every device for each session.
             cmd = [
-                'env', '-i', *session_env(), claude, '--remote-control', name, '--name', name,
-                '--resume' if before else '--session-id', session, *model_args(),
-                *(a for d in add_dirs for a in ('--add-dir', str(d))), '--permission-mode', 'auto',
+                'env', '-i', *session_env(), claude, '--name', name, '--resume' if before else '--session-id', session,
+                *model_args(), *(a for d in add_dirs for a in ('--add-dir', str(d))), '--permission-mode', 'auto',
                 (AGAIN if before else '') + prompt
             ]
             try:

@@ -1366,6 +1366,7 @@ class NotifyMain(TempHome):
         self.assertEqual(self.cloned, [])
         self.assertEqual(self.opened(self.tmux[0])[0], self.home / 'work' / 'tool')
         self.assertIn('--model', self.tmux[0])
+        self.assertNotIn('--remote-control', self.tmux[0])
         self.assertEqual(self.tmux[0][self.tmux[0].index('--model') + 1], 'opus')
 
     def test_memo_opens_its_paths_named_like_the_title_hook(self) -> None:
