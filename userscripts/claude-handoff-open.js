@@ -236,6 +236,7 @@
       sent = true;
       showTip(el, '送っています…');
       post(to, (text) => {
+        if (signal.aborted) return;
         sent = false;
         showTip(el, text);
         setTimeout(() => card?.remove(), 4000);
@@ -377,24 +378,26 @@
   };
 
   let last = '';
-  let script;
+  // The daemon puts the version in front of this file.
+  let script = typeof SCRIPT === 'string' ? SCRIPT : undefined;
   const load = () => {
+    if (signal.aborted) return;
     const wanted = new Set([...rows(), ...issueRows()].map((r) => r.target));
     const page = ref(location.href);
     if (page) wanted.add(page);
     get(`/status?targets=${encodeURIComponent([...wanted].join(','))}`, (res) => {
-      if (res.status !== 200 || res.responseText === last) return;
+      if (signal.aborted || res.status !== 200 || res.responseText === last) return;
       last = res.responseText;
       status = JSON.parse(res.responseText);
       script ??= status.script;
-      if (status.script !== script && !signal.aborted && typeof restart === 'function') {
+      if (status.script !== script && typeof restart === 'function') {
         life.abort();
         closeMenu();
         card?.remove();
         document.querySelectorAll('.chb-slot, .claude-handoff-btn, #chb-style').forEach((el) => el.remove());
         restart();
+        return;
       }
-      if (signal.aborted) return;
       for (const [target, s] of Object.entries(status.targets)) s.target = target;
       decorate();
     });

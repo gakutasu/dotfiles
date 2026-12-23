@@ -23,6 +23,7 @@ Every request must carry Host 127.0.0.1:PORT or localhost:PORT (no DNS rebinding
 Listens on 127.0.0.1 only. Run by claude-handoff-open.service.
 """
 from collections.abc import Callable
+import hashlib
 import http.server
 import importlib.machinery
 import importlib.util
@@ -1098,6 +1099,13 @@ def pc_info() -> dict:
     return info
 
 
+def userscript_body() -> tuple[str, str]:
+    """(version, code) of what the userscript runs. The code knows its version, to tell when there is a newer one."""
+    code = BODY.read_text()
+    version = hashlib.sha256(code.encode()).hexdigest()[:16]
+    return version, f"const SCRIPT = '{version}';\n{code}"
+
+
 def check_request(method: str, path: str, headers: dict) -> tuple[int, str] | None:
     """Why a request is refused (code, text), or None when it may go on."""
     host = (headers.get('Host') or '').lower()
@@ -1251,9 +1259,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif url.path == '/status':
             wanted = query.get('targets', [''])[0].split(',')
             view(wanted)
-            self.reply_json(200, {**status(wanted), 'pc': pc_info(), 'script': str(BODY.stat().st_mtime_ns)})
+            self.reply_json(200, {**status(wanted), 'pc': pc_info(), 'script': userscript_body()[0]})
         elif url.path == '/' + BODY.name:
-            self.reply(200, BODY.read_text(), 'text/javascript; charset=utf-8')
+            self.reply(200, userscript_body()[1], 'text/javascript; charset=utf-8')
         elif url.path == '/ask':
             # On the development PC itself there is nobody to ask.
             action = query.get('action', [''])[0]
