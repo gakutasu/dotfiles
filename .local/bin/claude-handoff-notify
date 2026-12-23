@@ -832,6 +832,49 @@ def questions(path: pathlib.Path | None) -> tuple[bool, bool]:
     return state.waiting, state.answered
 
 
+REJECTED = "The user doesn't want to proceed with this tool use"
+INTERRUPTED = '[Request interrupted by user'
+
+
+def last_dialog(path: pathlib.Path | None) -> tuple[int, bool]:
+    """Return (questions answered, the transcript ends on a dialog closed without an answer)."""
+    asks, answers, dismissed = set(), 0, False
+    try:
+        lines = path.read_text().splitlines() if path else []
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+            message = entry.get('message') or {}
+            content = message.get('content')
+        except (ValueError, AttributeError):
+            continue
+        if message.get('role') not in ('user', 'assistant') or entry.get('isSidechain'):
+            continue
+        for block in content if isinstance(content, list) else [{'type': 'text', 'text': content}]:
+            if not isinstance(block, dict):
+                continue
+            text = block_text(block.get('content')) if block.get('type') == 'tool_result' else block.get('text')
+            if block.get('type') == 'tool_use' and block.get('name') == 'AskUserQuestion':
+                asks.add(block.get('id'))
+            if block.get('type') == 'tool_result':
+                dismissed = bool(block.get('is_error')) and (text or '').startswith(REJECTED)
+                answers += block.get('tool_use_id') in asks and not block.get('is_error')
+            elif not (text or '').startswith(INTERRUPTED):
+                dismissed = False
+    return answers, dismissed
+
+
+def working(rec: dict) -> bool:
+    """Whether stopping the session would lose work: a turn, or background work it waits for."""
+    status = live_status(rec.get('pid') or 0)
+    if status is None:
+        return False
+    path = transcript(rec.get('session') or '', pathlib.Path(rec.get('cwd') or HOME))
+    return status in ('busy', 'shell') or bool(read_transcript(path).background)
+
+
 def live_status(pid: int) -> str | None:
     try:
         return json.loads((SESSIONS / f'{pid}.json').read_text()).get('status') or ''
@@ -839,8 +882,16 @@ def live_status(pid: int) -> str | None:
         return None
 
 
+def waits_for_permission(pid: int) -> bool:
+    try:
+        reason = json.loads((SESSIONS / f'{pid}.json').read_text()).get('waitingFor') or ''
+    except (OSError, ValueError):
+        return False
+    return 'permission' in reason
+
+
 def wait_for_question(pid: int, session: str, cwd: pathlib.Path, timeout: float = 900) -> str:
-    """'asked', 'stopped' (turn ended without a question), 'exited' or 'timeout'.
+    """'asked', 'permission', 'stopped' (turn ended without a question), 'exited' or 'timeout'.
 
     A session idle with background work still running (status "shell", or work the transcript shows
     started and not ended) has not stopped: the work's end starts its next turn. A waiting question
@@ -855,7 +906,7 @@ def wait_for_question(pid: int, session: str, cwd: pathlib.Path, timeout: float 
         if status is None:
             return 'exited'
         if status == 'waiting':
-            return 'asked'
+            return 'permission' if waits_for_permission(pid) else 'asked'
         if status in ('busy', 'shell') or state.background:
             seen_busy, quiet = True, 0
         elif seen_busy:
@@ -996,7 +1047,7 @@ def existing(github: str | None, tmux_name: str) -> str | None:
         if gone(rec, alive, now):
             forget(f, rec)
             continue
-        if live_status(rec.get('pid') or 0) == 'busy':
+        if working(rec):
             return f"{rec['name']} is busy; left it alone"
         if answered(rec):
             return f"{rec['name']} has been answered; left it alone"
@@ -1045,7 +1096,8 @@ def gc() -> None:
     for f, rec in records():
         memo = pathlib.Path(rec['memo']) if rec.get('memo') else None
         done = memo is not None and (not memo.exists() or frontmatter(memo).get('status') == 'done')
-        if done or now - rec.get('started', 0) > MAX_AGE or (alive is not None and gone(rec, alive, now)):
+        old = now - rec.get('started', 0) > MAX_AGE
+        if old or (done and not working(rec)) or (alive is not None and gone(rec, alive, now)):
             kill_tmux(rec.get('tmux') or '')
             forget(f, rec)
             print(f"removed {rec.get('name')}")
@@ -1179,6 +1231,7 @@ def main() -> None:
             record_file.unlink(missing_ok=True)
         note = {
             'asked': None,
+            'permission': '許可の確認で止まっている',
             'stopped': '質問なしで止まった',
             'timeout': '時間内に質問が出なかった',
             'exited': 'セッションが終わった',

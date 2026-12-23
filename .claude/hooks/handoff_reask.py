@@ -13,7 +13,7 @@ MOVED = pathlib.Path.home() / '.claude' / 'handoff' / 'moved'
 MESSAGE = ('このセッションを VS Code へ移した。直前の質問か許可の確認は、移すためにスクリプトが閉じたもので、'
            'ユーザーは答えても断ってもいない。'
            '質問なら、要点を短く示してから、同じ内容の AskUserQuestion をもう一度出す。'
-           '許可の確認なら、同じ操作をもう一度行う。')
+           '許可の確認なら、その操作は行わず、何のための操作かを示して、進めてよいかを AskUserQuestion で聞く。')
 
 
 def main() -> int:

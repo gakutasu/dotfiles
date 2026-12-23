@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
 // @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      19
+// @version      20
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
@@ -43,7 +43,10 @@
       note('VS Code へ移しています…');
       post(`/open?id=${id}`, (text, ok) => {
         note(text);
-        if (ok) window.close();
+        if (!ok) return;
+        window.close();
+        // Tampermonkey does not close the last tab of a window.
+        setTimeout(() => location.replace('about:blank'), 1000);
       });
     });
     return;
@@ -64,7 +67,7 @@
     skip: ['対応不要', 'muted'],
   };
   // Reasons GitHub shows at the right of a notification row.
-  const REASON = /^(review requested|commented|mentioned|team mentioned|assigned|author|state changed|subscribed|ci activity|security alert|approval requested|your activity|manual|invitation|member feature requested)$/i;
+  const REASON = /^(review requested|comment(ed)?|(team )?mention(ed)?|assign(ed)?|author|state changed?|subscribed|ci activity|security alert|approval requested|your activity|manual|invitation|member feature requested)$/i;
   const CSS = `
     .chb { display:inline-flex; align-items:center; gap:5px; height:20px; margin-left:8px;
       padding:0 8px; border:1px solid var(--chb-border); border-radius:2em;

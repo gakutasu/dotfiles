@@ -874,6 +874,8 @@ class Questions(TempHome):
     def test_waiting_status_is_a_question(self) -> None:
         # The question is not in the transcript until it is answered (Claude Code 2.1.357).
         self.assertEqual(self.wait([('busy', ()), ('waiting', ())]), ('asked', 2))
+        self.patch(notify, 'waits_for_permission', lambda pid: True)
+        self.assertEqual(self.wait([('busy', ()), ('waiting', ())]), ('permission', 2))
 
     def test_transcript_path(self) -> None:
         self.patch(notify, 'HOME', self.home)
@@ -910,8 +912,9 @@ class Dedupe(TempHome):
         self.assertTrue((self.home / 'until-user' / 'u1').exists())
 
     def test_busy_is_left_alone(self) -> None:
-        self.patch(notify, 'live_status', lambda pid: 'busy')
-        self.assertIn('busy', notify.existing('o/r#1', 'o_r_1'))
+        for status in ('busy', 'shell'):
+            self.patch(notify, 'live_status', lambda pid, status=status: status)
+            self.assertIn('busy', notify.existing('o/r#1', 'o_r_1'))
         self.assertEqual(self.killed, [])
 
     def test_answered_is_left_alone(self) -> None:
@@ -1287,6 +1290,33 @@ class Requests(unittest.TestCase):
         self.assertEqual(check('GET', '/nope', ok)[0], 404)
 
 
+def dialog(ask: str, answer: str | None = None) -> list[dict]:
+    """Transcript lines of a question answered, or dismissed with Escape."""
+    result = {'type': 'tool_result', 'tool_use_id': ask, 'content': answer or notify.REJECTED + '. STOP'}
+    lines = [
+        {
+            'message': {
+                'role': 'assistant',
+                'content': [{
+                    'type': 'tool_use',
+                    'id': ask,
+                    'name': 'AskUserQuestion'
+                }]
+            }
+        },
+        {
+            'message': {
+                'role': 'user',
+                'content': [{
+                    **result, 'is_error': answer is None
+                }]
+            }
+        },
+    ]
+    text = [{'type': 'text', 'text': notify.INTERRUPTED + ' for tool use]'}]
+    return lines + ([] if answer else [{'message': {'role': 'user', 'content': text}}])
+
+
 class OpenSession(TempHome):
 
     SESSION = '0f9f5a3e-1111-4222-8333-444455556666'
@@ -1295,44 +1325,82 @@ class OpenSession(TempHome):
         super().setUp()
         self.patch(daemon, 'STATE', self.home / 'sessions')
         self.patch(daemon, 'MOVED', self.home / 'moved')
+        self.patch(daemon, 'DIALOG_TIMEOUT', 0.3)
         self.patch(daemon.shutil, 'which', lambda name: f'/usr/bin/{name}')
-        self.patch(daemon.time, 'sleep', lambda s: None)
+        self.patch(daemon, 'open_in_vscode', lambda cwd, **k: self.calls.append(('vscode', k)))
+        nm = daemon.notify_mod
+        self.patch(nm, 'LOCKS', self.home / 'locks')
+        self.patch(nm, 'transcript', lambda session, cwd: self.home / 't.jsonl')
+        self.patch(nm, 'live_status', lambda pid: self.status)
+        self.patch(daemon, 'session_status', lambda rec: self.status)
         (self.home / 'sessions').mkdir()
         self.record = self.home / 'sessions' / 'session_x.json'
-        self.record.write_text(
-            json.dumps({
-                'name': 'n',
-                'tmux': 'o_r_1',
-                'cwd': '/w',
-                'session': self.SESSION,
-                'pid': 0
-            }))
+        rec = {'name': 'n', 'github': 'o/r#1', 'tmux': 'o_r_1', 'cwd': '/w', 'session': self.SESSION, 'pid': 0}
+        self.record.write_text(json.dumps(rec))
+        self.write([])
         self.calls, self.status = [], 'waiting'
-        self.patch(daemon, 'session_status', lambda rec: self.status)
+        self.on_escape = lambda: self.write(dialog('q1'), 'idle')
 
         def run(cmd: list, **k: object) -> subprocess.CompletedProcess:
-            self.calls.append(cmd)
-            if 'send-keys' in cmd:
-                self.status = 'idle'
+            self.calls.append(cmd[3])
+            if cmd[3] == 'send-keys':
+                self.on_escape()
             return subprocess.CompletedProcess(cmd, 0, '', '')
 
         self.patch(daemon.subprocess, 'run', run)
 
+    def write(self, lines: list, status: str | None = None) -> None:
+        (self.home / 't.jsonl').write_text(''.join(json.dumps(line) + '\n' for line in lines))
+        self.status = status or getattr(self, 'status', None)
+
+    def marker(self) -> bool:
+        return (self.home / 'moved' / self.SESSION).exists()
+
+    def assert_left_alone(self, code: int) -> None:
+        self.assertEqual(daemon.open_session('session_x')[0], code)
+        self.assertNotIn('kill-session', self.calls)
+        self.assertTrue(self.record.exists())
+        self.assertFalse(self.marker())
+
     def test_question_is_closed_before_the_session_stops(self) -> None:
         self.assertEqual(daemon.open_session('session_x')[0], 200)
-        self.assertEqual([c[3] for c in self.calls if c[0] == 'tmux'], ['send-keys', 'kill-session'])
-        self.assertTrue((self.home / 'moved' / self.SESSION).exists())
-        self.assertTrue(self.calls[-1][-1].endswith(f'/open?session={self.SESSION}'))
+        self.assertEqual(self.calls, ['send-keys', 'kill-session', ('vscode', {'session': self.SESSION})])
+        self.assertTrue(self.marker())
         self.assertFalse(self.record.exists())
 
-    def test_no_question_is_asked_again_when_none_waited(self) -> None:
-        self.status = 'idle'
+    def test_question_closed_earlier_is_asked_again(self) -> None:
+        self.write(dialog('q1'), 'idle')
         self.assertEqual(daemon.open_session('session_x')[0], 200)
-        self.assertFalse((self.home / 'moved').exists())
+        self.assertNotIn('send-keys', self.calls)
+        self.assertTrue(self.marker())
+
+    def test_answered_session_is_not_asked_again(self) -> None:
+        self.write(dialog('q1', 'A'), 'idle')
+        self.assertEqual(daemon.open_session('session_x')[0], 200)
+        self.assertFalse(self.marker())
+
+    def test_escape_that_does_not_arrive_stops_nothing(self) -> None:
+        self.on_escape = lambda: None
+        self.assert_left_alone(500)
+
+    def test_question_missing_from_the_transcript_stops_nothing(self) -> None:
+        self.on_escape = lambda: self.write([], 'idle')
+        self.assert_left_alone(500)
+
+    def test_answer_from_the_phone_meanwhile_stops_nothing(self) -> None:
+        for status in ('busy', 'idle'):
+            self.status = 'waiting'
+            self.on_escape = lambda status=status: self.write(dialog('q1', 'A'), status)
+            self.assert_left_alone(409)
+            self.write([])
 
     def test_working_session_is_left_alone(self) -> None:
         for self.status in ('busy', 'shell'):
-            self.assertEqual(daemon.open_session('session_x')[0], 409)
+            self.assert_left_alone(409)
+        for status in ('idle', 'waiting'):
+            result = {'type': 'tool_result', 'content': 'Command running in background with ID: b1'}
+            self.write([{'message': {'role': 'user', 'content': [result]}}], status)
+            self.assert_left_alone(409)
         self.assertEqual(self.calls, [])
 
 

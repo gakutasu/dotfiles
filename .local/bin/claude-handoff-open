@@ -47,6 +47,7 @@ TARGET = re.compile(r'[\w.-]+/[\w.-]+#\d+')
 WORKING_MAX = 3 * 3600
 REQUESTED = HOME / '.claude' / 'handoff' / 'requested'
 GITHUB_TTL = 60
+DIALOG_TIMEOUT = 8
 TEAMS_TTL = 3600
 TEAMS_RETRY = 300
 PATROL_TTL = 60
@@ -130,29 +131,28 @@ def session_status(rec: dict) -> str | None:
     return (live_session(rec) or {}).get('status')
 
 
-def session_busy(rec: dict) -> bool:
-    """Whether stopping the session would lose work ("shell": idle with background work running)."""
-    return session_status(rec) in ('busy', 'shell')
-
-
-def dismiss_question(rec: dict) -> bool:
-    """Close the question the session waits on; True when there was one.
+def close_dialog(rec: dict) -> tuple[int, str] | None:
+    """Close the question the session waits on, so that VS Code can ask it again. Why not, or None.
 
     Claude Code writes a question to the transcript only once it is answered or dismissed, so
-    stopping the session before that loses it. The marker has handoff_reask.py ask again.
+    stopping the session before that loses it.
     """
-    if session_status(rec) != 'waiting':
-        return False
-    MOVED.mkdir(parents=True, exist_ok=True)
-    (MOVED / rec['session']).write_text('')
-    for _ in range(3):
-        subprocess.run(TMUX + ['send-keys', '-t', f"={rec['tmux']}:", 'Escape'], capture_output=True)
-        deadline = time.time() + 2
-        while time.time() < deadline:
-            if session_status(rec) != 'waiting':
-                return True
-            time.sleep(0.1)
-    return True
+    path = notify_mod.transcript(rec['session'], pathlib.Path(rec['cwd']))
+    answers = notify_mod.last_dialog(path)[0]
+    deadline = time.time() + DIALOG_TIMEOUT
+    pressed = 0.0
+    while time.time() < deadline:
+        state = session_status(rec)
+        now_answers, dismissed = notify_mod.last_dialog(path)
+        if now_answers > answers or state in ('busy', 'shell'):
+            return 409, 'ちょうど答えが届いて、作業を続けています。終わってから開いてください。'
+        if state == 'idle' and dismissed:
+            return None
+        if state == 'waiting' and time.time() - pressed > 2:
+            subprocess.run(TMUX + ['send-keys', '-t', f"={rec['tmux']}:", 'Escape'], capture_output=True)
+            pressed = time.time()
+        time.sleep(0.1)
+    return 500, '質問を VS Code へ移せませんでした。セッションは止めていません。もう一度押してください。'
 
 
 def open_memos() -> dict:
@@ -551,16 +551,30 @@ def check_request(method: str, path: str, headers: dict) -> tuple[int, str] | No
 
 
 def open_session(sid: str | None) -> tuple[int, str]:
-    with open_lock:
+    rec = record(sid)
+    if not rec:
+        return 404, 'このセッションは見つかりません。'
+    # The lock claude-handoff-notify replaces a session under, so the tmux name still means this one.
+    with open_lock, notify_mod.target_lock(rec.get('github') or rec['tmux']):
         rec = record(sid)
         if not rec:
             return 404, 'このセッションは見つかりません。'
-        if session_busy(rec):
+        if session_status(rec) is None and pid_alive(rec.get('pid')):
+            return 500, 'セッションの状態を読めません。もう一度押してください。'
+        if notify_mod.working(rec):
             return 409, 'まだ作業中です。終わってから開いてください。'
         if not shutil.which('code'):
             return 500, 'VS Code（code）が見つかりません。'
-        dismiss_question(rec)
+        if session_status(rec) == 'waiting':
+            refused = close_dialog(rec)
+            if refused:
+                return refused
+        moved = MOVED / rec['session']
+        if notify_mod.last_dialog(notify_mod.transcript(rec['session'], pathlib.Path(rec['cwd'])))[1]:
+            MOVED.mkdir(parents=True, exist_ok=True)
+            moved.write_text('')
         if not stop_tmux(rec):
+            moved.unlink(missing_ok=True)
             return 500, 'tmux のセッションを止められませんでした。'
         open_in_vscode(rec['cwd'], session=rec['session'])
         (STATE / f'{sid}.json').unlink(missing_ok=True)
@@ -610,7 +624,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif url.path == '/has':
             # A session still drafting stays in the browser; moving it would stop its work.
             rec = record(sid)
-            ok = bool(rec) and not session_busy(rec)
+            ok = bool(rec) and not notify_mod.working(rec)
             self.reply(200 if ok else 404, 'yes' if ok else 'no')
         elif url.path == '/open':
             code, text = open_session(sid)
