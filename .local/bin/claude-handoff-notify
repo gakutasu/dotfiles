@@ -24,6 +24,9 @@ With none, and the owner in ALLOWED_OWNERS, a repository that is not a ROS one i
 OWNER/REPO" and exits with NEEDS_CLONE. When GitHub cannot tell whether it is a ROS one, it
 prints "claude-handoff-notify: unknown OWNER/REPO" and exits with UNKNOWN, without a message.
 
+A target keeps one session (TARGETS, with its link): the next request goes on in it. Closed or in
+tmux, it is resumed in tmux; open in VS Code, handoff_reask.py hands it the prompt there.
+
 The session runs on Opus with effort high (rules/model-routing.md, 2026-12-23: no Fable).
 
 The session starts in away mode until the user answers: before launching, this
@@ -33,6 +36,7 @@ writes ~/.cache/claude-bash-guard/until-user/<session uuid>; bash_guard writes
 import argparse
 from collections.abc import Iterator
 import contextlib
+import datetime
 import fcntl
 import functools
 import importlib.machinery
@@ -56,6 +60,8 @@ HOME = pathlib.Path.home()
 STATE = HOME / '.claude' / 'handoff' / 'sessions'
 REQUESTED = HOME / '.claude' / 'handoff' / 'requested'
 LOCKS = HOME / '.claude' / 'handoff' / 'locks'
+TARGETS = HOME / '.claude' / 'handoff' / 'targets'
+INBOX = HOME / '.claude' / 'handoff' / 'inbox'
 SESSIONS = HOME / '.claude' / 'sessions'
 MEMOS = HOME / 'ai-memory' / 'handoff'
 ROS_CACHE = HOME / '.claude' / 'handoff' / 'ros-repos.json'
@@ -100,6 +106,8 @@ TITLES = {
     'triage': '調査メモ',
     'fix': '修正の下書き',
 }
+AGAIN = ('ユーザーからの新しい依頼（claude-handoff-notify が渡した）。このセッションで前に扱った対象の続き。'
+         '前のやり取りを踏まえ、変わった所を確かめてから進める。\n')
 ASK = ('下書きができたら、要点（何の下書きか、中身、決めること）を短く示し、'
        '承認するか直すかを AskUserQuestion で聞いて。'
        '投稿や push など PC の外へ出る操作は、ユーザーが承認するまでしない（draft-session.md が認めるものを除く）。')
@@ -627,13 +635,8 @@ def place_for(repo: str, target: str, title_url: str, dry_run: bool) -> Place:
               (' (owner not allowed)' if place.why == 'not-allowed' else ''))
         if not dry_run:
             text = NEEDS_CLONE_TEXT if place.why == 'needs-clone' else NOT_ALLOWED_TEXT
-            private = repo_private(repo)
-            if place.why == 'needs-clone':
-                message = 'どの ws に clone するか決める' if private else f'{repo} をどの ws に clone するか決める'
-            else:
-                message = '自分で clone するか決める' if private else f'{repo} を自分で clone するか決める'
-            send(ntfy_title(target, text, target, text), 'https://github.com/notifications' if private else title_url,
-                 message)
+            what = 'をどの ws に clone するか決める' if place.why == 'needs-clone' else 'を自分で clone するか決める'
+            send(f'【{target}】{text}', title_url, f'{repo} {what}')
         raise SystemExit(NEEDS_CLONE)
     if place.why == 'unknown':
         print(f'claude-handoff-notify: unknown {repo}')
@@ -740,31 +743,6 @@ def model_args() -> list[str]:
     return ['--model', 'opus', '--effort', 'high']
 
 
-_private: dict = {}
-
-
-def repo_private(repo: str) -> bool:
-    """Whether owner/repo is private; unknown counts as private."""
-    if repo not in _private:
-        try:
-            out = subprocess.run(['gh', 'repo', 'view', repo, '--json', 'isPrivate', '--jq', '.isPrivate'],
-                                 capture_output=True,
-                                 text=True,
-                                 timeout=30,
-                                 stdin=subprocess.DEVNULL)
-            _private[repo] = out.returncode != 0 or out.stdout.strip() != 'false'
-        except (OSError, subprocess.SubprocessError):
-            _private[repo] = True
-    return _private[repo]
-
-
-def ntfy_title(label: str, title: str, target: str | None, fallback: str) -> str:
-    """ntfy.sh keeps messages for hours: no private repository names in them."""
-    if target and repo_private(target.split('#')[0]):
-        return f'【非公開】{fallback}'
-    return f'【{label}】{title}'
-
-
 def transcript(session: str, cwd: pathlib.Path) -> pathlib.Path | None:
     config = pathlib.Path(os.environ.get('CLAUDE_CONFIG_DIR') or HOME / '.claude')
     name = os.environ.get('CLAUDE_CODE_PROJECT_DIR_NAME') if os.environ.get('CLAUDE_CONFIG_DIR') else None
@@ -797,7 +775,8 @@ class Transcript(NamedTuple):
     background: frozenset  # ids of background work started and not ended
 
 
-def read_transcript(path: pathlib.Path | None) -> Transcript:
+def read_transcript(path: pathlib.Path | None, since: float = 0) -> Transcript:
+    """since: when the process started; background work of an earlier one is gone."""
     open_ids, answered, running = set(), False, set()
     try:
         lines = path.read_text().splitlines() if path else []
@@ -805,9 +784,12 @@ def read_transcript(path: pathlib.Path | None) -> Transcript:
         lines = []
     for line in lines:
         try:
-            message = json.loads(line).get('message') or {}
+            entry = json.loads(line)
+            message = entry.get('message') or {}
             content = message.get('content')
         except (ValueError, AttributeError):
+            continue
+        if since and entry_time(entry) < since:
             continue
         if message.get('role') == 'user' and '<task-notification>' in block_text(content):
             running -= set(BG_ENDED.findall(block_text(content)))
@@ -830,6 +812,21 @@ def questions(path: pathlib.Path | None) -> tuple[bool, bool]:
     """Return (an AskUserQuestion waits for an answer, one has been answered) from a transcript."""
     state = read_transcript(path)
     return state.waiting, state.answered
+
+
+def entry_time(entry: dict) -> float:
+    try:
+        return datetime.datetime.fromisoformat(entry['timestamp']).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return float('inf')
+
+
+def started_at(pid: int) -> float:
+    """When the session's process started, in seconds; 0 when unknown."""
+    try:
+        return json.loads((SESSIONS / f'{pid}.json').read_text()).get('startedAt', 0) / 1000
+    except (OSError, ValueError, TypeError):
+        return 0
 
 
 REJECTED = "The user doesn't want to proceed with this tool use"
@@ -872,7 +869,7 @@ def working(rec: dict) -> bool:
     if status is None:
         return False
     path = transcript(rec.get('session') or '', pathlib.Path(rec.get('cwd') or HOME))
-    return status in ('busy', 'shell') or bool(read_transcript(path).background)
+    return status in ('busy', 'shell') or bool(read_transcript(path, started_at(rec.get('pid') or 0)).background)
 
 
 def live_status(pid: int) -> str | None:
@@ -899,7 +896,7 @@ def wait_for_question(pid: int, session: str, cwd: pathlib.Path, timeout: float 
     """
     seen_busy, quiet, deadline = False, 0, time.time() + timeout
     while time.time() < deadline:
-        state = read_transcript(transcript(session, cwd))
+        state = read_transcript(transcript(session, cwd), started_at(pid))
         if state.waiting:
             return 'asked'
         status = live_status(pid)
@@ -1034,8 +1031,50 @@ def gone(rec: dict, alive: dict, now: float) -> bool:
     return not tmux_alive(rec.get('tmux') or '')
 
 
+def target_path(key: str) -> pathlib.Path:
+    return TARGETS / f'{safe_name(key.lower())}.json'
+
+
+def remembered(key: str) -> dict | None:
+    """Return the session that handled the target last, as long as its transcript exists."""
+    try:
+        rec = json.loads(target_path(key).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rec, dict) or not rec.get('session'):
+        return None
+    return rec if transcript(rec['session'], pathlib.Path(rec.get('cwd') or HOME)) else None
+
+
+def remember(key: str, rec: dict) -> None:
+    TARGETS.mkdir(parents=True, exist_ok=True)
+    write_json(target_path(key), {k: v for k, v in rec.items() if k not in ('pid', 'tmux')} | {'key': key})
+
+
+def live_session(session: str) -> dict | None:
+    """~/.claude/sessions/<pid>.json of a running session."""
+    for f in SESSIONS.glob('*.json'):
+        try:
+            rec = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(rec, dict) and rec.get('sessionId') == session and pathlib.Path(f'/proc/{f.stem}').exists():
+            return {**rec, 'pid': int(f.stem)}
+    return None
+
+
+def open_elsewhere(session: str, timeout: float = 10) -> dict | None:
+    """Return the running process of the session, once one ended in tmux has gone."""
+    deadline = time.time() + timeout
+    while True:
+        live = live_session(session)
+        if not live or live.get('entrypoint') == 'claude-vscode' or time.time() > deadline:
+            return live
+        time.sleep(0.2)
+
+
 def existing(github: str | None, tmux_name: str) -> str | None:
-    """Deal with a live session of the same target or name. Returns why to stop, or None to go on."""
+    """End the tmux session of the same target or name, to go on in it. Returns why to stop, or None to go on."""
     alive = tmux_sessions()
     if alive is None:
         return 'could not list the tmux sessions; left them alone'
@@ -1049,18 +1088,47 @@ def existing(github: str | None, tmux_name: str) -> str | None:
             continue
         if working(rec):
             return f"{rec['name']} is busy; left it alone"
-        if answered(rec):
-            return f"{rec['name']} has been answered; left it alone"
-        # Idle and unanswered: the draft changed since that session read it.
+        if answered(rec) and live_status(rec.get('pid') or 0) == 'waiting':
+            return f"{rec['name']} waits for another answer; left it alone"
         kill_tmux(rec['tmux'])
         forget(f, rec)
-        print(f"replaced {rec['name']}")
+        print(f"going on in {rec['name']}")
     if tmux_name in alive and tmux_alive(tmux_name):
         if time.time() - alive[tmux_name] < ORPHAN_AGE:
             return f'{tmux_name} is still starting; left it alone'
         kill_tmux(tmux_name)
         print(f'removed orphan {tmux_name}')
     return None
+
+
+def back_to_away(session: str, seen: bool = False) -> None:
+    """Put the session in away mode until the user acts. seen: no prompt of ours comes first."""
+    UNTIL_USER.mkdir(parents=True, exist_ok=True)
+    flag = until_user_path(session)
+    flag.write_text(str(int(time.time())))
+    for suffix in FLAG_SUFFIXES:
+        flag.with_name(flag.name + suffix).unlink(missing_ok=True)
+    if seen:
+        flag.with_name(flag.name + '.seen').write_text('')
+
+
+def hand_over(session: str, prompt: str, timeout: float = 15) -> bool:
+    """Give the prompt to a session open in VS Code: its handoff_reask.py waits for the file and wakes it."""
+    INBOX.mkdir(parents=True, exist_ok=True)
+    box = INBOX / session
+    tmp = box.with_name(f'.{session}.tmp')
+    tmp.write_text(prompt)
+    os.replace(tmp, box)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not box.exists():
+            return True
+        time.sleep(0.5)
+    try:
+        box.unlink()
+    except FileNotFoundError:
+        return True
+    return False
 
 
 @contextlib.contextmanager
@@ -1107,6 +1175,9 @@ def gc() -> None:
         if name not in known and now - created > ORPHAN_AGE:
             kill_tmux(name)
             print(f'removed orphan {name}')
+    for f in TARGETS.glob('*.json'):
+        if not remembered(f.stem):
+            f.unlink(missing_ok=True)
     flags = sorted(UNTIL_USER.glob('*')) if UNTIL_USER.is_dir() else []
     for flag in flags:
         if not flag.name.startswith('.') and not flag.name.endswith(FLAG_SUFFIXES):
@@ -1138,7 +1209,6 @@ def main() -> None:
         url = task_url(github, kind, args.kind)
         memo = meta = None
         heading = f'{github} の{TITLES[kind]}'
-        title = ntfy_title(args.label or github, TITLES[kind], github, TITLES[kind])
         tmux_name = safe_name(github.lower())
         prompt = TASK_PROMPT.format(title=TITLES[kind], url=url, target=github, kind=kind)
     elif args.memo:
@@ -1150,12 +1220,12 @@ def main() -> None:
         github = targets[0] if targets else None
         url = task_url(github, 'review', None) if github else ''
         heading = meta.get('title') or memo.stem
-        title = ntfy_title(args.label or meta.get('project') or 'handoff', heading, github, '下書きの確認')
         tmux_name = safe_name(memo.stem)
         prompt = MEMO_PROMPT.format(memo=memo)
     else:
         ap.error('MEMO or --task is required')
 
+    record_file = None
     try:
         if not args.dry_run and not TOPIC_FILE.exists():
             sys.exit(f'claude-handoff-notify: put the ntfy topic in {TOPIC_FILE}')
@@ -1172,8 +1242,12 @@ def main() -> None:
         mounts = home_mounts()
         if any(usable(d, mounts) is None for d in (cwd, *add_dirs)):
             sys.exit(f'claude-handoff-notify: {cwd} is on the robot side; no session')
-        name = f'【{args.label or folder_label(cwd)}】{heading}'
-        with target_lock(github or tmux_name):
+        key = github or tmux_name
+        with target_lock(key):
+            before = remembered(key)
+            name = before['name'] if before else f'【{args.label or folder_label(cwd)}】{heading}'
+            if before and usable(pathlib.Path(before['cwd']), mounts):
+                cwd = pathlib.Path(before['cwd'])
             why = existing(github, tmux_name)
             if why:
                 print(why)
@@ -1182,32 +1256,51 @@ def main() -> None:
             if why:
                 print(f'claude-handoff-notify: {why}')
                 if not args.dry_run:
-                    send(title.replace('】', '】信頼の設定に失敗: ', 1), 'https://github.com/notifications',
+                    send(name.replace('】', '】信頼の設定に失敗: ', 1), 'https://github.com/notifications',
                          '~/.claude/.claude.json を確かめる。セッションは起動していない')
                 raise SystemExit(f'claude-handoff-notify: could not mark {cwd} trusted; no session')
-            session = str(uuid.uuid4())
-            UNTIL_USER.mkdir(parents=True, exist_ok=True)
-            until_user_path(session).write_text(str(int(time.time())))
-            cmd = [
-                'env', '-i', *session_env(), claude, '--remote-control', name, '--name', name, '--session-id', session,
-                *model_args(), *(a for d in add_dirs for a in ('--add-dir', str(d))), '--permission-mode', 'auto',
-                prompt
-            ]
-            try:
-                subprocess.run(
-                    TMUX + ['-u', 'new-session', '-d', '-s', tmux_name, '-x', '200', '-y', '50', '-c',
-                            str(cwd), *cmd],
-                    check=True)
-                pid, rec = session_record(session, tmux_name)
-            except (SystemExit, subprocess.CalledProcessError):
-                # The flag stays: should the session have outlived kill_tmux, it keeps it in away mode.
-                kill_tmux(tmux_name)
-                raise
-            url = f"https://claude.ai/code/{rec['bridgeSessionId']}"
-            STATE.mkdir(parents=True, exist_ok=True)
-            record_file = STATE / f"{rec['bridgeSessionId']}.json"
-            write_json(
-                record_file, {
+            opened = open_elsewhere(before['session']) if before else None
+            if opened:
+                # Open in VS Code: a second process on the same session would split its transcript.
+                session, pid, rec = before['session'], opened['pid'], opened
+                url = before['url']
+                if opened.get('status') == 'waiting' or working({**before, 'pid': pid}):
+                    print(f'{name} is open and busy or waits for an answer; left it alone')
+                    return
+                released = until_user_path(session).with_name(session + '.released')
+                free = released.exists() or not until_user_path(session).exists()
+                back_to_away(session, seen=True)
+                if not hand_over(session, AGAIN + prompt):
+                    if free:
+                        released.write_text('')
+                    print(f'{name} is open and does not take requests')
+                    if not args.dry_run:
+                        send(name, url, 'VS Code で開いているセッションに「続きをお願い」と送る')
+                    return
+            else:
+                session = before['session'] if before else str(uuid.uuid4())
+                back_to_away(session)
+                cmd = [
+                    'env', '-i', *session_env(), claude, '--remote-control', name, '--name', name,
+                    '--resume' if before else '--session-id', session, *model_args(),
+                    *(a for d in add_dirs for a in ('--add-dir', str(d))), '--permission-mode', 'auto',
+                    (AGAIN if before else '') + prompt
+                ]
+                try:
+                    subprocess.run(
+                        TMUX +
+                        ['-u', 'new-session', '-d', '-s', tmux_name, '-x', '200', '-y', '50', '-c',
+                         str(cwd), *cmd],
+                        check=True)
+                    pid, rec = session_record(session, tmux_name)
+                except (SystemExit, subprocess.CalledProcessError):
+                    # The flag stays: should the session have outlived kill_tmux, it keeps it in away mode.
+                    kill_tmux(tmux_name)
+                    raise
+                url = f"https://claude.ai/code/{rec['bridgeSessionId']}"
+                STATE.mkdir(parents=True, exist_ok=True)
+                record_file = STATE / f"{rec['bridgeSessionId']}.json"
+                saved = {
                     'name': name,
                     'memo': str(memo) if memo else None,
                     'github': github,
@@ -1217,7 +1310,9 @@ def main() -> None:
                     'pid': pid,
                     'url': url,
                     'started': time.time(),
-                })
+                }
+                write_json(record_file, saved)
+                remember(key, saved)
             if github:
                 # The daemon's "starting" marker; the session record stands in for it now.
                 requested_path(github).unlink(missing_ok=True)
@@ -1227,7 +1322,7 @@ def main() -> None:
                                     pathlib.Path(rec.get('cwd') or cwd),
                                     timeout=3600 if args.task else 900)
         print(f'claude-handoff-notify: {outcome}')
-        if outcome == 'exited':
+        if outcome == 'exited' and record_file:
             record_file.unlink(missing_ok=True)
         note = {
             'asked': None,
@@ -1237,7 +1332,7 @@ def main() -> None:
             'exited': 'セッションが終わった',
         }[outcome]
         if not args.dry_run:
-            title = title if note is None else title.replace('】', f'】{note}: ', 1)
+            title = name if note is None else name.replace('】', f'】{note}: ', 1)
             notify(title, url, 'タップして開く' if note is None else 'タップして様子を見る')
     finally:
         if github:

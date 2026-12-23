@@ -8,14 +8,16 @@ The userscript (userscripts/claude-handoff-open.user.js) calls it with
 GM_xmlhttpRequest and the header X-Claude-Handoff: 1:
   GET  /status?targets=a/b#1,...  states of the targets
   GET  /has?id=session_...        200 when this PC can move the session
-  POST /open?id=session_...       stop the tmux session and resume it in VS Code
+  POST /open?id=session_...       open the session in VS Code, moving it from its tmux
                                   (hooks/handoff_reask.py has it ask its question again)
-  POST /start?github=a/b#1        have a session read an existing draft
+  POST /open?github=a/b#1         the same, for the session that handled the target last
+  POST /start?github=a/b#1        the same with a draft; a new session reads it when there was none
   POST /draft?github=a/b#1        have a session write a draft (only when status() asks for one)
   GET  /claude-handoff-open.user.js  the userscript itself (no header needed)
 Every request must carry Host 127.0.0.1:PORT or localhost:PORT (no DNS rebinding).
 Listens on 127.0.0.1 only. Run by claude-handoff-open.service.
 """
+from collections.abc import Callable
 import http.server
 import importlib.machinery
 import importlib.util
@@ -91,7 +93,14 @@ def record(sid: str | None) -> dict | None:
     if not sid or not ID.fullmatch(sid):
         return None
     f = STATE / f'{sid}.json'
-    return load_json(f, None) if f.exists() else None
+    if f.exists():
+        return load_json(f, None)
+    return next((r for r in remembered_sessions() if (r.get('url') or '').endswith('/' + sid)), None)
+
+
+def remembered_sessions() -> list[dict]:
+    recs = (load_json(f, None) for f in notify_mod.TARGETS.glob('*.json'))
+    return [r for r in recs if isinstance(r, dict) and r.get('session')]
 
 
 def pid_alive(pid: object) -> bool:
@@ -169,20 +178,18 @@ def requested_recently(target: str) -> bool:
 
 
 def session_for(target: str) -> dict | None:
+    """Return the session in tmux on the target, else the one that handled it last."""
     for f in STATE.glob('*.json'):
         rec = load_json(f, {})
         if isinstance(rec, dict) and (rec.get('github') or '').lower() == target.lower() and live_session(rec):
             return rec
-    return None
+    return notify_mod.remembered(target)
 
 
 def start(target: str) -> str | None:
-    """Have a session read an existing draft and ask about it."""
+    """Have a new session read an existing draft and ask about it."""
     if not TARGET.fullmatch(target):
         return None
-    running = session_for(target)
-    if running:
-        return running.get('name')
     if requested_recently(target):
         return target
     memo = open_memos().get(target.lower())
@@ -456,6 +463,17 @@ def status(wanted: list[str] = ()) -> dict:
             session=rec.get('name'),
             url=rec.get('url'))
 
+    known = {(r.get('github') or '').lower(): r for r in remembered_sessions()}
+    for target in {t.lower() for t in wanted} & set(known):
+        live = notify_mod.live_session(known[target]['session']) or {}
+        if live.get('entrypoint') == 'claude-vscode' and live.get('status') in ('busy', 'shell', 'waiting'):
+            waits = live['status'] == 'waiting'
+            put(target,
+                'ready' if waits else 'working',
+                reason='VS Code で質問を出して待っている' if waits else 'VS Code で作業中',
+                session=known[target].get('name'),
+                url=known[target].get('url'))
+
     now = time.time()
     for target, ts in patrol_log_working(PATROL / 'log.jsonl').items():
         if now - ts < WORKING_MAX:
@@ -529,6 +547,9 @@ def status(wanted: list[str] = ()) -> dict:
             entry.update(state='needs_clone', reason=text)
         else:
             entry.update(state='todo', request=True, **(blocked or {'patrol': '動ける（見回りで始める）'}))
+    for target, entry in targets.items():
+        if target in known and 'session' not in entry:
+            entry.update(session=known[target].get('name'), known=True)
     return {'targets': targets, 'notifs': notifs}
 
 
@@ -550,35 +571,57 @@ def check_request(method: str, path: str, headers: dict) -> tuple[int, str] | No
     return None
 
 
-def open_session(sid: str | None) -> tuple[int, str]:
-    rec = record(sid)
+def movable(rec: dict) -> bool:
+    """Whether opening it in VS Code costs no work. One without a tmux is open there already or ended."""
+    return not rec.get('tmux') or not notify_mod.working(rec)
+
+
+def open_session(find: Callable[[], dict | None], drafted: bool = False) -> tuple[int, str]:
+    """Open the session in VS Code. drafted: it has a draft to decide on, so have it ask when it was closed."""
+    rec = find()
     if not rec:
         return 404, 'このセッションは見つかりません。'
-    # The lock claude-handoff-notify replaces a session under, so the tmux name still means this one.
-    with open_lock, notify_mod.target_lock(rec.get('github') or rec['tmux']):
-        rec = record(sid)
+    # The lock claude-handoff-notify starts a session under, so the tmux name still means this one.
+    with open_lock, notify_mod.target_lock(rec.get('key') or rec.get('github') or rec['tmux']):
+        rec = find()
         if not rec:
             return 404, 'このセッションは見つかりません。'
-        if session_status(rec) is None and pid_alive(rec.get('pid')):
-            return 500, 'セッションの状態を読めません。もう一度押してください。'
-        if notify_mod.working(rec):
-            return 409, 'まだ作業中です。終わってから開いてください。'
         if not shutil.which('code'):
             return 500, 'VS Code（code）が見つかりません。'
-        if session_status(rec) == 'waiting':
-            refused = close_dialog(rec)
+        if rec.get('tmux'):
+            refused = leave_tmux(rec)
             if refused:
                 return refused
-        moved = MOVED / rec['session']
-        if notify_mod.last_dialog(notify_mod.transcript(rec['session'], pathlib.Path(rec['cwd'])))[1]:
-            MOVED.mkdir(parents=True, exist_ok=True)
-            moved.write_text('')
-        if not stop_tmux(rec):
-            moved.unlink(missing_ok=True)
-            return 500, 'tmux のセッションを止められませんでした。'
+        elif drafted and not notify_mod.live_session(rec['session']):
+            mark_moved(rec, 'draft')
         open_in_vscode(rec['cwd'], session=rec['session'])
-        (STATE / f'{sid}.json').unlink(missing_ok=True)
+        if rec.get('tmux'):
+            (STATE / f"{rec['url'].rsplit('/', 1)[-1]}.json").unlink(missing_ok=True)
         return 200, f"VS Code で開きました: {rec.get('name')}"
+
+
+def mark_moved(rec: dict, why: str) -> pathlib.Path:
+    MOVED.mkdir(parents=True, exist_ok=True)
+    (MOVED / rec['session']).write_text(why)
+    return MOVED / rec['session']
+
+
+def leave_tmux(rec: dict) -> tuple[int, str] | None:
+    """Stop the tmux session without losing work or its question. Why not, or None."""
+    if session_status(rec) is None and pid_alive(rec.get('pid')):
+        return 500, 'セッションの状態を読めません。もう一度押してください。'
+    if notify_mod.working(rec):
+        return 409, 'まだ作業中です。終わってから開いてください。'
+    if session_status(rec) == 'waiting':
+        refused = close_dialog(rec)
+        if refused:
+            return refused
+    if notify_mod.last_dialog(notify_mod.transcript(rec['session'], pathlib.Path(rec['cwd'])))[1]:
+        mark_moved(rec, 'question')
+    if not stop_tmux(rec):
+        (MOVED / rec['session']).unlink(missing_ok=True)
+        return 500, 'tmux のセッションを止められませんでした。'
+    return None
 
 
 def draft(target: str) -> tuple[int, str]:
@@ -624,14 +667,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif url.path == '/has':
             # A session still drafting stays in the browser; moving it would stop its work.
             rec = record(sid)
-            ok = bool(rec) and not notify_mod.working(rec)
+            ok = bool(rec) and movable(rec)
             self.reply(200 if ok else 404, 'yes' if ok else 'no')
         elif url.path == '/open':
-            code, text = open_session(sid)
+            code, text = open_session(lambda: session_for(github) if github else record(sid))
             self.reply_json(code, {'ok': code == 200, 'text': text})
         elif url.path == '/start':
-            opened = start(github)
-            code, text = (200, f'裏でセッションを立てています: {opened}') if opened else (404, '下書きがありません。')
+            if TARGET.fullmatch(github) and session_for(github):
+                code, text = open_session(lambda: session_for(github), drafted=True)
+            else:
+                opened = start(github)
+                code = 200 if opened else 404
+                text = f'裏でセッションを立てています: {opened}' if opened else '下書きがありません。'
             self.reply_json(code, {'ok': code == 200, 'text': text})
         elif url.path == '/draft':
             code, text = draft(github)

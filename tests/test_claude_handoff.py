@@ -87,6 +87,10 @@ class TempHome(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = pathlib.Path(self.tmp.name)
         self.addCleanup(self.tmp.cleanup)
+        # The sessions the PC remembers and runs are never looked at from here.
+        for module in (notify, daemon.notify_mod):
+            for name in ('TARGETS', 'INBOX', 'SESSIONS'):
+                self.patch(module, name, self.home / name.lower())
 
     def patch(self, target: object, name: str, value: object) -> None:
         p = mock.patch.object(target, name, value)
@@ -205,6 +209,17 @@ class Status(TempHome):
         (self.home / 'patrol').mkdir()
         (self.home / 'memos').mkdir()
         self.patch(daemon, 'github_cache', {})
+
+    def test_session_open_in_vscode_shows(self) -> None:
+        self.patch(daemon, 'github_status', lambda wanted: {'o/r#1': {'state': 'waiting', 'kind': 'pr'}})
+        rec = {'session': 's1', 'github': 'o/r#1', 'name': 'n', 'url': 'https://claude.ai/code/session_x'}
+        daemon.notify_mod.remember('o/r#1', rec)
+        live = {'entrypoint': 'claude-vscode', 'status': 'idle'}
+        self.patch(daemon.notify_mod, 'live_session', lambda session: live)
+        entry = daemon.status(['O/R#1'])['targets']['o/r#1']
+        self.assertEqual((entry['state'], entry['known'], entry['session']), ('waiting', True, 'n'))
+        for live['status'], state in (('waiting', 'ready'), ('busy', 'working')):
+            self.assertEqual(daemon.status(['o/r#1'])['targets']['o/r#1']['state'], state)
 
     def test_repeated_calls_do_not_change_the_cache(self) -> None:
         target = 'o/r#1'
@@ -857,11 +872,22 @@ class Questions(TempHome):
 
         self.patch(notify, 'live_status', status)
         self.patch(notify, 'transcript', lambda session, cwd: None)
-        self.patch(notify, 'read_transcript',
-                   lambda path: notify.Transcript(False, False, frozenset(current.get('step', (None, ()))[1])))
+        self.patch(notify,
+                   'read_transcript',
+                   lambda path, since=0: notify.Transcript(False, False, frozenset(current.get('step', (None,
+                                                                                                        ()))[1])))
         self.patch(notify.time, 'sleep', lambda s: None)
         outcome = notify.wait_for_question(1, 's', self.home, timeout=60)
         return outcome, len(steps) - len(list(polls))
+
+    def test_background_work_of_an_earlier_process_does_not_count(self) -> None:
+        result = {'type': 'tool_result', 'content': 'Command running in background with ID: b1'}
+        entry = {'timestamp': '2026-12-23T00:00:10.000Z', 'message': {'role': 'user', 'content': [result]}}
+        f = self.home / 't.jsonl'
+        f.write_text(json.dumps(entry) + '\n')
+        start = notify.entry_time(entry)
+        self.assertEqual(notify.read_transcript(f, start - 5).background, {'b1'})
+        self.assertEqual(notify.read_transcript(f, start + 5).background, set())
 
     def test_idle_with_background_work_is_not_stopped(self) -> None:
         # The session ended its turn while Codex ran in the background (orion_electrical#48, 2026-12-23).
@@ -917,11 +943,14 @@ class Dedupe(TempHome):
             self.assertIn('busy', notify.existing('o/r#1', 'o_r_1'))
         self.assertEqual(self.killed, [])
 
-    def test_answered_is_left_alone(self) -> None:
-        self.patch(notify, 'live_status', lambda pid: 'idle')
+    def test_answered_goes_on_unless_it_asks_again(self) -> None:
         (self.home / 'until-user' / 'u1.released').write_text('')
-        self.assertIn('answered', notify.existing('o/r#1', 'o_r_1'))
+        self.patch(notify, 'live_status', lambda pid: 'waiting')
+        self.assertIn('waits for another answer', notify.existing('o/r#1', 'o_r_1'))
         self.assertEqual(self.killed, [])
+        self.patch(notify, 'live_status', lambda pid: 'idle')
+        self.assertIsNone(notify.existing('o/r#1', 'o_r_1'))
+        self.assertEqual(self.killed, ['o_r_1'])
 
     def test_tmux_listing_failure_leaves_records(self) -> None:
         self.patch(notify, 'tmux_sessions', lambda: None)
@@ -981,6 +1010,16 @@ class Gc(TempHome):
             f = self.until / (session + suffix)
             f.write_text('0')
             os.utime(f, (time.time() - age, time.time() - age))
+
+    def test_remembered_session_goes_with_its_transcript(self) -> None:
+        self.patch(notify, 'HOME', self.home)
+        with mock.patch.dict(os.environ, {'CLAUDE_CONFIG_DIR': str(self.home)}):
+            for n in '12':
+                notify.remember(f'o/r#{n}', {'session': f's{n}', 'cwd': '/'})
+            (self.home / 'projects' / 'all').mkdir(parents=True)
+            (self.home / 'projects' / 'all' / 's1.jsonl').write_text('')
+            notify.gc()
+        self.assertEqual([f.name for f in notify.TARGETS.glob('*')], ['o_r_1.json'])
 
     def test_unreleased_flags_stay(self) -> None:
         f = self.record('old', time.time() - notify.MAX_AGE - 10)
@@ -1066,7 +1105,6 @@ class NotifyMain(TempHome):
         self.patch(notify, 'MEMOS', self.home / 'memos')
         self.patch(notify, 'REQUESTED', self.home / 'requested')
         self.patch(notify, 'TOPIC_FILE', self.home / 'no-topic')
-        self.patch(notify, '_private', {'o/r': True})
         (self.home / 'requested').mkdir()
         marker = notify.requested_path('o/r#1')
         marker.write_text('{}')
@@ -1076,7 +1114,7 @@ class NotifyMain(TempHome):
                 notify.main()
         self.assertFalse(marker.exists())
 
-    def start(self, *argv: str, private: bool = False) -> None:
+    def start(self, *argv: str) -> None:
         """Run main with tmux, claude and ntfy faked; fills self.tmux, self.sent and self.out."""
         self.patch(notify, 'HOME', self.home)
         self.config = self.home / '.claude'
@@ -1091,7 +1129,6 @@ class NotifyMain(TempHome):
         self.patch(notify, 'ALLOWED_OWNERS', ('o', 'sbgisen'))
         (self.home / 'topic').write_text('t')
         self.patch(notify, 'TOPIC_FILE', self.home / 'topic')
-        self.patch(notify, 'repo_private', lambda repo: private)
         self.patch(notify, 'gh_json', lambda path: self.gh.get(path))
         self.patch(notify, 'home_mounts', lambda: [])
         self.patch(notify, 'existing', lambda github, tmux_name: None)
@@ -1139,7 +1176,7 @@ class NotifyMain(TempHome):
             self.start('--task', 'sbgisen/albion#250', '--kind', kind)
             self.assertEqual(self.opened(self.tmux[0]),
                              (self.home / 'albion', f'【albion】sbgisen/albion#250 の{text}', []))
-            self.assertEqual(self.sent[0][0], f'【sbgisen/albion#250】{text}')
+            self.assertEqual(self.sent[0][0], f'【albion】sbgisen/albion#250 の{text}')
 
     def test_other_workspaces_are_added(self) -> None:
         git_clone(self.home / 'albion' / 'src' / 'livox', 'git@github.com:o/livox.git')
@@ -1166,13 +1203,12 @@ class NotifyMain(TempHome):
         self.assertFalse((self.home / 'work').exists())
         self.assertEqual(self.sent[0][:2], ('【o/drv#3】ws に clone が要る', 'https://github.com/o/drv/pull/3'))
 
-    def test_needs_clone_message_hides_a_private_repository(self) -> None:
+    def test_needs_clone_message_names_the_target(self) -> None:
         self.gh = {'repos/o/drv/git/trees/HEAD?recursive=1': {'tree': [{'path': 'package.xml'}]}}
         with self.assertRaises(SystemExit) as raised:
-            self.start('--task', 'o/drv#3', '--kind', 'fix', private=True)
+            self.start('--task', 'o/drv#3', '--kind', 'fix')
         self.assertEqual(raised.exception.code, notify.NEEDS_CLONE)
-        self.assertEqual(self.sent[0][:2], ('【非公開】ws に clone が要る', 'https://github.com/notifications'))
-        self.assertNotIn('drv', self.sent[0][2])
+        self.assertEqual(self.sent[0][0], '【o/drv#3】ws に clone が要る')
         with self.assertRaises(SystemExit):
             self.start('--dry-run', '--task', 'o/drv#3', '--kind', 'fix')
         self.assertEqual(self.sent, [])
@@ -1251,11 +1287,82 @@ class NotifyMain(TempHome):
         self.assertIn('another repository', str(raised.exception.code))
         self.assertEqual(self.tmux, [])
 
-    def test_private_title(self) -> None:
-        self.patch(notify, '_private', {'sbgisen-confidential/x': True, 'o/r': False})
-        target = 'sbgisen-confidential/x#1'
-        self.assertEqual(notify.ntfy_title(target, 't', target, 'k'), '【非公開】k')
-        self.assertEqual(notify.ntfy_title('o/r#1', 't', 'o/r#1', 'k'), '【o/r#1】t')
+    def workspace(self) -> None:
+        self.gh = {}
+        git_clone(self.home / 'work' / 'r', 'https://github.com/o/r.git')
+
+    def arg(self, name: str) -> str | None:
+        cmd = self.tmux[0]
+        return cmd[cmd.index(name) + 1] if name in cmd else None
+
+    def transcript_of(self, session: str) -> None:
+        d = self.home / '.claude' / 'projects' / 'all'
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f'{session}.jsonl').write_text('')
+
+    def test_message_title_is_the_session_name(self) -> None:
+        self.workspace()
+        self.start('--task', 'o/r#1', '--kind', 'review')
+        self.assertEqual(self.sent[0][0], self.arg('--name'))
+        self.assertIn('o/r#1', self.sent[0][0])
+
+    def test_next_request_goes_on_in_the_same_session(self) -> None:
+        self.workspace()
+        self.start('--task', 'o/r#1', '--kind', 'review')
+        first, name = self.arg('--session-id'), self.arg('--name')
+        self.transcript_of(first)
+        flag = self.home / '.claude' / 'until_user' / first
+        flag.with_name(first + '.released').write_text('')
+        self.start('--task', 'O/R#1', '--kind', 'follow')
+        self.assertEqual((self.arg('--resume'), self.arg('--session-id')), (first, None))
+        self.assertEqual((self.arg('--name'), self.sent[0][0]), (name, name))
+        self.assertTrue(self.tmux[0][-1].startswith(notify.AGAIN))
+        # Nobody watches the new turn: away mode is on again.
+        self.assertTrue(flag.exists())
+        self.assertFalse(flag.with_name(first + '.released').exists())
+        self.start('--task', 'o/r#2', '--kind', 'review')
+        self.assertIsNotNone(self.arg('--session-id'))
+
+    def test_session_whose_transcript_is_gone_is_not_resumed(self) -> None:
+        self.workspace()
+        self.start('--task', 'o/r#1', '--kind', 'review')
+        self.start('--task', 'o/r#1', '--kind', 'review')
+        self.assertIsNone(self.arg('--resume'))
+
+    def test_session_open_in_vscode_gets_the_request_there(self) -> None:
+        self.workspace()
+        self.start('--task', 'o/r#1', '--kind', 'review')
+        session = self.arg('--session-id')
+        self.transcript_of(session)
+        live = {'sessionId': session, 'entrypoint': 'claude-vscode', 'status': 'idle', 'pid': 1}
+        given = []
+        self.patch(notify, 'open_elsewhere', lambda s: live if s == session else None)
+        self.patch(notify, 'hand_over', lambda s, prompt: given.append((s, prompt)) or True)
+        self.start('--task', 'o/r#1', '--kind', 'follow')
+        self.assertEqual((self.tmux, given[0][0], len(self.sent)), ([], session, 1))
+        self.assertIn('「follow」', given[0][1])
+        self.assertTrue((self.home / '.claude' / 'until_user' / (session + '.seen')).exists())
+        # One the user works in, or that waits for an answer, is left alone.
+        for live['status'] in ('busy', 'waiting'):
+            self.patch(notify, 'live_status', lambda pid: live['status'])
+            self.start('--task', 'o/r#1', '--kind', 'follow')
+            self.assertEqual((self.tmux, len(given), self.sent), ([], 1, []))
+
+    def test_request_not_taken_keeps_the_mode(self) -> None:
+        self.workspace()
+        self.start('--task', 'o/r#1', '--kind', 'review')
+        session = self.arg('--session-id')
+        self.transcript_of(session)
+        live = {'sessionId': session, 'entrypoint': 'claude-vscode', 'status': 'idle', 'pid': 1}
+        self.patch(notify, 'open_elsewhere', lambda s: live)
+        self.patch(notify, 'hand_over', lambda s, prompt: False)
+        released = self.home / '.claude' / 'until_user' / (session + '.released')
+        self.start('--task', 'o/r#1', '--kind', 'follow')
+        self.assertFalse(released.exists())
+        released.write_text('')
+        self.start('--task', 'o/r#1', '--kind', 'follow')
+        self.assertTrue(released.exists())
+        self.assertEqual((self.tmux, len(self.sent)), ([], 1))
 
 
 class Reasons(unittest.TestCase):
@@ -1336,6 +1443,7 @@ class OpenSession(TempHome):
         (self.home / 'sessions').mkdir()
         self.record = self.home / 'sessions' / 'session_x.json'
         rec = {'name': 'n', 'github': 'o/r#1', 'tmux': 'o_r_1', 'cwd': '/w', 'session': self.SESSION, 'pid': 0}
+        rec['url'] = 'https://claude.ai/code/session_x'
         self.record.write_text(json.dumps(rec))
         self.write([])
         self.calls, self.status = [], 'waiting'
@@ -1357,26 +1465,26 @@ class OpenSession(TempHome):
         return (self.home / 'moved' / self.SESSION).exists()
 
     def assert_left_alone(self, code: int) -> None:
-        self.assertEqual(daemon.open_session('session_x')[0], code)
+        self.assertEqual(daemon.open_session(lambda: daemon.record('session_x'))[0], code)
         self.assertNotIn('kill-session', self.calls)
         self.assertTrue(self.record.exists())
         self.assertFalse(self.marker())
 
     def test_question_is_closed_before_the_session_stops(self) -> None:
-        self.assertEqual(daemon.open_session('session_x')[0], 200)
+        self.assertEqual(daemon.open_session(lambda: daemon.record('session_x'))[0], 200)
         self.assertEqual(self.calls, ['send-keys', 'kill-session', ('vscode', {'session': self.SESSION})])
         self.assertTrue(self.marker())
         self.assertFalse(self.record.exists())
 
     def test_question_closed_earlier_is_asked_again(self) -> None:
         self.write(dialog('q1'), 'idle')
-        self.assertEqual(daemon.open_session('session_x')[0], 200)
+        self.assertEqual(daemon.open_session(lambda: daemon.record('session_x'))[0], 200)
         self.assertNotIn('send-keys', self.calls)
         self.assertTrue(self.marker())
 
     def test_answered_session_is_not_asked_again(self) -> None:
         self.write(dialog('q1', 'A'), 'idle')
-        self.assertEqual(daemon.open_session('session_x')[0], 200)
+        self.assertEqual(daemon.open_session(lambda: daemon.record('session_x'))[0], 200)
         self.assertFalse(self.marker())
 
     def test_escape_that_does_not_arrive_stops_nothing(self) -> None:
@@ -1393,6 +1501,24 @@ class OpenSession(TempHome):
             self.on_escape = lambda status=status: self.write(dialog('q1', 'A'), status)
             self.assert_left_alone(409)
             self.write([])
+
+    def test_remembered_session_is_opened_again(self) -> None:
+        rec = json.loads(self.record.read_text())
+        daemon.notify_mod.remember('o/r#1', rec)
+        self.record.unlink()
+        self.status = 'busy'
+        for find in (lambda: daemon.record('session_x'), lambda: daemon.session_for('O/R#1')):
+            self.calls.clear()
+            self.assertEqual(daemon.open_session(find)[0], 200)
+            self.assertEqual(self.calls, [('vscode', {'session': self.SESSION})])
+            self.assertFalse(self.marker())
+        # Closed with a draft to decide on: it asks by itself. Open in VS Code, it is only shown.
+        self.assertEqual(daemon.open_session(lambda: daemon.session_for('o/r#1'), drafted=True)[0], 200)
+        self.assertEqual((self.home / 'moved' / self.SESSION).read_text(), 'draft')
+        (self.home / 'moved' / self.SESSION).unlink()
+        self.patch(daemon.notify_mod, 'live_session', lambda session: {'status': 'idle'})
+        self.assertEqual(daemon.open_session(lambda: daemon.session_for('o/r#1'), drafted=True)[0], 200)
+        self.assertFalse(self.marker())
 
     def test_working_session_is_left_alone(self) -> None:
         for self.status in ('busy', 'shell'):
@@ -1426,6 +1552,46 @@ class Reask(TempHome):
         self.assertEqual(first.returncode, 2)
         self.assertIn('AskUserQuestion', first.stderr)
         self.assertEqual(self.run_hook(stdin).returncode, 0)
+
+    def waiting(self, session: str) -> subprocess.Popen:
+        base = self.home / '.claude'
+        (base / 'handoff' / 'targets').mkdir(parents=True, exist_ok=True)
+        (base / 'handoff' / 'inbox').mkdir(exist_ok=True)
+        (base / 'sessions').mkdir(exist_ok=True)
+        (base / 'handoff' / 'targets' / 't.json').write_text(json.dumps({'session': OpenSession.SESSION}))
+        self.claude = subprocess.Popen(['sleep', '60'])
+        self.addCleanup(self.claude.wait)
+        self.addCleanup(self.claude.kill)
+        (base / 'sessions' / f'{self.claude.pid}.json').write_text(json.dumps({'sessionId': session}))
+        env = {**os.environ, 'HOME': str(self.home), 'CLAUDE_CODE_ENTRYPOINT': 'claude-vscode'}
+        p = subprocess.Popen([sys.executable, str(self.HOOK)],
+                             stdin=subprocess.PIPE,
+                             stderr=subprocess.PIPE,
+                             text=True,
+                             env=env)
+        p.stdin.write(json.dumps({'session_id': session}))
+        p.stdin.close()
+        p.stdin = None
+        return p
+
+    def test_waits_for_the_next_request(self) -> None:
+        p = self.waiting(OpenSession.SESSION)
+        time.sleep(0.5)
+        self.assertIsNone(p.poll())
+        self.patch(notify, 'INBOX', self.home / '.claude' / 'handoff' / 'inbox')
+        self.assertTrue(notify.hand_over(OpenSession.SESSION, 'follow it', timeout=8))
+        self.assertEqual((p.communicate(timeout=5)[1], p.returncode), ('follow it\n', 2))
+
+    def test_waiter_ends_with_its_session(self) -> None:
+        p = self.waiting(OpenSession.SESSION)
+        time.sleep(0.5)
+        self.claude.kill()
+        self.claude.wait()
+        self.assertEqual((p.communicate(timeout=8)[1], p.returncode), ('', 0))
+
+    def test_other_sessions_do_not_wait(self) -> None:
+        p = self.waiting('1' + OpenSession.SESSION[1:])
+        self.assertEqual((p.communicate(timeout=5)[1], p.returncode), ('', 0))
 
     def test_other_input_does_nothing(self) -> None:
         for stdin in ('', '[]', '{}', json.dumps({'session_id': '../x'})):

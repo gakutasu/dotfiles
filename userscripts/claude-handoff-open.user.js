@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
 // @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      20
+// @version      21
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
@@ -128,8 +128,10 @@
   const action = (s) => {
     const id = s.url?.match(/session_[A-Za-z0-9]+/)?.[0];
     if (id) return [`/open?id=${id}`, 'VS Code で開く'];
-    if (s.start) return [`/start?github=${encodeURIComponent(s.target)}`, 'Claude Code で開く'];
-    if (s.request) return [`/draft?github=${encodeURIComponent(s.target)}`, 'Claude Code で下書き'];
+    if (s.start) return [`/start?github=${encodeURIComponent(s.target)}`, s.known ? '前のセッションを VS Code で開く' : 'Claude Code で開く'];
+    // s.known: a session that handled it before can be opened again.
+    if (s.known && !s.request) return [`/open?github=${encodeURIComponent(s.target)}`, '前のセッションを VS Code で開く'];
+    if (s.request) return [`/draft?github=${encodeURIComponent(s.target)}`, s.known ? '前のセッションで続ける' : 'Claude Code で下書き'];
     return [null, null];
   };
 
@@ -201,7 +203,7 @@
   const badge = (s) => {
     const [text, tone] = LABELS[s.state] || [s.state, 'neutral'];
     const [path, does] = action(s);
-    const run = !s.url && !s.start && path;
+    const run = s.request && path;
     const group = document.createElement('span');
     group.className = 'chb-group claude-handoff-btn';
     const el = document.createElement(path && !run ? 'a' : 'span');
