@@ -1,7 +1,7 @@
 #!/bin/sh
 # Visual Studio Code from the Microsoft apt repository (deb822 source, and the
 # keyring path VS Code's own postinst uses), plus python3-venv for the Python
-# extension. The one-line vscode.list written by ubuntu_setup is removed so apt
+# extension, and links that open in the system browser. The one-line vscode.list written by ubuntu_setup is removed so apt
 # does not see the source twice. Safe to re-run.
 
 set -eu
@@ -48,9 +48,19 @@ install_code() {
     ensure_apt_packages code python3-venv
 }
 
+open_links_in_browser() {
+    section "VS Code links in the system browser"
+    if changed="$(python3 "$DOTFILES_DIR/lib/vscode_settings.py")"; then
+        log_ok "settings.json (${changed:-already set})"
+    else
+        log_warn "could not change the VS Code settings"
+    fi
+}
+
 main() {
     add_microsoft_repo
     install_code
+    open_links_in_browser
 }
 
 main "$@"

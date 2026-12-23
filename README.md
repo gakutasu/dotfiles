@@ -31,6 +31,7 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 ├── lib/claude_migrate.py           # フォルダ別だった Claude Code の履歴とメモリを共通フォルダへ移行(claude.sh から実行)
 ├── lib/handoff_link.py             # 「作業中」の共有(claude-handoff-open と claude-handoff-notify が使う。置き場は ai-memory の refs/handoff/)
 ├── lib/tampermonkey.py             # userscript を自動で取り込ませる Chrome ポリシーを作る(claude-handoff.sh から実行)
+├── lib/vscode_settings.py          # VS Code のリンクを既定のブラウザで開く設定を全プロファイルに入れる(vscode.sh から実行)
 ├── lib/memsync/                    # メモリと引き継ぎメモをマシン間、Claude Code と Codex の間で同期(.claude/hooks/memory_sync.py から実行)
 ├── tests/memsync/                  # lib/memsync のテスト(unittest)
 ├── modules/                        # 実行順に記載。すべて再実行可
@@ -41,7 +42,7 @@ sh ~/dotfiles/modules/claude.sh       # 単体実行
 │   ├── cli-tools.sh                # fzf、silversearcher-ag、ifmetric、sshfs、nmap、arp-scan、avahi-utils、nbtscan
 │   ├── terminator.sh               # Terminator と設定リンク
 │   ├── chrome.sh                   # Google Chrome(公式 .deb、apt ソースは .deb が登録)
-│   ├── vscode.sh                   # VS Code(Microsoft apt)、python3-venv
+│   ├── vscode.sh                   # VS Code(Microsoft apt)、python3-venv、リンクを既定のブラウザで開く設定
 │   ├── slack.sh                    # Slack(公式 .deb、snap は削除)
 │   ├── gitkraken.sh                # GitKraken(公式 .deb、snap は削除)
 │   ├── vlc.sh                      # VLC、ffmpeg、ffmpegthumbnailer
