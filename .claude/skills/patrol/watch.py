@@ -25,21 +25,24 @@ Only one watcher runs. The lock file holds the watcher's pid and the pid of
 the claude process it runs under. A new watcher leaves a watcher of the same
 claude alone, and stops one left over from another (ended) session.
 """
+from datetime import datetime
+from datetime import timedelta
+from datetime import timezone
 import fcntl
 import json
 import os
+from pathlib import Path
 import re
 import signal
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from typing import Any, TextIO
 
-STATE_DIR = Path.home() / ".claude" / "patrol"
-STATE_FILE = STATE_DIR / "watch.json"
-LOCK_FILE = STATE_DIR / "watch.lock"
-HANDOFF = Path(os.environ.get("AI_MEMORY_REPO", Path.home() / "ai-memory")) / "handoff"
+STATE_DIR = Path.home() / '.claude' / 'patrol'
+STATE_FILE = STATE_DIR / 'watch.json'
+LOCK_FILE = STATE_DIR / 'watch.lock'
+HANDOFF = Path(os.environ.get('AI_MEMORY_REPO', Path.home() / 'ai-memory')) / 'handoff'
 HEAD_INTERVAL = 600
 ERROR_INTERVAL = 3600
 MIN_POLL = 60
@@ -47,109 +50,111 @@ DONE_DAYS = 30
 OVERLAP = timedelta(minutes=15)
 TAKEOVER_WAIT = 15
 SELF = os.path.realpath(__file__)
-QUIET_REASONS = {"ci_activity", "state_change", "security_alert"}
-PR_LINE = re.compile(r"PR:\s*\S*?([\w.-]+/[\w.-]+)#(\d+)")
+QUIET_REASONS = {'ci_activity', 'state_change', 'security_alert'}
+PR_LINE = re.compile(r'PR:\s*\S*?([\w.-]+/[\w.-]+)#(\d+)')
 
 
-def gh_json(path):
-    proc = subprocess.run(["gh", "api", "-i", path], capture_output=True, text=True, timeout=60)
+def gh_json(path: str) -> tuple[dict[str, str], Any]:
+    proc = subprocess.run(['gh', 'api', '-i', path], capture_output=True, text=True, timeout=60)
     if proc.returncode != 0:
         lines = (proc.stderr or proc.stdout).strip().splitlines()
-        raise RuntimeError(lines[-1] if lines else "gh failed")
+        raise RuntimeError(lines[-1] if lines else 'gh failed')
     return parse_response(proc.stdout)
 
 
-def parse_response(text):
-    head, sep, body = text.partition("\r\n\r\n")
+def parse_response(text: str) -> tuple[dict[str, str], Any]:
+    head, sep, body = text.partition('\r\n\r\n')
     if not sep:
-        head, _, body = text.partition("\n\n")
+        head, _, body = text.partition('\n\n')
     headers = {}
     for line in head.splitlines()[1:]:
-        key, _, value = line.partition(":")
+        key, _, value = line.partition(':')
         headers[key.strip().lower()] = value.strip()
-    return headers, json.loads(body or "null")
+    return headers, json.loads(body or 'null')
 
 
-def iso(dt):
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+def iso(dt: datetime) -> str:
+    return dt.strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def pr_ref(subject_url, repo):
-    tail = (subject_url or "").rstrip("/").rsplit("/", 1)[-1]
-    return f"{repo}#{tail}" if tail.isdigit() else repo
+def pr_ref(subject_url: str | None, repo: str) -> str:
+    tail = (subject_url or '').rstrip('/').rsplit('/', 1)[-1]
+    return f'{repo}#{tail}' if tail.isdigit() else repo
 
 
-def new_notifications(items, seen):
+def new_notifications(items: list[dict], seen: dict[str, str]) -> tuple[list[str], dict[str, str]]:
     """Return event lines for threads not seen at this updated_at, and the new seen map."""
     lines, seen = [], dict(seen)
-    for n in sorted(items, key=lambda n: n.get("updated_at", "")):
-        tid, updated = str(n.get("id")), n.get("updated_at", "")
+    for n in sorted(items, key=lambda n: n.get('updated_at', '')):
+        tid, updated = str(n.get('id')), n.get('updated_at', '')
         if seen.get(tid) == updated:
             continue
         seen[tid] = updated
-        reason = n.get("reason", "?")
+        reason = n.get('reason', '?')
         if reason in QUIET_REASONS:
             continue
-        repo = (n.get("repository") or {}).get("full_name", "?")
-        subject = n.get("subject") or {}
-        ref = pr_ref(subject.get("url"), repo)
-        title = " ".join((subject.get("title") or "").split())[:80]
+        repo = (n.get('repository') or {}).get('full_name', '?')
+        subject = n.get('subject') or {}
+        ref = pr_ref(subject.get('url'), repo)
+        title = ' '.join((subject.get('title') or '').split())[:80]
         lines.append(f"EVENT notification {reason} {ref} {title} {subject.get('url') or ''}".rstrip())
     return lines, seen
 
 
-def draft_refs(handoff, now, done_days=DONE_DAYS):
+def draft_refs(handoff: Path, now: float, done_days: float = DONE_DAYS) -> set[str]:
     """PRs named in review drafts: open ones, and recent ones in done/."""
     refs = set()
-    candidates = list(handoff.glob("*-review.md"))
+    candidates = list(handoff.glob('*-review.md'))
     cutoff = now - done_days * 86400
-    candidates += [p for p in (handoff / "done").glob("*-review.md") if p.stat().st_mtime >= cutoff]
+    candidates += [p for p in (handoff / 'done').glob('*-review.md') if p.stat().st_mtime >= cutoff]
     for path in candidates:
         try:
-            text = path.read_text(errors="ignore")
+            text = path.read_text(errors='ignore')
         except OSError:
             continue
         m = PR_LINE.search(text)
         if m:
-            refs.add(f"{m.group(1)}#{m.group(2)}")
+            refs.add(f'{m.group(1)}#{m.group(2)}')
     return refs
 
 
-def head_events(known, current):
-    """known: last head per PR (full sha); current: {ref: sha or None}.
-    Returns event lines and the updated map. First sight is recorded silently."""
+def head_events(known: dict[str, str], current: dict[str, str | None]) -> tuple[list[str], dict[str, str]]:
+    """Return event lines and the updated map of heads. First sight is recorded silently.
+
+    known: last head per PR (full sha); current: {ref: sha or None}.
+    """
     lines, known = [], dict(known)
     for ref, new in sorted(current.items()):
         if not new:
             continue
         old = known.get(ref)
         if old and old != new:
-            lines.append(f"EVENT head {ref} {old[:7]}..{new[:7]}")
+            lines.append(f'EVENT head {ref} {old[:7]}..{new[:7]}')
         known[ref] = new
     return lines, known
 
 
-def load(path, default):
+def load(path: Path, default: dict) -> dict:
     try:
         return json.loads(path.read_text())
     except (OSError, ValueError):
         return default
 
 
-def save(path, data):
+def save(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp = path.with_name(path.name + f'.{os.getpid()}.tmp')
     tmp.write_text(json.dumps(data))
     os.replace(tmp, path)
 
 
-def current_heads(refs):
+def current_heads(refs: set[str]) -> tuple[dict[str, str | None], list[str]]:
     out, failed = {}, []
     for ref in sorted(refs):
-        repo, _, number = ref.partition("#")
+        repo, _, number = ref.partition('#')
         try:
-            _, pr = gh_json(f"repos/{repo}/pulls/{number}")
-            out[ref] = pr["head"]["sha"] if pr.get("state") == "open" else None
+            _, pr = gh_json(f'repos/{repo}/pulls/{number}')
+            out[ref] = pr['head']['sha'] if pr.get('state') == 'open' else None
         except Exception:
             out[ref] = None
             failed.append(ref)
@@ -157,21 +162,23 @@ def current_heads(refs):
 
 
 class Errors:
-    def __init__(self, state):
+
+    def __init__(self, state: dict) -> None:
         self.state = state
 
-    def report(self, what, exc):
+    def report(self, what: str, exc: Exception) -> None:
         now = time.time()
-        if now - self.state.get("last_error", 0) >= ERROR_INTERVAL:
-            self.state["last_error"] = now
-            emit([f"WATCH error {what}: {type(exc).__name__}: {str(exc)[:200]}"])
+        if now - self.state.get('last_error', 0) >= ERROR_INTERVAL:
+            self.state['last_error'] = now
+            emit([f'WATCH error {what}: {type(exc).__name__}: {str(exc)[:200]}'])
 
 
 class Out:
-    def __init__(self):
+
+    def __init__(self) -> None:
         self.count = 0
 
-    def emit(self, lines):
+    def emit(self, lines: list[str]) -> None:
         for line in lines:
             print(line, flush=True)
             self.count += 1
@@ -180,50 +187,52 @@ class Out:
 OUT = Out()
 
 
-def emit(lines):
+def emit(lines: list[str]) -> None:
     OUT.emit(lines)
 
 
-def poll_notifications(state):
+def poll_notifications(state: dict) -> int:
     now = datetime.now(timezone.utc)
-    since = state.get("since") or iso(now)
-    headers, items = gh_json(f"notifications?all=true&participating=true&since={since}&per_page=50")
-    lines, seen = new_notifications(items or [], state.get("seen", {}))
+    since = state.get('since') or iso(now)
+    headers, items = gh_json(f'notifications?all=true&participating=true&since={since}&per_page=50')
+    lines, seen = new_notifications(items or [], state.get('seen', {}))
     emit(lines)
     cutoff = iso(now - timedelta(days=7))
-    state["seen"] = {k: v for k, v in seen.items() if v >= cutoff}
-    state["since"] = iso(now - OVERLAP)
-    return max(MIN_POLL, int(headers.get("x-poll-interval", MIN_POLL)))
+    state['seen'] = {k: v for k, v in seen.items() if v >= cutoff}
+    state['since'] = iso(now - OVERLAP)
+    return max(MIN_POLL, int(headers.get('x-poll-interval', MIN_POLL)))
 
 
-def poll_heads(state):
+def poll_heads(state: dict) -> None:
     refs = draft_refs(HANDOFF, time.time())
     current, failed = current_heads(refs)
-    lines, known = head_events(state.get("heads", {}), current)
+    lines, known = head_events(state.get('heads', {}), current)
     emit(lines)
-    state["heads"] = {r: s for r, s in known.items() if r in refs}
+    state['heads'] = {r: s for r, s in known.items() if r in refs}
     if failed and len(failed) == len(refs):
-        raise RuntimeError(f"could not read {len(failed)} pull requests")
+        raise RuntimeError(f'could not read {len(failed)} pull requests')
 
 
-def is_watcher(pid):
-    """True when the process runs this very script (paths resolved from its cwd)."""
+def is_watcher(pid: int) -> bool:
+    """Whether the process runs this very script (paths resolved from its cwd)."""
     try:
-        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
-        cwd = os.readlink(f"/proc/{pid}/cwd")
+        cmdline = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
+        cwd = os.readlink(f'/proc/{pid}/cwd')
     except OSError:
         return False
     for arg in cmdline[1:]:
-        if arg.endswith(b"watch.py"):
+        if arg.endswith(b'watch.py'):
             path = os.path.join(cwd, os.fsdecode(arg))
             if os.path.realpath(path) == SELF:
                 return True
     return False
 
 
-def stop_watcher(pid):
-    """Send SIGTERM only if pid still runs this script; a pidfd pins the process
-    so a reused pid cannot receive the signal."""
+def stop_watcher(pid: int) -> bool:
+    """Send SIGTERM only if pid still runs this script.
+
+    A pidfd pins the process so a reused pid cannot receive the signal.
+    """
     try:
         fd = os.pidfd_open(pid)
     except (AttributeError, OSError):
@@ -239,20 +248,20 @@ def stop_watcher(pid):
         os.close(fd)
 
 
-def parent_of(pid):
+def parent_of(pid: int) -> int:
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text()
+        stat = Path(f'/proc/{pid}/stat').read_text()
     except OSError:
         return 0
-    return int(stat.rpartition(")")[2].split()[1])
+    return int(stat.rpartition(')')[2].split()[1])
 
 
-def owner_claude(pid=None):
+def owner_claude(pid: int | None = None) -> int:
     """Pid of the nearest ancestor named claude, or 0."""
     pid = parent_of(pid or os.getpid())
     while pid > 1:
         try:
-            if Path(f"/proc/{pid}/comm").read_text().strip() == "claude":
+            if Path(f'/proc/{pid}/comm').read_text().strip() == 'claude':
                 return pid
         except OSError:
             return 0
@@ -260,14 +269,14 @@ def owner_claude(pid=None):
     return 0
 
 
-def lock_holder(lock):
+def lock_holder(lock: TextIO) -> list[int]:
     lock.seek(0)
     words = lock.read().split()
     words = [int(w) for w in words if w.isdigit()]
     return (words + [0, 0])[:2]
 
 
-def held(lock):
+def held(lock: TextIO) -> bool:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
@@ -276,32 +285,34 @@ def held(lock):
     return False
 
 
-def check(path, owner):
+def check(path: Path, owner: int) -> str:
     try:
-        lock = open(path, "a+")
+        lock = open(path, 'a+')
     except OSError:
-        return "none"
+        return 'none'
     with lock:
         pid, holder_owner = lock_holder(lock)
         same = owner and holder_owner == owner and is_watcher(pid)
-        return "running" if same and held(lock) else "none"
+        return 'running' if same and held(lock) else 'none'
 
 
-def take_lock(path, wait=TAKEOVER_WAIT, owner=None):
+def take_lock(path: Path, wait: float = TAKEOVER_WAIT, owner: int | None = None) -> tuple[TextIO | None, str]:
     """Hold the lock, stopping a watcher left by another session first.
-    Returns (file or None, "ok" | "same" | "busy")."""
+
+    Returns (file or None, "ok" | "same" | "busy").
+    """
     owner = owner_claude() if owner is None else owner
-    lock = open(path, "a+")
+    lock = open(path, 'a+')
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         pid, holder_owner = lock_holder(lock)
         if not (pid and pid != os.getpid() and is_watcher(pid)):
             lock.close()
-            return None, "busy"
+            return None, 'busy'
         if owner and holder_owner == owner:
             lock.close()
-            return None, "same"
+            return None, 'same'
         stop_watcher(pid)
         deadline = time.time() + wait
         while True:
@@ -311,42 +322,42 @@ def take_lock(path, wait=TAKEOVER_WAIT, owner=None):
             except OSError:
                 if time.time() >= deadline:
                     lock.close()
-                    return None, "busy"
+                    return None, 'busy'
                 time.sleep(0.5)
     lock.seek(0)
     lock.truncate()
-    lock.write(f"{os.getpid()} {owner}")
+    lock.write(f'{os.getpid()} {owner}')
     lock.flush()
-    return lock, "ok"
+    return lock, 'ok'
 
 
-def stopped(*_):
-    print("WATCH stopped", flush=True)
+def stopped(*_) -> None:
+    print('WATCH stopped', flush=True)
     sys.exit(0)
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    if "--check" in args:
+    if '--check' in args:
         print(check(LOCK_FILE, owner_claude()), flush=True)
         return 0
-    once = "--once" in args
+    once = '--once' in args
     lock, status = take_lock(LOCK_FILE)
-    if status == "same":
-        print("WATCH already running", flush=True)
+    if status == 'same':
+        print('WATCH already running', flush=True)
         return 0
     if lock is None:
-        print("WATCH busy: the lock is held by a process that is not a watcher", flush=True)
+        print('WATCH busy: the lock is held by a process that is not a watcher', flush=True)
         return 1
     signal.signal(signal.SIGTERM, stopped)
-    for tmp in STATE_DIR.glob(STATE_FILE.name + ".*.tmp"):
+    for tmp in STATE_DIR.glob(STATE_FILE.name + '.*.tmp'):
         tmp.unlink(missing_ok=True)
     state = load(STATE_FILE, {})
     errors = Errors(state)
     # A watcher started right after another one exited still keeps GitHub's
     # poll interval.
-    wait = state.get("next_poll", 0) - time.time()
+    wait = state.get('next_poll', 0) - time.time()
     if wait > 0:
         time.sleep(min(wait, 300))
     while True:
@@ -354,21 +365,21 @@ def main(argv=None):
         try:
             poll = poll_notifications(state)
         except Exception as exc:
-            errors.report("notifications", exc)
-        if time.time() - state.get("last_heads", 0) >= HEAD_INTERVAL:
-            state["last_heads"] = time.time()
+            errors.report('notifications', exc)
+        if time.time() - state.get('last_heads', 0) >= HEAD_INTERVAL:
+            state['last_heads'] = time.time()
             try:
                 poll_heads(state)
             except Exception as exc:
-                errors.report("heads", exc)
-        state["next_poll"] = time.time() + poll
+                errors.report('heads', exc)
+        state['next_poll'] = time.time() + poll
         save(STATE_FILE, state)
         if once and OUT.count:
             return 0
         time.sleep(poll)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     try:
         sys.exit(main())
     except KeyboardInterrupt:
