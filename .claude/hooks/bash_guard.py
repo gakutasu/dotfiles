@@ -34,7 +34,8 @@ it picks the session id, creates UNTIL_DIR/<id> and starts
 `claude --session-id <id>` (BASH_GUARD_NIGHT=until-user still works). away-off
 is refused there; only this hook releases it (writes <id>.released), on
   PostToolUse of AskUserQuestion with answers, once the transcript shows the
-    call and the model did not fill the answers in itself
+    call and the model did not fill the answers in itself; Claude Code writes the
+    call only after this event, so its id waits in <id>.pending like a prompt
   UserPromptSubmit after the first one (the first is notify's own prompt); the
     prompt id is kept in <id>.pending and counts once the transcript shows the
     prompt came from a person (origin human), since scheduled wakeups, task
@@ -1540,7 +1541,7 @@ def person_prompt(entry: dict) -> bool:
 
 
 def confirm_pending(path: str, transcript: str | None) -> bool:
-    """Release the session if a pending prompt came from a person. Returns whether it did."""
+    """Release the session if a pending prompt or answer came from a person. Returns whether it did."""
     try:
         with open(path + '.pending', encoding='utf-8') as f:
             ids = f.read().split()
@@ -1549,6 +1550,13 @@ def confirm_pending(path: str, transcript: str | None) -> bool:
     if not ids:
         return False
     decided = set()
+    for i in ids:
+        own = answers_in_call(transcript, i)
+        if own is False:
+            release(path)
+            return True
+        if own:
+            decided.add(i)
     for entry in transcript_entries(transcript, ['"%s"' % i for i in ids]):
         if entry.get('promptId') not in ids or not prompt_entry(entry):
             continue
@@ -1562,19 +1570,26 @@ def confirm_pending(path: str, transcript: str | None) -> bool:
     return False
 
 
-def prefilled(transcript: str | None, tool_use_id: str | None) -> bool:
-    """Whether the answers of this AskUserQuestion may not be the user's.
+def add_pending(path: str, new: str) -> None:
+    """Keep a prompt id or an answered call's id until the transcript shows whose it is."""
+    try:
+        with open(path + '.pending', encoding='utf-8') as f:
+            ids = f.read().split()
+    except OSError:
+        ids = []
+    with open(path + '.pending', 'w', encoding='utf-8') as f:
+        f.write(''.join(i + '\n' for i in (ids + [new])[-PENDING_MAX:]))
 
-    True when the model wrote them into its own call, and when the call is not in the transcript.
-    """
-    if not tool_use_id:
-        return True
+
+def answers_in_call(transcript: str | None, tool_use_id: str) -> bool | None:
+    """Whether the model wrote the answers into its AskUserQuestion call; None when the call is not found."""
     for entry in transcript_entries(transcript, ['"%s"' % tool_use_id]):
         content = (entry.get('message') or {}).get('content')
         for block in content if isinstance(content, list) else ():
-            if isinstance(block, dict) and block.get('type') == 'tool_use' and block.get('id') == tool_use_id:
+            if (isinstance(block, dict) and block.get('type') == 'tool_use' and block.get('id') == tool_use_id and
+                    block.get('name') == 'AskUserQuestion'):
                 return bool((block.get('input') or {}).get('answers'))
-    return True
+    return None
 
 
 def observe(data: dict, until_dir: str | None = None, env: Mapping[str, str] | None = None) -> None:
@@ -1587,9 +1602,13 @@ def observe(data: dict, until_dir: str | None = None, env: Mapping[str, str] | N
     event = data.get('hook_event_name')
     if event == 'PostToolUse' and data.get('tool_name') == 'AskUserQuestion':
         response = data.get('tool_response')
-        if isinstance(response,
-                      dict) and response.get('answers') and not prefilled(transcript, data.get('tool_use_id')):
-            release(path)
+        call = data.get('tool_use_id')
+        if isinstance(response, dict) and response.get('answers') and call:
+            own = answers_in_call(transcript, call)
+            if own is None:
+                add_pending(path, call)
+            elif not own:
+                release(path)
     elif event == 'UserPromptSubmit' and not data.get('agent_id'):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         if not os.path.exists(path + '.seen'):
@@ -1599,14 +1618,7 @@ def observe(data: dict, until_dir: str | None = None, env: Mapping[str, str] | N
             return
         prompt_id = data.get('prompt_id')
         if prompt_id:
-            try:
-                with open(path + '.pending', encoding='utf-8') as f:
-                    ids = f.read().split()
-            except OSError:
-                ids = []
-            ids = (ids + [prompt_id])[-PENDING_MAX:]
-            with open(path + '.pending', 'w', encoding='utf-8') as f:
-                f.write(''.join(i + '\n' for i in ids))
+            add_pending(path, prompt_id)
 
 
 def clean_until(until_dir: str | None = None, now: float | None = None) -> None:

@@ -81,6 +81,17 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f ~/.claude/hooks/handoff_reask.py ] && python3 ~/.claude/hooks/handoff_reask.py || exit $?",
+            "timeout": 10,
+            "asyncRewake": true
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [

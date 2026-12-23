@@ -864,6 +864,23 @@ class UntilUserTest(MainTest):
         self.assertEqual(self.answer({'q': 'はい'}), (0, ''))
         self.assertFalse(self.released())
 
+    def test_answer_releases_once_the_call_is_written(self) -> None:
+        self.assertEqual(self.answer({'q': 'はい'}), (0, ''))
+        self.assertFalse(self.released())
+        self.assertTrue(self.away())
+        self.ask()
+        self.assertFalse(self.away())
+        self.assertTrue(self.released())
+
+    def test_answers_the_model_wrote_itself_do_not_release_later(self) -> None:
+        self.answer({'q': 'はい'}, 'toolu_9')
+        self.ask('toolu_9', answers={'q': 'はい'})
+        self.assertTrue(self.away())
+        self.answer({}, 'toolu_10')
+        self.ask('toolu_10')
+        self.assertTrue(self.away())
+        self.assertFalse(self.released())
+
     def test_first_prompt_does_not_release_a_later_one_does(self) -> None:
         self.assertEqual(self.prompt('p1'), (0, ''))
         self.log(type='user', promptId='p1', origin={'kind': 'human'}, message={'content': 'notify'})
