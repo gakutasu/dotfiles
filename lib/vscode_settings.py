@@ -19,8 +19,10 @@ FILE = CONFIG / 'Code' / 'User' / 'settings.json'
 PULL_LINKS = 'githubPullRequests.openPullLinks'
 OPENERS = 'workbench.externalUriOpeners'
 SHARED = 'workbench.settings.applyToAllProfiles'
-BLANK = r'\s+|//[^\r\n\u2028\u2029]*|/\*.*?\*/'
-TOKEN = re.compile(BLANK + r'|("(?:[^"\\]|\\.)*"|[{}\[\],:]|[^\s{}\[\],:"/]+)', re.S)
+# White space and line ends as VS Code's own parser takes them.
+SPACE = r' \t\v\f\xa0\u1680\u2000-\u200b\u202f\u205f\u3000\ufeff\r\n\u2028\u2029'
+BLANK = rf'[{SPACE}]+|//[^\r\n\u2028\u2029]*|/\*.*?\*/'
+TOKEN = re.compile(BLANK + rf'|("(?:[^"\\]|\\.)*"|[{{}}\[\],:]|[^{SPACE}{{}}\[\],:"/]+)', re.S)
 
 
 class Json:
@@ -74,7 +76,7 @@ class Json:
 def put_first(text: str, at: int, added: str, others: bool) -> str:
     """Insert into the object or list that opens at the position, with the line ends of the text."""
     if '\r\n' in text:
-        added = added.replace('\n', '\r\n')
+        added = re.sub(r'\r?\n', '\r\n', added)
     return text[:at + 1] + added + (',' if others else '') + text[at + 1:]
 
 

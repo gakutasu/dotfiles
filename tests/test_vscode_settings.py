@@ -72,6 +72,18 @@ class VscodeSettings(unittest.TestCase):
             new = self.check('{"workbench.externalUriOpeners": %s}' % openers)
             self.assertEqual(new[vs.OPENERS].get('a.com'), 'b' if 'a.com' in openers else None)
 
+    def test_white_space_is_that_of_vscode(self) -> None:
+        for space in '\v\f\xa0\u1680\u2000\u200b\u202f\u205f\u3000\ufeff\u2028':
+            self.assertEqual(self.check(f'{{{space}"x"{space}:{space}1{space},{space}}}{space}')['x'], 1, repr(space))
+        for other in '\x1c\x85\u180e':
+            with self.assertRaises(ValueError):
+                vs.update(f'{{{other}"x": 1}}')
+
+    def test_moved_rule_keeps_crlf(self) -> None:
+        out = vs.update('{"workbench.externalUriOpeners": {\r\n"a": "b",\r\n"*": // x\r\n"c"\r\n}}')
+        self.assertNotIn('\r\r', out)
+        self.assertEqual(out.count('\n'), out.count('\r\n'))
+
     def test_moved_rule_keeps_its_comments(self) -> None:
         rules = '"a": "b", // 1\n /* 2 */ "*" /* 3 */: /* 4 */ "c" /* 5 */%s // 6\n'
         rules = '{"workbench.externalUriOpeners": {' + rules + '}}'
