@@ -1,3 +1,4 @@
+import os
 import pathlib
 import subprocess
 import sys
@@ -13,54 +14,92 @@ SETTINGS = """// head { "a": 1 }
   "a": [1, 2,], // tail, "x"
   /* { */
   "workbench.externalUriOpeners": {
-    "localhost:*": "default", // mine
+    "localhost:*": "workbench.integratedBrowser", // mine
   },
   "u": "http://x/*y*/ \\" }",
   "[cpp]": { "githubPullRequests.openPullLinks": true, },
+  "workbench.settings.applyToAllProfiles": [ // list
+    "b",
+  ],
   "z": -1.5e3,
 }
 """
 
 
+def value(text: str) -> dict:
+    return vs.Json(text).value
+
+
 class VscodeSettings(unittest.TestCase):
 
-    def test_adds_what_is_missing_and_keeps_the_rest(self) -> None:
-        out = vs.update(SETTINGS)
-        new, _ = vs.parse(out)
-        old, _ = vs.parse(SETTINGS)
-        self.assertIs(new['githubPullRequests.openPullLinks'], False)
-        self.assertEqual(new['workbench.externalUriOpeners'], {'localhost:*': 'default', '*': 'default'})
-        self.assertEqual(new[vs.SHARED], list(vs.WANTED))
-        self.assertEqual({k: new[k] for k in old if k not in vs.WANTED}, {
-            k: v for k, v in old.items() if k not in vs.WANTED
-        })
-        for kept in ('// head { "a": 1 }', '// tail, "x"', '/* { */',
-                     '"[cpp]": { "githubPullRequests.openPullLinks": true, }'):
-            self.assertIn(kept, out)
+    def check(self, text: str) -> dict:
+        """Update the text; what is wanted is there, and a second run changes nothing."""
+        out = vs.update(text)
+        new = value(out)
+        self.assertIs(new[vs.PULL_LINKS], False)
+        self.assertEqual(next(iter(new[vs.OPENERS].items())), ('*', 'default'))
+        self.assertLessEqual({vs.PULL_LINKS, vs.OPENERS}, set(new[vs.SHARED]))
         self.assertEqual(vs.update(out), out)
+        return new
 
-    def test_corrects_a_value_and_adds_to_the_shared_list(self) -> None:
-        out = vs.update('{"githubPullRequests.openPullLinks": true, "%s": ["b"]}' % vs.SHARED)
-        new, _ = vs.parse(out)
-        self.assertIs(new['githubPullRequests.openPullLinks'], False)
-        self.assertEqual(new[vs.SHARED], ['b', *vs.WANTED])
+    def test_only_adds_lines(self) -> None:
+        out = vs.update(SETTINGS)
+        new = self.check(SETTINGS)
+        self.assertEqual(new[vs.OPENERS]['localhost:*'], 'workbench.integratedBrowser')
+        self.assertIn('b', new[vs.SHARED])
+        # Without what was added, it is the old text.
+        for added in ('\n  "githubPullRequests.openPullLinks": false,', '\n    "*": "default",',
+                      '\n    "githubPullRequests.openPullLinks",\n    "workbench.externalUriOpeners",'):
+            self.assertEqual(out.count(added), 1, added)
+            out = out.replace(added, '')
+        self.assertEqual(out, SETTINGS)
+
+    def test_other_values(self) -> None:
+        self.check('')
+        self.check('{}')
+        self.check('{ // only a comment\n}')
+        self.assertTrue(vs.update('// a').startswith('// a\n{'))
+        self.check('// a')
+        self.check('/* { */\n')
+        new = self.check('{"githubPullRequests.openPullLinks": true, "x": {"y": [{}]}}')
+        self.assertEqual(new['x'], {'y': [{}]})
+        self.check('{"workbench.externalUriOpeners": {\n  // x\n  "*": "c"\n}}')
+        self.check('{"workbench.externalUriOpeners": {\n  // x\n  "*": "c"}}')
+        for openers in ('{"a.com": "b", "*": "c"}', '{"a.com": "b", "*": "default",}', '{"*": "c"}', '{}', 'null'):
+            new = self.check('{"workbench.externalUriOpeners": %s}' % openers)
+            self.assertEqual(new[vs.OPENERS].get('a.com'), 'b' if 'a.com' in openers else None)
 
     def test_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            file = pathlib.Path(tmp) / 'User' / 'settings.json'
+            file = pathlib.Path(tmp) / 'Code' / 'User' / 'settings.json'
+            env = {**os.environ, 'XDG_CONFIG_HOME': tmp}
 
             def run() -> tuple[int, str]:
-                out = subprocess.run([sys.executable, LIB / 'vscode_settings.py', file],
+                out = subprocess.run([sys.executable, LIB / 'vscode_settings.py'],
                                      capture_output=True,
-                                     text=True)
+                                     text=True,
+                                     env=env)
+                self.assertEqual(bool(out.stderr), out.returncode != 0)
                 return out.returncode, out.stdout.strip()
 
             self.assertEqual(run(), (0, 'changed'))
             self.assertEqual(run(), (0, ''))
-            for broken in ('{"a": ', '[1]', '{"a": 1}}'):
+            for broken in ('{"a": ', '[1]', '{"a": 1}}', '{"a":1/}', '{,}', '{"a": 1,,}', '{"a" 1}', '{"a": "x'):
                 file.write_text(broken)
-                self.assertEqual(run(), (1, ''))
+                self.assertEqual(run(), (1, ''), broken)
                 self.assertEqual(file.read_text(), broken)
+            kept = file.with_name('settings.json.new')
+            kept.write_text('mine')
+            file.write_bytes('\ufeff{\r\n  "a": 1 // あ\r\n}\r\n'.encode())
+            file.chmod(0o600)
+            self.assertEqual(run(), (0, 'changed'))
+            out = file.read_bytes().decode()
+            self.assertTrue(out.startswith('\ufeff{'))
+            self.assertEqual(out.count('\n'), out.count('\r\n'))
+            self.assertTrue(vs.update('{\r\n}\n').endswith('\r\n}\n'))
+            self.assertTrue(out.endswith('\r\n  "a": 1 // あ\r\n}\r\n'))
+            self.assertEqual((file.stat().st_mode & 0o777, kept.read_text()), (0o600, 'mine'))
+            self.assertEqual(sorted(p.name for p in file.parent.iterdir()), ['settings.json', 'settings.json.new'])
 
 
 if __name__ == '__main__':
