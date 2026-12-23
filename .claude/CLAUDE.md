@@ -35,6 +35,8 @@
   - `rosclean`、`roskill`、`rosdep install` は、使う前に毎回聞く
 - git worktree は使わない（サブエージェントやワークフローの worktree 分離も含む）。必要だと考えた時は、作る前に聞く
 - コミットは承認なしで行ってよい。push と、PR・issue の投稿は、内容を見せて承認を得てから行う。同じタスクのものは 1 回にまとめて聞く。承認は見せた内容に限る。承認の後に足したコミットの push は、もう一度聞く
+  - 例外: 自分の PR の CI を通すための修正は、聞かずに push し、CI の結果まで見届ける（2026-12-24 ユーザーの指示）。push したことと CI の結果は報告する
+    - 範囲（Claude の解釈）: PR のブランチがもう push 済みで、CI の失敗を直すコミットだけを送る時。動作が変わる直し、CI の設定の変更、force push は、今までどおり聞く
   - 例外: パトロール（patrol スキル）と、パトロールが起動した裏のセッションには、push、ドラフト PR の作成、保留中のレビュー、`~/work/auto` の中のビルドの例外がある。中身は patrol スキルに書き、フック（bash_guard）が守る（2026-12-23 ユーザーの指示）
 - `gh` コマンド
   - 読み取りだけのもの（`gh pr list` / `view` / `diff` / `checks`、`gh issue list` / `view`、`gh repo view`、`gh run list` / `view`、`gh search`、`gh api` の GET）は、承認なしで使ってよい
