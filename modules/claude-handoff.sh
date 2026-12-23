@@ -123,7 +123,7 @@ ensure_userscript() {
     section "Userscript in Tampermonkey"
     command -v google-chrome >/dev/null 2>&1 || return 0
     if ! wanted="$(python3 "$DOTFILES_DIR/lib/tampermonkey.py" policy)"; then
-        problem "could not read the userscript from claude-handoff-open"
+        problem "could not make the Chrome policy for the userscript"
         return
     fi
     if [ "$(cat "$IMPORT_POLICY" 2>/dev/null)" = "$wanted" ]; then

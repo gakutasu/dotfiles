@@ -7,6 +7,7 @@ claude-handoff-open serves the link on a PC and moves the session to VS Code.
 
 Usage: claude-handoff-notify [--dry-run] [--label HOGE] MEMO
        claude-handoff-notify [--dry-run] --task OWNER/REPO#N --kind review|follow|reply|triage|fix
+       claude-handoff-notify --take ...        (from a PC that has been silent for long)
        claude-handoff-notify --gc
        claude-handoff-notify --watch SESSION   (run by handoff_reask.py)
 
@@ -1333,10 +1334,10 @@ def gc() -> None:
                 marker.unlink(missing_ok=True)
 
 
-def take(github: str) -> None:
-    """Claim the target for this PC, or exit."""
+def take(github: str, by_hand: bool) -> bool:
+    """Claim the target for this PC, or exit. Return whether this PC did not have it before."""
     try:
-        host = link.claim(github)
+        host, new = link.claim(github, take=by_hand)
     except link.UnreachableError as e:
         print(f'claude-handoff-notify: unknown {github}')
         log(f'{github}: could not claim it: {e}')
@@ -1345,6 +1346,7 @@ def take(github: str) -> None:
         print(f'claude-handoff-notify: claimed {github} {host}')
         log(f'{github}: {host} works on it')
         raise SystemExit(CLAIMED)
+    return new
 
 
 def give_up(github: str) -> None:
@@ -1362,6 +1364,7 @@ def main() -> None:
     ap.add_argument('--kind', choices=[*KINDS, 'pr', 'issue'], help='what to draft (pr/issue: old names)')
     ap.add_argument('--mine', action='store_true', help='with --kind pr: the pull request is mine (reply)')
     ap.add_argument('--label', help='text inside 【】 (default: the folder the session opens in)')
+    ap.add_argument('--take', action='store_true', help='take the target over from a PC that has been silent')
     ap.add_argument('--dry-run', action='store_true', help='start the session but do not notify')
     ap.add_argument('--gc', action='store_true', help='remove sessions of finished or old memos')
     ap.add_argument('--watch', metavar='SESSION', help='notify once this session asks or stops')
@@ -1405,8 +1408,8 @@ def main() -> None:
         if not claude:
             sys.exit('claude-handoff-notify: claude is not on PATH')
         if github:
-            take(github)
-            claimed = True
+            # A session that runs here already keeps the claim, whatever becomes of this start.
+            claimed = take(github, args.take)
         add_dirs: tuple = ()
         cwd = workdir(meta) if meta else None
         if cwd is None and github:

@@ -13,13 +13,12 @@ import hashlib
 import json
 import pathlib
 import sys
-import time
-import urllib.request
 
 EXTENSION = 'dhdgffkkebhmkfjojejmpbldmpobfkfo'
 BASE = 'http://127.0.0.1:47613'
 NAME = 'Claude handoff: open in VS Code'
 FILE = pathlib.Path.home() / '.config' / 'claude-handoff' / 'tampermonkey.json'
+SOURCE = pathlib.Path(__file__).resolve().parent.parent / 'userscripts' / 'claude-handoff-open.user.js'
 CHROME = pathlib.Path.home() / '.config' / 'google-chrome'
 
 
@@ -40,17 +39,11 @@ def content_hash(value: object) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def fetch(url: str, tries: int = 20) -> str:
-    """Read from the daemon, which may just be starting."""
-    for left in reversed(range(tries)):
-        try:
-            with urllib.request.urlopen(url, timeout=5) as r:
-                return r.read().decode()
-        except OSError:
-            if not left:
-                raise
-            time.sleep(0.25)
-    raise AssertionError
+def userscript() -> str:
+    """Return the userscript with its body, under a version that grows with every edit."""
+    body = SOURCE.with_name('claude-handoff-open.js')
+    edited = int(max(f.stat().st_mtime for f in (SOURCE, body)))
+    return SOURCE.read_text().replace('@@EDITED@@', str(edited)) + '\n' + body.read_text()
 
 
 def import_file(source: str) -> dict:
@@ -92,7 +85,7 @@ def main() -> int:
     if sys.argv[1:] == ['policy']:
         if not FILE.is_file():
             FILE.parent.mkdir(parents=True, exist_ok=True)
-            FILE.write_text(json.dumps(import_file(fetch(f'{BASE}/claude-handoff-open.user.js'))))
+            FILE.write_text(json.dumps(import_file(userscript())))
         print(json.dumps(policy(json.loads(FILE.read_text())), indent=2))
         return 0
     if sys.argv[1:] == ['toggle']:

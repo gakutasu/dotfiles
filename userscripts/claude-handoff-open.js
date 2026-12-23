@@ -165,6 +165,7 @@
       b.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
+        if (!e.isTrusted) return;
         closeMenu();
         act();
       });
@@ -197,7 +198,8 @@
       ['パトロール', s.patrol],
       ['再開', s.resume],
       ['開いている所', s.open],
-      ['開発 PC の返事', s.answer],
+      ['結果', s.answer],
+      ['その PC', s.silent],
       ['開発 PC', status.pc.stale],
       ['押すと', opens(s)[1]],
     ].filter(([, v]) => v);
@@ -231,13 +233,15 @@
     el.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      // Only a real press, not one made by a script of the page.
+      if (!e.isTrusted) return;
       if (!choose || status.pc.dev) {
         send(path);
         return;
       }
       const ask = `/ask?github=${encodeURIComponent(choose.target)}&action=${choose.action}`;
       showMenu(el, [
-        ['開発 PC で実行', choose.dev, () => send(ask)],
+        [`開発 PC で実行${status.pc.stale ? `（${status.pc.stale}）` : ''}`, choose.dev, () => send(ask)],
         [`この PC で実行（${status.pc.name}）`, choose.here, () => send(path)],
       ]);
     });
@@ -256,7 +260,7 @@
     el.textContent = s.pc && s.state === 'working' ? `${s.pc} で作業中` : text;
     el.addEventListener('mouseenter', () => !menu && showCard(el, s));
     el.addEventListener('mouseleave', () => card?.remove());
-    if (path) go(el, path, claude && { target: s.target, action: 'start' });
+    if (path) go(el, path, claude && { target: s.target, action: 'start', dev: s.dev });
     if (link) {
       Object.assign(el, { href: link, target: '_blank', rel: 'noopener' });
       el.addEventListener('click', (e) => e.stopPropagation());

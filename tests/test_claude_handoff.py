@@ -37,20 +37,32 @@ class FakeGitHub:
     """The git refs and blobs of the repository the PCs share."""
 
     def __init__(self) -> None:
-        self.refs, self.blobs, self.down = {}, {}, False
+        self.refs, self.objects, self.down = {}, {}, False
+        # Called before a request, to act as another PC in between.
+        self.before = lambda method, path: None
 
     def __call__(self, method: str, path: str, body: dict | None = None) -> tuple[bool, object]:
         if self.down:
             raise link.UnreachableError('down')
         path = path.removeprefix(f'repos/{link.REPO}').removeprefix('/git/')
-        if path == 'blobs':
-            sha = hashlib.sha256(body['content'].encode()).hexdigest()
-            self.blobs[sha] = body['content']
+        self.before(method, path)
+        if path in ('blobs', 'commits'):
+            text = body['content'] if path == 'blobs' else body['message']
+            sha = hashlib.sha256(f'{path} {text}'.encode()).hexdigest()
+            self.objects[sha] = (path, text)
             return True, {'sha': sha}
-        if path.startswith('blobs/'):
-            return True, {'content': base64.b64encode(self.blobs[path[6:]].encode()).decode()}
+        if path.startswith(('blobs/', 'commits/')):
+            kind, sha = path.split('/')
+            if self.objects[sha][0] != kind:
+                return False, {'message': 'Not Found'}
+            text = self.objects[sha][1]
+            return True, {
+                'message': text
+            } if kind == 'commits' else {
+                'content': base64.b64encode(text.encode()).decode()
+            }
         if path.startswith('matching-refs/'):
-            prefix = 'refs/' + path.removeprefix('matching-refs/')
+            prefix = 'refs/' + path.removeprefix('matching-refs/').split('?')[0]
             return True, [{'ref': r, 'object': {'sha': s}} for r, s in self.refs.items() if r.startswith(prefix)]
         if path == 'refs':
             if body['ref'] in self.refs:
@@ -59,9 +71,16 @@ class FakeGitHub:
             return True, {}
         if path == 'graphql':
             update = body['variables']['i']['refUpdates'][0]
-            if self.refs.get(update['name']) != update['beforeOid']:
+            old, new = update['beforeOid'], update['afterOid']
+            # Like GitHub: commits only.
+            if self.refs.get(update['name']) != old or self.objects[old][0] != 'commits':
                 return False, {}
-            self.refs[update['name']] = update['afterOid']
+            if new == link.NO_OBJECT:
+                del self.refs[update['name']]
+            elif self.objects[new][0] == 'commits':
+                self.refs[update['name']] = new
+            else:
+                return False, {}
             return True, {}
         if path == '':
             return True, {'node_id': 'R'}
@@ -1325,6 +1344,18 @@ class NotifyMain(TempHome):
         self.assertIn('claimed o/r#1 laptop', self.out)
         self.assertEqual((self.tmux, self.sent), ([], []))
 
+    def test_failed_start_gives_up_only_a_claim_of_its_own(self) -> None:
+        self.gh = {}
+        github = FakeGitHub()
+        self.patch(notify.link, 'gh', github)
+        for before in (False, True):
+            if before:
+                link.claim('o/r#1')
+            with mock.patch.object(notify, 'place_for', mock.Mock(side_effect=SystemExit(1))):
+                with self.assertRaises(SystemExit):
+                    self.start('--task', 'o/r#1', '--kind', 'review')
+            self.assertEqual(len(github.refs), int(before))
+
     def test_without_an_answer_from_github_it_does_not_start(self) -> None:
         self.gh = {}
         github = FakeGitHub()
@@ -1908,35 +1939,91 @@ class Claims(TempHome):
         super().setUp()
         self.github = FakeGitHub()
         self.patch(link, 'gh', self.github)
-        self.patch(link, 'blobs', {})
+        self.patch(link, 'values', {})
 
     def host(self, name: str) -> None:
         self.patch(link, 'HOST', name)
 
     def test_only_the_first_pc_gets_a_target(self) -> None:
-        self.assertIsNone(link.claim('O/r#1'))
-        self.assertIsNone(link.claim('o/r#1'))
+        self.assertEqual(link.claim('O/r#1'), (None, True))
+        self.assertEqual(link.claim('o/r#1'), (None, False))
         self.host('laptop')
-        self.assertEqual(link.claim('o/r#1'), 'main')
+        self.assertEqual(link.claim('o/r#1'), ('main', False))
         link.release('o/r#1')
-        self.assertEqual(link.claim('o/r#1'), 'main')
-        self.assertIsNone(link.claim('o/r#2'))
+        self.assertEqual(link.claim('o/r#1'), ('main', False))
+        self.assertEqual(link.claim('o/r#2'), (None, True))
+        self.host('main')
+        link.release('o/r#1')
+        self.host('laptop')
+        self.assertEqual(link.claim('o/r#1'), (None, True))
+
+    def interfere(self, method: str, start: str, act: object) -> None:
+        """Run act once, just before the first such request."""
+
+        def before(m: str, path: str) -> None:
+            if m == method and path.startswith(start):
+                self.github.before = lambda *a: None
+                act()
+
+        self.github.before = before
+
+    def test_claim_lost_while_it_is_renewed_is_not_taken_back(self) -> None:
+        link.claim('o/r#1')
+        name = link.claim_name('o/r#1')
+
+        def other_pc() -> None:
+            link.drop(name)
+            link.create(name, {'target': 'o/r#1', 'host': 'laptop', 'at': time.time()})
+
+        self.interfere('POST', 'graphql', other_pc)
+        self.assertEqual(link.claim('o/r#1'), ('laptop', False))
+        self.assertEqual(link.snapshot()[name]['host'], 'laptop')
+
+    def test_release_leaves_a_claim_another_pc_got_meanwhile(self) -> None:
+        link.claim('o/r#1')
+        name = link.claim_name('o/r#1')
+
+        def other_pc() -> None:
+            link.drop(name)
+            link.create(name, {'target': 'o/r#1', 'host': 'laptop', 'at': time.time()})
+
+        self.interfere('POST', 'graphql', other_pc)
+        link.release('o/r#1')
+        self.assertEqual(link.snapshot()[name]['host'], 'laptop')
+
+    def test_silent_pc_loses_its_claim_only_by_hand(self) -> None:
+        name = link.claim_name('o/r#1')
+        link.create(name, {'target': 'o/r#1', 'host': 'laptop', 'at': time.time() - 2 * link.SILENT})
+        self.assertEqual(link.claim('o/r#1')[0], 'laptop')
+        self.assertEqual(link.claim('o/r#1', take=True), (None, True))
+
+    def test_failed_update_is_an_error(self) -> None:
+        link.put('state/main', {'n': 1})
+        real = self.github.__call__
+        self.patch(link,
+                   'gh',
+                   lambda m, p, b=None: (False, {
+                       'message': 'Bad gateway'
+                   }) if m == 'PATCH' else real(m, p, b))
+        with self.assertRaises(link.UnreachableError):
+            link.put('state/main', {'n': 2})
 
     def test_claim_of_a_pc_gone_for_long_is_taken_over(self) -> None:
         old = time.time() - 2 * link.CLAIM_MAX
         name = link.claim_name('o/r#1')
         link.create(name, {'target': 'o/r#1', 'host': 'laptop', 'at': old})
         link.put('state/laptop', {'host': 'laptop', 'at': time.time()})
-        self.assertEqual(link.claim('o/r#1'), 'laptop')
+        self.assertEqual(link.claim('o/r#1'), ('laptop', False))
         link.put('state/laptop', {'host': 'laptop', 'at': old})
-        self.assertIsNone(link.claim('o/r#1'))
+        self.assertEqual(link.claim('o/r#1'), (None, True))
         self.assertEqual(link.snapshot()[name]['host'], 'main')
 
     def test_takeover_is_lost_when_another_was_faster(self) -> None:
         name = link.claim_name('o/r#1')
         link.create(name, {'target': 'o/r#1', 'host': 'laptop', 'at': 0})
         old = link.refs()[name]
-        link.put(name, {'target': 'o/r#1', 'host': 'third', 'at': time.time()})
+        link.drop(name)
+        link.create(name, {'target': 'o/r#1', 'host': 'third', 'at': time.time()})
         self.assertFalse(link.swap(name, old, {'host': 'main'}))
         self.assertEqual(link.snapshot()[name]['host'], 'third')
 
@@ -1953,7 +2040,7 @@ class TwoPcs(TempHome):
         super().setUp()
         self.github = FakeGitHub()
         self.patch(link, 'gh', self.github)
-        self.patch(link, 'blobs', {})
+        self.patch(link, 'values', {})
         self.patch(daemon, 'patrol_blocked', lambda: None)
         self.patch(daemon, 'clone_state', lambda target, marked=False: self.clones[link.HOST].get(target))
         self.patch(daemon, 'github_status', lambda wanted: {t: dict(self.todo) for t in wanted})
@@ -1964,16 +2051,7 @@ class TwoPcs(TempHome):
         self.spawned = []
         self.live = {'main': {}, 'laptop': {}, 'third': {}}
         self.clones = {'main': {}, 'laptop': {}, 'third': {}}
-        self.syncs = {
-            h: {
-                'shared': {},
-                'view': (0, []),
-                'asked': {},
-                'results': {},
-                'sent': (0, None),
-                'error': None
-            } for h in self.live
-        }
+        self.syncs = {h: daemon.new_sync() for h in self.live}
 
     @contextlib.contextmanager
     def on(self, host: str) -> None:
@@ -2005,10 +2083,10 @@ class TwoPcs(TempHome):
                 self.assertNotIn('request', entry)
                 with self.on(there):
                     self.assertEqual(daemon.draft('o/r#1')[0], 409)
-                    self.assertEqual(link.claim('o/r#1'), here)
+                    self.assertEqual(link.claim('o/r#1'), (here, False))
                 self.live[here] = {}
                 # The claim outlives the session only for the grace period.
-                with mock.patch.object(daemon, 'CLAIM_GRACE', 0), mock.patch.object(daemon, 'SYNC_IDLE', 0):
+                with mock.patch.object(daemon, 'CLAIM_GRACE', 0), mock.patch.object(daemon, 'GONE_MIN', 0):
                     self.rounds(here, there)
                 self.assertTrue(self.label(there)['request'])
         self.assertEqual(self.spawned, [])
@@ -2086,9 +2164,120 @@ class TwoPcs(TempHome):
 
     def test_state_is_sent_only_when_it_changes(self) -> None:
         self.rounds('main')
-        sent = self.syncs['main']['sent']
+        value = self.syncs['main']['sent'][1]
+        at = time.time() - daemon.SEND_GAP - 5
+        self.syncs['main']['sent'] = (at, value)
         self.rounds('main')
-        self.assertEqual(self.syncs['main']['sent'], sent)
+        self.assertEqual(self.syncs['main']['sent'], (at, value))
+        self.live['main'] = {'o/r#1': {'state': 'working'}}
+        self.rounds('main')
+        self.assertGreater(self.syncs['main']['sent'][0], at)
+
+    def test_pages_in_two_windows_do_not_keep_it_busy(self) -> None:
+        with self.on('laptop'):
+            for target in ('o/r#1', 'o/r#2'):
+                daemon.view([target])
+            daemon.sync_wake.clear()
+            for target in ('o/r#1', 'o/r#2') * 3:
+                daemon.view([target])
+            self.assertFalse(daemon.sync_wake.is_set())
+            self.assertEqual(daemon.published({})['wanted'], ['o/r#1', 'o/r#2'])
+
+    def test_session_that_is_gone_for_a_moment_keeps_its_claim(self) -> None:
+        self.live['main'] = {'o/r#1': {'state': 'working'}}
+        with mock.patch.object(daemon, 'CLAIM_GRACE', 0):
+            self.rounds('main')
+            self.live['main'] = {}
+            self.rounds('main', 'main')
+            self.assertEqual([v['host'] for n, v in link.snapshot().items() if n.startswith('claim/')], ['main'])
+            self.syncs['main']['gone'] = {'o/r#1': time.time() - daemon.GONE_MIN - 1}
+            self.rounds('main')
+        self.assertEqual([n for n in link.snapshot() if n.startswith('claim/')], [])
+
+    def test_own_session_keeps_its_label(self) -> None:
+        self.live['laptop'] = {'o/r#1': {'state': 'idle', 'session': 'old', 'url': 'theirs'}}
+        self.rounds('laptop', 'main')
+        rec = {'session': 's1', 'github': 'o/r#1', 'name': 'n', 'url': 'mine'}
+        daemon.notify_mod.remember('o/r#1', rec)
+        self.patch(daemon.notify_mod, 'live_session', lambda s: {'entrypoint': 'claude-vscode', 'status': 'busy'})
+        entry = self.label('main')
+        self.assertEqual((entry['state'], entry['url'], entry.get('pc')), ('working', 'mine', None))
+
+    def test_unanswered_request_is_taken_back_by_running_here(self) -> None:
+        with self.on('laptop'):
+            daemon.ask_dev('o/r#1', 'draft')
+        entry = self.label('laptop')
+        self.assertEqual((entry['state'], entry['request'], entry['dev']), ('asked', True, '依頼済み'))
+        with self.on('laptop'):
+            self.assertEqual(daemon.draft('o/r#1')[0], 200)
+        self.rounds('main')
+        self.assertEqual(self.spawned, [('laptop', 'o/r#1')])
+
+    def test_request_the_development_pc_has_is_not_run_here_too(self) -> None:
+        with self.on('laptop'):
+            daemon.ask_dev('o/r#1', 'draft')
+        self.rounds('main')
+        with self.on('laptop'):
+            self.assertEqual(daemon.draft('o/r#1')[0], 409)
+        self.assertEqual(self.spawned, [('main', 'o/r#1')])
+
+    def test_silent_pc_can_be_taken_over(self) -> None:
+        self.live['laptop'] = {'o/r#1': {'state': 'idle', 'session': 'n', 'url': 'u'}}
+        self.rounds('laptop')
+        value = {**link.snapshot()['state/laptop'], 'at': time.time() - 2 * link.SILENT}
+        link.put('state/laptop', value)
+        name = link.claim_name('o/r#1')
+        link.drop(name)
+        link.create(name, {'target': 'o/r#1', 'host': 'laptop', 'at': value['at']})
+        self.rounds('main')
+        entry = self.label('main')
+        self.assertTrue(entry['silent'] and entry['request'])
+        args = []
+        self.patch(daemon, 'spawn_session', lambda target, *a: args.extend(a))
+        with self.on('main'):
+            self.assertEqual(daemon.draft('o/r#1')[0], 200)
+        self.assertEqual(args[0], '--take')
+
+    def test_start_that_comes_to_nothing_is_told_where_it_was_asked(self) -> None:
+        with self.on('laptop'):
+            daemon.ask_dev('o/r#1', 'draft')
+        self.rounds('main', 'laptop')
+        with self.on('main'):
+            daemon.watch_start(mock.Mock(wait=lambda: notify.CLAIMED), 'o/r#1')
+        self.rounds('main', 'laptop')
+        self.assertEqual(self.label('laptop')['answer'], daemon.START_FAILED[notify.CLAIMED])
+        self.assertEqual(self.label('main')['answer'], daemon.START_FAILED[notify.CLAIMED])
+
+    def test_ended_session_is_opened_again_only_when_free(self) -> None:
+        rec = {'session': 's1', 'github': 'o/r#1', 'name': 'n', 'cwd': '/', 'url': 'u'}
+        self.patch(daemon.notify_mod, 'live_session', lambda s: None)
+        with self.on('laptop'):
+            link.claim('o/r#1')
+        with self.on('main'):
+            self.assertEqual(daemon.hold(rec)[0], 409)
+            self.github.down = True
+            self.assertEqual(daemon.hold(rec)[0], 502)
+            self.github.down = False
+            self.assertIsNone(daemon.hold({**rec, 'github': 'o/r#2'}))
+        with self.on('laptop'):
+            self.assertEqual(link.claim('o/r#2')[0], 'main')
+
+    def test_broken_state_does_not_end_the_loop(self) -> None:
+        link.put('state/laptop', {'host': 'laptop', 'viewing': True, 'at': 'x', 'live': [1]})
+        rounds = []
+
+        def wait(timeout: float) -> bool:
+            rounds.append(timeout)
+            if len(rounds) == 2:
+                raise KeyboardInterrupt
+            return False
+
+        event = mock.Mock(wait=wait)
+        with self.on('main'), mock.patch.object(daemon, 'sync_wake', event), \
+                mock.patch.object(daemon.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                daemon.sync_loop()
+        self.assertEqual(len(rounds), 2)
 
     def test_unreachable_github_keeps_what_was_known(self) -> None:
         self.live['main'] = {'o/r#1': {'state': 'working'}}
@@ -2099,6 +2288,30 @@ class TwoPcs(TempHome):
         self.assertEqual(self.label('laptop')['state'], 'working')
         with self.on('laptop'):
             self.assertEqual(daemon.ask_dev('o/r#2', 'draft')[0], 502)
+
+
+class LiveHere(TempHome):
+
+    def test_every_kind_of_session_is_told(self) -> None:
+        for name in ('STATE', 'REQUESTED', 'PATROL'):
+            self.patch(daemon, name, self.home / f'd-{name.lower()}')
+            (self.home / f'd-{name.lower()}').mkdir()
+        (daemon.STATE / 'a.json').write_text(json.dumps({'github': 'O/r#1', 'pid': 1, 'name': 'a', 'url': 'ua'}))
+        (daemon.STATE / 'b.json').write_text(json.dumps({'github': 'o/r#2', 'pid': 2, 'name': 'b', 'url': 'ub'}))
+        (daemon.STATE / 'broken.json').write_text('[')
+        self.patch(daemon.notify_mod, 'session_info', lambda pid: {'status': 'busy'} if pid == 1 else None)
+        daemon.notify_mod.remember('o/r#3', {'github': 'o/r#3', 'session': 's3', 'name': 'c', 'url': 'uc'})
+        self.patch(daemon.notify_mod, 'live_session', lambda s: {'status': 'idle'})
+        (daemon.REQUESTED / 'd.json').write_text(json.dumps({'target': 'o/r#4', 'at': time.time()}))
+        started = {'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'started': {'target': 'o/r#5'}}
+        (daemon.PATROL / 'log.jsonl').write_text(json.dumps(started) + '\n')
+        found = {t: e['state'] for t, e in daemon.live_here().items()}
+        self.assertEqual(found, {
+            'o/r#1': 'working',
+            'o/r#3': 'idle',
+            'o/r#4': 'working',
+            'o/r#5': 'working',
+        })
 
 
 class Server(unittest.TestCase):

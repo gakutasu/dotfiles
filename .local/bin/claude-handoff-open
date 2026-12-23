@@ -40,6 +40,7 @@ import uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent / 'lib'))
 import handoff_link as link  # noqa: E402
+import tampermonkey  # noqa: E402
 
 PORT = int(os.environ.get('CLAUDE_HANDOFF_PORT', '47613'))
 STATE = pathlib.Path.home() / '.claude' / 'handoff' / 'sessions'
@@ -98,15 +99,34 @@ WANTED_MAX = 60
 BEAT_VIEWED = 60
 BEAT_CLAIMS = 600
 BEAT_IDLE = 6 * 3600
+# The least time between two rounds, and between two reports that only a page's targets changed.
+SYNC_GAP = 5
+SEND_GAP = 20
 REQUEST_MAX = 12 * 3600
 RESULT_MAX = 600
-# A claim without a session: the start may still be cloning.
+# A claim without a session: the start may still be cloning. Later on, moving to VS Code takes a moment.
 CLAIM_GRACE = 1200
+GONE_MIN = 60
+START_FAILED = {4: 'GitHub に届かず、始められませんでした。', 5: 'ほかの PC が先に始めていました。'}
 PEER_STALE = 180
 sync_wake = threading.Event()
-# shared: the last snapshot; view: what a page here asks for; asked: requests of this PC that are not
-# answered yet; results: answers of this PC to the others; sent: what this PC published last.
-sync = {'shared': {}, 'view': (0, []), 'asked': {}, 'results': {}, 'sent': (0, None), 'error': None}
+
+
+def new_sync() -> dict:
+    return {
+        'shared': {},  # The last snapshot.
+        'view': {},  # {target: when a page here asked for it last}
+        'viewed': 0,  # When a page here asked last.
+        'asked': {},  # Requests of this PC to the development PC, with their answers.
+        'results': {},  # Answers of this PC to the others.
+        'failed': {},  # {target: why a start here failed}
+        'gone': {},  # {target: since when its session is missing}
+        'sent': (0, None),  # What this PC published last, and when.
+        'error': None,
+    }
+
+
+sync = new_sync()
 
 
 def load_notify() -> types.ModuleType:
@@ -453,19 +473,33 @@ def spawn_session(target: str, *args: str) -> None:
     try:
         # A scope of its own: restarting this service must not kill the session or its notification.
         # claude-handoff-notify removes the marker when it ends.
-        subprocess.Popen([
+        process = subprocess.Popen([
             'systemd-run', '--user', '--scope', '--collect', '--quiet',
             str(HOME / '.local' / 'bin' / 'claude-handoff-notify'), *args
         ],
-                         stdin=subprocess.DEVNULL,
-                         stdout=log,
-                         stderr=log,
-                         start_new_session=True)
+                                   stdin=subprocess.DEVNULL,
+                                   stdout=log,
+                                   stderr=log,
+                                   start_new_session=True)
+        threading.Thread(target=watch_start, args=(process, target.lower()), daemon=True).start()
     except OSError:
         marker.unlink(missing_ok=True)
         raise
     finally:
         log.close()
+
+
+def watch_start(process: subprocess.Popen, target: str) -> None:
+    """Keep why the start came to nothing, for the label here and on the PC that asked for it."""
+    sync['failed'].pop(target, None)
+    text = START_FAILED.get(process.wait())
+    if text:
+        now = time.time()
+        sync['failed'][target] = {'text': text, 'at': now}
+        for result in sync['results'].values():
+            if result.get('target') == target and now - result['at'] < RESULT_MAX:
+                result.update(ok=False, text=text)
+        sync_wake.set()
 
 
 def patrol_log_working(path: pathlib.Path) -> dict:
@@ -524,6 +558,20 @@ def peers() -> dict:
     return {h: v for h, v in states.items() if h != link.HOST}
 
 
+def silence(state: dict, now: float) -> dict:
+    """Tell that the PC may be off, so that the user can take its target over."""
+    at = state.get('at') or 0
+    if now - at <= link.SILENT:
+        return {}
+    return {'silent': time.strftime('%-m/%-d %H:%M から応答なし', time.localtime(at))}
+
+
+def busy_elsewhere(target: str) -> str | None:
+    """Why the target cannot be started here, or None. A PC that has been silent does not count."""
+    other = live_elsewhere().get(target.lower())
+    return f"{other['pc']} で作業中です。" if other and not other.get('silent') else None
+
+
 def live_elsewhere() -> dict:
     """{target: entry} of what the other PCs work on."""
     found, now = {}, time.time()
@@ -534,14 +582,14 @@ def live_elsewhere() -> dict:
         for target, entry in (state.get('live') or {}).items():
             pc = link.pc_name(host)
             doing = texts.get(entry.get('state'), '作業中')
-            found.setdefault(target, {**entry, 'pc': pc, 'reason': f'{pc} で{doing}'})
+            found.setdefault(target, {**entry, 'pc': pc, 'reason': f'{pc} で{doing}', **silence(state, now)})
     # A claim comes before the state that tells of its session.
     for name, value in sync['shared'].items():
         host, target = value.get('host'), value.get('target')
         if name.startswith('claim/') and target and host != link.HOST \
-                and link.holds(value, sync['shared'].get(f'state/{host}'), now):
-            pc = link.pc_name(host)
-            found.setdefault(target, {'state': 'working', 'pc': pc, 'reason': f'{pc} で作業中'})
+                and link.quiet(value, sync['shared'].get(f'state/{host}'), now) < link.CLAIM_MAX:
+            pc, last = link.pc_name(host), {'at': now - link.quiet(value, sync['shared'].get(f'state/{host}'), now)}
+            found.setdefault(target, {'state': 'working', 'pc': pc, 'reason': f'{pc} で作業中', **silence(last, now)})
     return found
 
 
@@ -573,13 +621,32 @@ def collect_answers() -> None:
             asked.setdefault(value['target'], value)
     results = (peers().get(link.DEV) or {}).get('results') or {}
     for target, ask in list(asked.items()):
-        if ask['id'] in results and 'answer' not in ask:
-            ask.update(answer=results[ask['id']], answered=now)
-        gone = f"req/{ask['id']}" not in sync['shared']
-        done = ask['answer'].get('ok') or now - ask['answered'] > RESULT_MAX if 'answer' in ask else \
-            gone and now - ask['at'] > PEER_STALE
+        name = f"req/{ask['id']}"
+        if ask['id'] in results:
+            # An answer turns bad when the start comes to nothing after all.
+            ask.update(answer=results[ask['id']], answered=ask.get('answered', now))
+        if 'answer' in ask:
+            done = now - ask['answered'] > RESULT_MAX
+        elif name in sync['shared']:
+            done = now - ask['at'] > REQUEST_MAX and link.drop(name)
+        else:
+            done = now - ask['at'] > PEER_STALE
         if done:
             asked.pop(target, None)
+
+
+def withdraw(target: str) -> bool:
+    """Take an unanswered request back. False when the development PC has it already."""
+    ask = sync['asked'].get(target)
+    if not ask or 'answer' in ask:
+        return True
+    try:
+        if not link.drop(f"req/{ask['id']}"):
+            return False
+    except link.UnreachableError:
+        return False
+    sync['asked'].pop(target, None)
+    return True
 
 
 def show_asked(targets: dict) -> None:
@@ -589,7 +656,14 @@ def show_asked(targets: dict) -> None:
             if entry and not ask['answer'].get('ok'):
                 entry['answer'] = ask['answer'].get('text')
         elif not entry or entry['state'] not in ('working', 'ready', 'done'):
-            targets[target] = {'state': 'asked', 'reason': '開発 PC の返事を待っている'}
+            # Running it here takes the request back.
+            keep = {k: v for k, v in (entry or {}).items() if k in ('request', 'start', 'here', 'known', 'session')}
+            targets[target] = {'state': 'asked', 'reason': '開発 PC の返事を待っている', **keep, 'dev': '依頼済み'}
+    for target, failure in list(sync['failed'].items()):
+        if time.time() - failure['at'] > RESULT_MAX:
+            sync['failed'].pop(target, None)
+        elif target in targets:
+            targets[target]['answer'] = failure['text']
 
 
 def status(wanted: list[str] = ()) -> dict:
@@ -696,14 +770,19 @@ def status(wanted: list[str] = ()) -> dict:
         put(target, **entry)
     blocked = patrol_state() if any(e['state'] in ('todo', 'queued') for e in targets.values()) else None
     dev_clones = {} if link.is_dev() else (peers().get(link.DEV) or {}).get('clones') or {}
+
+    def places(target: str) -> tuple[bool, str | None, str | None]:
+        """Whether it is a fix, and why it cannot run here and on the development PC."""
+        # A fix makes its own clone, a ROS repository's too.
+        fix = task_args(target, github_cache.get(target.lower(), (0, None))[1] or {})[-1] == 'fix'
+        here = None if fix else clone_text(clone_state(target, marked=link.is_dev() and target in marked))
+        return fix, here, here if link.is_dev() else None if fix else clone_text(dev_clones.get(target))
+
     for target, entry in targets.items():
         if entry['state'] not in ('todo', 'queued'):
             continue
-        # A fix makes its own clone, a ROS repository's too.
         info = github_cache.get(target.lower(), (0, None))[1] or {}
-        fix = task_args(target, info)[-1] == 'fix'
-        here = None if fix else clone_text(clone_state(target, marked=link.is_dev() and target in marked))
-        dev = here if link.is_dev() else None if fix else clone_text(dev_clones.get(target))
+        fix, here, dev = places(target)
         # The label tells of the development PC, where the patrol starts it.
         if dev:
             entry.update(state='needs_clone', reason=dev)
@@ -716,10 +795,18 @@ def status(wanted: list[str] = ()) -> dict:
             entry.update(request=True, here=here, dev=dev)
     for target, entry in targets.items():
         other = elsewhere.get(target)
-        if other and other['state'] == 'idle' and entry['state'] != 'done':
+        # A session of this PC keeps its own label.
+        if not other or entry['state'] == 'done' or entry.get('url') and not entry.get('pc'):
+            continue
+        if other['state'] == 'idle':
             for key in ('request', 'start'):
                 entry.pop(key, None)
-            entry.update({k: other[k] for k in ('pc', 'url', 'session') if other.get(k)}, open=other['reason'])
+            entry.update({k: other[k] for k in ('pc', 'url', 'session', 'silent') if other.get(k)},
+                         open=other['reason'])
+        if other.get('silent'):
+            _, here, dev = places(target)
+            if not here or not dev:
+                entry.update(request=True, here=here, dev=dev)
     for target, entry in targets.items():
         if target in known and 'session' not in entry:
             entry.update(session=known[target].get('name'), known=True)
@@ -729,15 +816,23 @@ def status(wanted: list[str] = ()) -> dict:
 
 def view(wanted: list[str]) -> None:
     """Note that a page is open here, so that the PCs tell each other more often."""
-    now, wanted = time.time(), sorted({t.lower() for t in wanted if TARGET.fullmatch(t)})[:WANTED_MAX]
-    at, before = sync['view']
-    sync['view'] = (now, wanted)
-    if now - at > VIEW_MAX or set(wanted) - set(before):
+    now = time.time()
+    wanted = {t.lower() for t in wanted if TARGET.fullmatch(t)}
+    woken = not viewing() or bool(wanted - set(sync['view']))
+    # Pages in two windows ask in turn: keep the targets of both.
+    sync['view'] = {t: at for t, at in sync['view'].items() if now - at < VIEW_MAX} | dict.fromkeys(wanted, now)
+    sync['viewed'] = now
+    if woken:
         sync_wake.set()
 
 
 def viewing() -> bool:
-    return time.time() - sync['view'][0] < VIEW_MAX
+    return time.time() - sync['viewed'] < VIEW_MAX
+
+
+def viewed_elsewhere() -> bool:
+    now = time.time()
+    return any(p.get('viewing') and now - (p.get('at') or 0) < PEER_STALE for p in peers().values())
 
 
 def published(live: dict) -> dict:
@@ -746,7 +841,7 @@ def published(live: dict) -> dict:
     value = {
         'host': link.HOST,
         'viewing': viewing(),
-        'wanted': sync['view'][1] if viewing() else [],
+        'wanted': sorted(sorted(sync['view'], key=sync['view'].get)[-WANTED_MAX:]) if viewing() else [],
         'live': live,
         'results': {
             i: r for i, r in sync['results'].items() if now - r['at'] < 2 * RESULT_MAX
@@ -768,7 +863,8 @@ def published(live: dict) -> dict:
                 } for t, r in patrol_data('pending').items() if isinstance(r, dict)
             },
             seen=seen,
-            blocked=patrol_blocked(),
+            # Asking costs a command every few minutes: only while somebody looks.
+            blocked=patrol_blocked() if viewing() or viewed_elsewhere() else (sync['sent'][1] or {}).get('blocked'),
             clones={
                 t: why for t, why in clones.items() if why
             },
@@ -783,9 +879,9 @@ def ask_dev(target: str, action: str) -> tuple[int, str]:
         return 404, '対象が分かりません。'
     if target in sync['asked'] and 'answer' not in sync['asked'][target]:
         return 200, '開発 PC に依頼済みです。'
-    other = live_elsewhere().get(target)
-    if other:
-        return 409, f"{other['pc']} で作業中です。"
+    busy = busy_elsewhere(target)
+    if busy:
+        return 409, busy
     request = {'id': uuid.uuid4().hex, 'target': target, 'action': action, 'host': link.HOST, 'at': time.time()}
     try:
         link.create(f"req/{request['id']}", request)
@@ -823,7 +919,8 @@ def take_requests() -> None:
             ok, text = answer(request)
         except Exception as e:  # noqa: BLE001 - the other PC is told
             ok, text = False, f'始められませんでした: {e}'
-        sync['results'][name.removeprefix('req/')] = {'ok': ok, 'text': text, 'at': time.time()}
+        target = str(request.get('target') or '').lower()
+        sync['results'][name.removeprefix('req/')] = {'ok': ok, 'text': text, 'target': target, 'at': time.time()}
 
 
 def keep_claims(live: dict) -> int:
@@ -835,12 +932,17 @@ def keep_claims(live: dict) -> int:
         taken.add(value.get('target'))
         if value.get('host') != link.HOST:
             continue
-        if value.get('target') in live or now - (value.get('at') or 0) < CLAIM_GRACE:
+        target = value.get('target')
+        if target in live:
+            sync['gone'].pop(target, None)
+        since = now if target in live else sync['gone'].setdefault(target, now)
+        if now - since < GONE_MIN or now - (value.get('at') or 0) < CLAIM_GRACE:
             mine += 1
         else:
-            link.release(value['target'])
+            link.release(target)
+            sync['gone'].pop(target, None)
     for target in set(live) - taken:
-        mine += link.claim(target) is None
+        mine += link.claim(target)[0] is None
     return mine
 
 
@@ -852,34 +954,33 @@ def sync_once() -> None:
     live = live_here()
     claims = keep_claims(live)
     value = published(live)
-    viewed = any(p.get('viewing') and time.time() - (p.get('at') or 0) < PEER_STALE for p in peers().values())
     at, before = sync['sent']
     age = time.time() - at
-    beat = BEAT_VIEWED if viewed or value['viewing'] else BEAT_CLAIMS if claims else BEAT_IDLE
-    if age > beat or value != before and (age > SYNC_IDLE or viewed or value['viewing'] or before is None):
+    beat = BEAT_VIEWED if viewed_elsewhere() or value['viewing'] else BEAT_CLAIMS if claims else BEAT_IDLE
+    urgent = before is None or any(value[k] != before[k] for k in ('live', 'results'))
+    if age > beat or value != before and (urgent or age > SEND_GAP):
         now = time.time()
         link.put(f'state/{link.HOST}', {**value, 'at': now})
-        sync['sent'] = (now, value)
+        # A copy: the answers in it change later.
+        sync['sent'] = (now, json.loads(json.dumps(value)))
 
 
 def sync_loop() -> None:
     while True:
         # Cleared first: what comes in during a round starts another one.
         sync_wake.clear()
+        busy = False
         try:
             sync_once()
+            busy = viewing() or viewed_elsewhere() or any('answer' not in a for a in sync['asked'].values())
             error = None
         except Exception as e:  # noqa: BLE001 - keep going; the page tells how old the state is
             error = f'{type(e).__name__}: {e}'
         if error != sync['error']:
             print(f'sync: {error or "ok"}', flush=True)
             sync['error'] = error
-        now = time.time()
-        busy = viewing() or sync['asked'] or any(
-            p.get('viewing') and now - (p.get('at') or 0) < PEER_STALE for p in peers().values())
-        # A wake waits a moment, so that a burst of them makes one round.
-        if sync_wake.wait(SYNC_ACTIVE if busy else SYNC_IDLE):
-            time.sleep(1)
+        time.sleep(SYNC_GAP)
+        sync_wake.wait((SYNC_ACTIVE if busy else SYNC_IDLE) - SYNC_GAP)
 
 
 def pc_info() -> dict:
@@ -889,13 +990,6 @@ def pc_info() -> dict:
     if not link.is_dev() and (not at or time.time() - at > PEER_STALE):
         info['stale'] = time.strftime('最後の知らせは %-m/%-d %H:%M', time.localtime(at)) if at else '知らせがまだ無い'
     return info
-
-
-def userscript() -> str:
-    """Return the userscript with its body, under a version that grows with every edit."""
-    body = USERSCRIPT.with_name('claude-handoff-open.js')
-    edited = int(max(f.stat().st_mtime for f in (USERSCRIPT, body)))
-    return USERSCRIPT.read_text().replace('@@EDITED@@', str(edited)) + '\n' + body.read_text()
 
 
 def check_request(method: str, path: str, headers: dict) -> tuple[int, str] | None:
@@ -934,6 +1028,9 @@ def open_session(find: Callable[[], dict | None], drafted: bool = False) -> tupl
             return 404, 'このセッションは見つかりません。'
         if not shutil.which('code'):
             return 500, 'VS Code（code）が見つかりません。'
+        refused = hold(rec)
+        if refused:
+            return refused
         if rec.get('tmux'):
             refused = leave_tmux(rec)
             if refused:
@@ -954,6 +1051,17 @@ def open_session(find: Callable[[], dict | None], drafted: bool = False) -> tupl
         while time.time() < deadline and not notify_mod.live_session(rec['session']):
             time.sleep(0.2)
         return 200, f"VS Code で開きました: {rec.get('name')}"
+
+
+def hold(rec: dict) -> tuple[int, str] | None:
+    """Claim the target of a session that has ended before it is opened again. Why not, or None."""
+    if not rec.get('github') or live_session(rec) or notify_mod.live_session(rec['session']):
+        return None
+    try:
+        host = link.claim(rec['github'], take=True)[0]
+    except link.UnreachableError:
+        return 502, 'ほかの PC で作業中か確かめられません（GitHub に届きません）。'
+    return (409, f'{link.pc_name(host)} で作業中です。') if host else None
 
 
 def mark_moved(rec: dict, why: str) -> pathlib.Path:
@@ -986,13 +1094,18 @@ def draft(target: str) -> tuple[int, str]:
         return 404, '対象が分かりません。'
     if requested_recently(target):
         return 200, '起動中です。'
-    other = live_elsewhere().get(target)
-    if other:
-        return 409, f"{other['pc']} で作業中です。"
+    busy = busy_elsewhere(target)
+    if busy:
+        return 409, busy
     entry = status([target])['targets'].get(target) or {}
     if not entry.get('request') or entry.get('here'):
         return 409, '下書きを頼める状態ではありません。'
-    spawn_session(target, *task_args(target, github_cache.get(target, (0, None))[1] or {}))
+    if not withdraw(target):
+        return 409, '開発 PC が依頼を受け取りました。'
+    memo = open_memos().get(target)
+    args = [str(memo)] if memo else task_args(target, github_cache.get(target, (0, None))[1] or {})
+    # The user pressed it knowing that the PC that has it is silent.
+    spawn_session(target, *(['--take'] if target in live_elsewhere() else []), *args)
     return 200, '裏で下書きを始めました。'
 
 
@@ -1020,7 +1133,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         sid = query.get('id', [None])[0]
         github = query.get('github', [''])[0]
         if url.path == '/' + USERSCRIPT.name:
-            self.reply(200, userscript(), 'text/javascript; charset=utf-8')
+            self.reply(200, tampermonkey.userscript(), 'text/javascript; charset=utf-8')
         elif url.path == '/' + PROVISION.name:
             if PROVISION.is_file():
                 self.reply(200, PROVISION.read_text(), 'application/json; charset=utf-8')
@@ -1046,8 +1159,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif url.path == '/start':
             if TARGET.fullmatch(github) and session_for(github):
                 code, text = open_session(lambda: session_for(github), drafted=True)
-            elif github.lower() in live_elsewhere():
-                code, text = 409, f"{live_elsewhere()[github.lower()]['pc']} で作業中です。"
+            elif TARGET.fullmatch(github) and busy_elsewhere(github):
+                code, text = 409, busy_elsewhere(github)
+            elif not withdraw(github.lower()):
+                code, text = 409, '開発 PC が依頼を受け取りました。'
             else:
                 opened = start(github)
                 code = 200 if opened else 404
