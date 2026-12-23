@@ -72,7 +72,10 @@ description: 開発 PC に常駐するパトロールのセッションの手順
      - 例外: PR の `updatedAt` が 90 日より前なら、頼まない。タスクボードにタスクを足し（`priority` P4、`today` false）、`next` を「レビューが要るか決める。要るなら『<repo>#<番号> のレビューを作って』と言う。要らなければ依頼を外してもらう」にする。`seen.json` に `"stale_asked": true` を付け、ユーザーが頼むまで頼まない。理由: 止まった PR の下書き（ugv_sdk#2、8 か月、102k tokens）は使われにくい（2026-12-21 ユーザーの決定）
    - 下書きのある PR の head が進んだ: `follow`。`EVENT head` の時に加えて、予約の見回りと 1 の 6 の見回りでは、確認待ちのレビューの下書きと 30 日以内の `handoff/done/` の下書きについて、下書きに書いた最新の head と今の `headRefOid` を比べる（監視役が初めて見た時にはもう進んでいた PR と、前の回に手を付けなかった PR を拾うため）。投稿済みの下書きも対象にする（投稿した指摘が直されたかを見る）
    - 自分へのメンション、自分の PR や issue への新しいコメント（最後の発言が自分でなく、相手が bot でない）: `reply`
-   - 新しく assign された issue: `triage`（小さい直しなら、裏のセッションが自分で `fix` に切り替える）。`fix` は、ユーザーが修正を頼んだ issue に使う
+   - 新しく assign された issue: `fix`。自分で起票して自分に assign したものも含む（GitHub は自分の操作を通知しないので、上の assign の検索で見つける）。実装してドラフト PR を出すか、質問点をまとめるかは、裏のセッションが決める（`draft-session.md` の「fix」の 1）。2026-12-23 ユーザーの指示
+     - 対象は、自分への最後の assign が 2026-12-23（日本時間）以降のものだけ: `gh api --paginate repos/<owner>/<repo>/issues/<番号>/events --jq '.[] | select(.event == "assigned" and .assignee.login == "gakutasu") | .created_at'` の最後が `2026-12-22T15:00:00Z` 以降。それより前のものは頼まない（ユーザーが選んだ「古い issue は動かさない」）
+     - open の PR が既にある issue は頼まない。owner が gakutasu、sbgisen、sbgisen-confidential 以外なら `triage`
+     - ユーザーが修正を頼んだ issue は、assign の日付によらず `fix`
    - それ以外（bot、CI の結果、マージ済みやクローズ済み、返事の要らない連絡）: 何もしない。`seen.json` に、通知の id、`updated_at`、理由を書く。同じ id でも `updated_at` が新しくなっていたら、もう一度仕分ける（通知の id は会話ごとで、新しいコメントが来ても変わらない）
    - 下書きが既にあるものは除く。`handoff/` と `handoff/done/` の両方を探す（閉じた下書きを作り直さないため）。レビューは、下書きの `PR:` の行の head が今の `headRefOid` と同じなら頼まない（違えば `follow`）。返信は、メモに書いた「返信先」の URL が同じなら頼まない。調査メモと修正（`-fix.md`）は、同じ issue のどちらかのメモがあれば頼まない
 5. **裏のセッションを 1 件だけ起動する**。次のどれかに当たる時は、起動しない
@@ -80,7 +83,7 @@ description: 開発 PC に常駐するパトロールのセッションの手順
    - 確認待ちの下書き（`handoff/` の `-review.md`、`-reply.md`、`-triage.md`、`-fix.md` で `status: open` のもの）が上限以上。この時は、4 の 1 の片付けを先に行う（1 日に 1 回まで）
    - その対象で、作業が 2 回失敗している（`seen.json`）。タスクボードに「パトロールが下書きを作れなかった」と理由を書き、以後は起動しない
    - 順番: タスクボードにタスクがあれば、優先度が高いもの。無いか同じなら、依頼が新しいもの
-   - 起動: Bash の `run_in_background: true` で `claude-handoff-notify --task <owner>/<repo>#<番号> --kind <kind>`。依頼文は足さない（スクリプトが「この PR のレビューをお願いします」に当たる文と、`draft-session.md` の節の名前を渡す）。モデル（Opus、effort high）、作業フォルダ（origin が対象のリポの clone のある ws、無ければ `~/work/<repo>`。どこにも無く、owner が gakutasu、sbgisen、sbgisen-confidential で ROS でないリポは、`~/work` に clone する）、同じ対象の重複はスクリプトが決める。開発 PC にセッションを立てて最初の質問まで進め、ユーザーのスマホに ntfy で知らせる（質問が出るまで数分から 1 時間）
+   - 起動: Bash の `run_in_background: true` で `claude-handoff-notify --task <owner>/<repo>#<番号> --kind <kind>`。依頼文は足さない（スクリプトが「この PR のレビューをお願いします」に当たる文と、`draft-session.md` の節の名前を渡す）。モデル（Opus、effort high）、作業フォルダ（`fix` は issue ごとに専用の ws `~/work/auto/<repo>-<番号>` を作る。ほかは、origin が対象のリポの clone のある ws、無ければ `~/work/<repo>`。どこにも無く、owner が gakutasu、sbgisen、sbgisen-confidential で ROS でないリポは、`~/work` に clone する）、同じ対象の重複はスクリプトが決める。開発 PC にセッションを立てて最初の質問まで進め、ユーザーのスマホに ntfy で知らせる（質問が出るまで数分から 1 時間）
 6. **終わった作業を反映する**: `claude-handoff-notify` が終わった知らせを受けたら、終了コードを見る。0、3、4 以外は、`seen.json` のその対象の回数を 1 増やす。下書きとタスクボードの更新は、裏のセッションが行う
    - 3（出力に `needs-clone <owner>/<repo>`）: どこにも clone が無い ROS のリポか、clone が無い許可外の owner のリポ（出力に `(owner not allowed)`）。セッションは起動していない。スクリプトがスマホに「ws に clone が要る」か「clone が無い（許可外の owner）」と知らせている。失敗に数えない。タスクボードに、タイトル「<repo> を ws に clone する（どの ws か決める）」（許可外の owner は「<repo> を clone するか決める」）のタスクを足す（`links` に対象の URL、`next` に「`~/<ws>/src` に clone する。済んだら done にする（パトロールが頼み直す）」。同じリポのタスクがあれば足さない）。`seen.json` のその対象に `"needs_clone": true` を付け、以後は頼まない。そのタスクが `done` になったら、印を消して仕分け直す
    - 4（出力に `unknown <owner>/<repo>`）: ROS のリポか、GitHub から分からなかった（API の失敗など）。セッションは起動しておらず、知らせも送っていない。失敗に数えず、`needs_clone` の印も付けない。次の見回りでまた頼む
@@ -121,7 +124,7 @@ description: 開発 PC に常駐するパトロールのセッションの手順
 
 ## 4. 朝のまとめ
 
-1. 確認待ちの下書きを片付ける。対象の PR や issue の状態を読み（`gh pr view`、`gh issue view`）、次のどれかなら、メモの `status` を `done` にし、タスクボードのタスクも完了にする: マージ済みかクローズ済み、ユーザーが、下書きの最新の head（追いかけの後なら、その head）以降にレビューを投稿した、ユーザーが返信した（最後の発言がユーザー）、修正（`-fix.md`）のブランチの PR（`gh pr list -R <owner>/<repo> --head <ブランチ> --state all`）がマージかクローズされた、または issue がクローズされた。保留が残っていれば消す（2 の「保留中のレビューを見る」）。そのあと、残った下書きとタスクボードを読む
+1. 確認待ちの下書きを片付ける。対象の PR や issue の状態を読み（`gh pr view`、`gh issue view`）、次のどれかなら、メモの `status` を `done` にし、タスクボードのタスクも完了にする: マージ済みかクローズ済み、ユーザーが、下書きの最新の head（追いかけの後なら、その head）以降にレビューを投稿した、ユーザーが返信した（最後の発言がユーザー）、修正（`-fix.md`）のブランチの PR（`gh pr list -R <owner>/<repo> --head <ブランチ> --state all`）がマージかクローズされた、または issue がクローズされた。保留が残っていれば消す（2 の「保留中のレビューを見る」）。`-fix.md` を閉じる時、PR がマージかクローズ済みで、`~/work/auto/<repo>-<番号>` の clone に未コミットの変更も未 push のコミットも無ければ（`git status --porcelain` と `git log --branches --not --remotes --oneline` が両方空）、そのフォルダだけを消し、朝のまとめに書く。どちらかが残っていれば消さずに書く。そのあと、残った下書きとタスクボードを読む
 2. タスクボードのタスク `patrol-brief` を書き換える（無ければ作る）。ユーザーが朝いちばんに読む 1 枚にする
    - `title`: 「朝のまとめ <月/日>: 確認待ち N 件」。`priority`: P1。`today`: true。`status`: doing
    - `next`: 「今日見る 3 件」を順位を付けて書く（1 件 1 行で、言えばよい言葉、勧める対応、順位の理由）。順位は、ほかの作業を止めているもの（マージが別の PR や取り込みの前提）、安全に関わる指摘（ロボットの動作、非常停止）、依頼者を待たせている日数、短く済むもの、の順に重く見る。`updatedAt` が 90 日より前の PR は、ほかの確認待ちより後ろに回す（2026-12-21 ユーザーの決定）。続けて、前の日から終わったこと、始められなかったことと理由。確認待ちが上限に達していて、新しい下書きを止めている時は、そう書く

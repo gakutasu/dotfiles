@@ -24,6 +24,8 @@ With none, and the owner in ALLOWED_OWNERS, a repository that is not a ROS one i
 が要る" (or "clone が無い（許可外の owner）"), prints "claude-handoff-notify: needs-clone
 OWNER/REPO" and exits with NEEDS_CLONE. When GitHub cannot tell whether it is a ROS one, it
 prints "claude-handoff-notify: unknown OWNER/REPO" and exits with UNKNOWN, without a message.
+--kind fix never opens in those: it gets a workspace of its own per issue, ~/work/auto/<repo>-<N>
+with the clone in src (fix_place), so it neither waits for nor disturbs the user's clones.
 
 A target keeps one session (TARGETS, with its link): the next request goes on in it. Closed or idle
 in tmux, it is resumed in tmux. Open in VS Code, busy or waiting for an answer, it is left running and
@@ -109,7 +111,7 @@ TITLES = {
     'follow': 'レビューの追いかけ',
     'reply': '返信の下書き',
     'triage': '調査メモ',
-    'fix': '修正の下書き',
+    'fix': '実装か質問点',
 }
 AGAIN = ('ユーザーからの新しい依頼（claude-handoff-notify が渡した）。このセッションで前に扱った対象の続き。'
          '前のやり取りを踏まえ、変わった所を確かめてから進める。\n')
@@ -119,6 +121,7 @@ ASK = ('下書きができたら、draft-session.md の「見せ方」のとお�
        '投稿や push など PC の外へ出る操作は、ユーザーが承認するまでしない（draft-session.md が認めるものを除く）。')
 TASK_PROMPT = ('{title}: {url}（{target}）\n'
                '進め方は ~/.claude/skills/patrol/draft-session.md の「{kind}」の節に従う。\n' + ASK)
+FIX_PROMPT = '\n作業フォルダ: {ws}（この issue 専用。clone は src の下）。ビルドの土台にする ws: {base}'
 MEMO_PROMPT = ('引き継ぎメモ {memo} を読み、~/.claude/skills/patrol/draft-session.md の「見せ方」のとおりに、'
                'PR か issue の概要、著者が伝えたいこと、必要な判断、投稿する本文の全文をチャットに出し、'
                '続けて、承認するか直すかを AskUserQuestion で聞いて。'
@@ -554,6 +557,24 @@ def locate(repo: str, target: str | None = None, mounts: list[pathlib.Path] | No
     return Place(work / name, clone_to=work / name)
 
 
+def fix_place(repo: str, target: str, mounts: list[pathlib.Path] | None = None) -> Place:
+    """Where a fix of the issue is made: a workspace of its own, ~/work/auto/<repo>-<N>, never the user's clone."""
+    mounts = home_mounts() if mounts is None else mounts
+    if not allowed(repo):
+        return Place(None, why='not-allowed')
+    auto = HOME / 'work' / 'auto'
+    if any(os.path.lexists(d) and not local_dir(d, mounts) for d in (auto.parent, auto)):
+        return Place(None, why='off-limits')
+    # Targets from the daemon are lower case; one spelling keeps one workspace per issue.
+    name = repo.split('/')[1].lower()
+    ws = auto / f"{name}-{target.split('#')[1]}"
+    clone = ws / 'src' / name
+    if os.path.lexists(clone):
+        same = usable(clone, mounts) and origin_repo(clone) == repo.lower()
+        return Place(ws) if same else Place(None, why='taken')
+    return Place(ws, clone_to=clone)
+
+
 def offline_state(repo: str,
                   index: dict,
                   mounts: list[pathlib.Path] | None = None,
@@ -631,10 +652,10 @@ def send(title: str, url: str, message: str) -> None:
         log(f'could not send "{title}": {e!r}')
 
 
-def place_for(repo: str, target: str, title_url: str, dry_run: bool) -> Place:
-    """Where to open; clones a missing repository that is not a ROS one. Exits when none can open."""
+def place_for(repo: str, target: str, title_url: str, dry_run: bool, kind: str | None = None) -> Place:
+    """Where to open; clones what is missing (not a ROS repository, unless for a fix). Exits when none can open."""
     with target_lock(f'clone-{repo}'):
-        place = locate(repo, target)
+        place = fix_place(repo, target) if kind == 'fix' else locate(repo, target)
         if place.clone_to:
             clone_repo(repo, place.clone_to)
     if place.why in ('needs-clone', 'not-allowed'):
@@ -649,7 +670,8 @@ def place_for(repo: str, target: str, title_url: str, dry_run: bool) -> Place:
         print(f'claude-handoff-notify: unknown {repo}')
         raise SystemExit(UNKNOWN)
     if place.why == 'taken':
-        sys.exit(f'claude-handoff-notify: ~/work/{repo.split("/")[1]} holds another repository; left it alone')
+        where = 'work/auto' if kind == 'fix' else 'work'
+        sys.exit(f'claude-handoff-notify: ~/{where}/{repo.split("/")[1]} holds another repository; left it alone')
     if place.why == 'off-limits':
         sys.exit('claude-handoff-notify: ~/work is on the robot side; left it alone')
     return place
@@ -1334,6 +1356,7 @@ def main() -> None:
         meta = frontmatter(memo)
         targets = memo_targets(memo)
         github = targets[0] if targets else None
+        kind = None
         url = task_url(github, 'review', None) if github else ''
         heading = meta.get('title') or memo.stem
         tmux_name = safe_name(memo.stem)
@@ -1350,8 +1373,14 @@ def main() -> None:
         add_dirs: tuple = ()
         cwd = workdir(meta) if meta else None
         if cwd is None and github:
-            place = place_for(github.split('#')[0], github, url, args.dry_run)
+            repo = github.split('#')[0]
+            place = place_for(repo, github, url, args.dry_run, kind)
             cwd, add_dirs = place.cwd, place.add_dirs
+            if kind == 'fix':
+                mounts = home_mounts()
+                usual = found_place(repo, github, mounts, clone_index(mounts))
+                built = usual and (usual.cwd / 'install' / 'setup.bash').is_file()
+                prompt += FIX_PROMPT.format(ws=cwd, base=usual.cwd if built else 'なし')
         # Only a memo with neither paths nor a GitHub target opens in HOME.
         cwd = cwd or HOME
         mounts = home_mounts()
@@ -1361,7 +1390,8 @@ def main() -> None:
         with target_lock(key):
             before = remembered(key)
             name = before['name'] if before else f'【{args.label or folder_label(cwd)}】{heading}'
-            if before and usable(pathlib.Path(before['cwd']), mounts):
+            # A fix moves the target's session from the user's workspace to the one made for it.
+            if before and kind != 'fix' and usable(pathlib.Path(before['cwd']), mounts):
                 cwd = pathlib.Path(before['cwd'])
             running = existing(github, tmux_name)
             if not running and before and open_elsewhere(before['session']):

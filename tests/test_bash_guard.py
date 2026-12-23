@@ -1299,6 +1299,65 @@ class PatrolPushTest(unittest.TestCase):
             self.assertIsNone(REMOTE_BRANCH(self.clone, 'fix/1'))
         self.assertIsNone(REMOTE_BRANCH(self.clone, 'fix/1', deadline=time.monotonic() - 1))
 
+    PR = 'gh pr create --draft --repo sbgisen/pochi --head feature/1 --base main --title "a b" --body-file /tmp/b.md'
+
+    def test_draft_pull_request_for_an_own_pushed_branch(self) -> None:
+        self.assertTrue(self.decide(self.PR))
+        self.make('feature/1')
+        self.assertTrue(self.decide(self.PR), 'not pushed yet')
+        self.assertIsNone(self.decide('git push -u origin feature/1'))
+        for command in (
+                self.PR,
+                self.PR + ' 2>&1 | tail -3',
+                'gh pr create -d -R SBGISEN/pochi -H feature/1 -t x -b y',
+                'gh pr create --draft --repo=sbgisen/pochi --head=feature/1 --title=x --body=y',
+        ):
+            self.assertIsNone(self.decide(command), command)
+        for command in (
+                self.PR.replace('--draft ', ''),
+                self.PR.replace('--draft', '--draft=false'),
+                self.PR.replace('--repo sbgisen/pochi ', ''),
+                self.PR.replace('sbgisen/pochi', 'sbgisen/albion'),
+                self.PR.replace('feature/1', 'feature/2'),
+                self.PR.replace('feature/1', 'someone:feature/1'),
+                self.PR + ' --reviewer h-wata',
+                self.PR + ' --label x',
+                self.PR + ' --web',
+                self.PR + ' --head feature/2',
+                'GH_REPO=sbgisen/albion ' + self.PR,
+                'export GH_HOST=x; ' + self.PR,
+                'env ' + self.PR,
+                'cd /tmp && ' + self.PR,
+                f"ssh gakutasu-sb '{self.PR}'",
+                'gh pr ready 1',
+                'gh pr edit 1 --title x',
+                'gh pr merge 1',
+                'gh pr comment 1 --body x',
+        ):
+            self.assertTrue(self.decide(command), command)
+        with mock.patch.object(guard, 'SESSION_ID', 'other'):
+            self.assertTrue(self.decide(self.PR))
+        with mock.patch.dict('os.environ', {'BASH_GUARD_NIGHT': 'locked'}):
+            self.assertTrue(self.decide(self.PR))
+
+    def test_draft_pull_request_only_for_known_owners(self) -> None:
+        other = self.make_clone('x/src/tool', 'git@github.com:stranger/tool.git')
+        self.make('fix/1', other)
+        self.assertIsNone(self.decide('git push -u origin fix/1', other))
+        self.assertTrue(self.decide('gh pr create --draft --repo stranger/tool --head fix/1 -t x -b y', other))
+
+    def test_waiting_session_builds_only_in_its_own_workspaces(self) -> None:
+        auto = os.path.join(self.home, 'work/auto/pochi-1')
+        os.makedirs(auto)
+        for command in ('cb pochi_bringup', 'colcon build --packages-select x', 'cd src && cb x'):
+            self.assertIsNone(self.decide(command, auto), command)
+            self.assertIn('~/work/auto', self.decide(command), command)
+        self.assertIn('~/work/auto', self.decide('cd ~/pochi && cb x', auto))
+        self.assertIn('~/work/auto', self.decide('colcon build --install-base ~/pochi/install', auto))
+        self.assertIn('~/work/auto', self.decide('cb x', os.path.join(self.home, 'work/auto')))
+        with mock.patch.object(guard, 'SESSION_ID', 'other'):
+            self.assertIsNone(self.decide('cb x'))
+
     def test_only_a_session_waiting_for_the_user_gets_the_exception(self) -> None:
         self.make('fix/1')
         with mock.patch.object(guard, 'SESSION_ID', 'other'):

@@ -214,8 +214,8 @@ class TaskArgs(unittest.TestCase):
     def test_issue_i_take_part_in_is_a_reply(self) -> None:
         self.assertEqual(self.args(issue(participants=['me'])), ['--task', 'o/r#1', '--kind', 'reply'])
 
-    def test_assigned_issue_is_triage(self) -> None:
-        self.assertEqual(self.args(issue(assignees=['me'])), ['--task', 'o/r#1', '--kind', 'triage'])
+    def test_assigned_issue_is_fix(self) -> None:
+        self.assertEqual(self.args(issue(assignees=['me'])), ['--task', 'o/r#1', '--kind', 'fix'])
 
     def test_pull_requests_keep_the_old_kind(self) -> None:
         self.assertEqual(daemon.task_args('o/r#1', {
@@ -1244,7 +1244,7 @@ class NotifyMain(TempHome):
     def test_every_kind_opens_the_workspace_named_like_the_title_hook(self) -> None:
         git_clone(self.home / 'albion' / 'src' / 'albion', 'git@github.com:sbgisen/albion.git')
         self.gh = {}
-        for kind, text in (('review', 'レビューの下書き'), ('fix', '修正の下書き'), ('triage', '調査メモ')):
+        for kind, text in (('review', 'レビューの下書き'), ('triage', '調査メモ')):
             self.start('--task', 'sbgisen/albion#250', '--kind', kind)
             self.assertEqual(self.opened(self.tmux[0]),
                              (self.home / 'albion', f'【albion】sbgisen/albion#250 の{text}', []))
@@ -1278,11 +1278,11 @@ class NotifyMain(TempHome):
     def test_needs_clone_message_names_the_target(self) -> None:
         self.gh = {'repos/o/drv/git/trees/HEAD?recursive=1': {'tree': [{'path': 'package.xml'}]}}
         with self.assertRaises(SystemExit) as raised:
-            self.start('--task', 'o/drv#3', '--kind', 'fix')
+            self.start('--task', 'o/drv#3', '--kind', 'triage')
         self.assertEqual(raised.exception.code, notify.NEEDS_CLONE)
         self.assertEqual(self.sent[0][0], '【o/drv#3】ws に clone が要る')
         with self.assertRaises(SystemExit):
-            self.start('--dry-run', '--task', 'o/drv#3', '--kind', 'fix')
+            self.start('--dry-run', '--task', 'o/drv#3', '--kind', 'triage')
         self.assertEqual(self.sent, [])
 
     def test_unknown_does_not_start_nor_send(self) -> None:
@@ -1334,9 +1334,9 @@ class NotifyMain(TempHome):
 
     def test_missing_other_repository_is_cloned_to_work(self) -> None:
         self.gh = {'repos/o/tool/git/trees/HEAD?recursive=1': {'tree': [{'path': 'README.md'}]}}
-        self.start('--task', 'o/tool#4', '--kind', 'fix')
+        self.start('--task', 'o/tool#4', '--kind', 'triage')
         self.assertEqual(self.cloned, [('o/tool', self.home / 'work' / f'.tool.cloning-{os.getpid()}')])
-        name = '【work/tool】o/tool#4 の修正の下書き'
+        name = '【work/tool】o/tool#4 の調査メモ'
         self.assertEqual(self.opened(self.tmux[0]), (self.home / 'work' / 'tool', name, []))
         self.start('--task', 'o/tool#5', '--kind', 'review')
         self.assertEqual(self.cloned, [])
@@ -1356,9 +1356,34 @@ class NotifyMain(TempHome):
         git_clone(self.home / 'work' / 'tool', 'git@github.com:someone/tool.git')
         self.gh = {'repos/o/tool/git/trees/HEAD?recursive=1': {'tree': []}}
         with self.assertRaises(SystemExit) as raised:
-            self.start('--task', 'o/tool#4', '--kind', 'fix')
+            self.start('--task', 'o/tool#4', '--kind', 'triage')
         self.assertIn('another repository', str(raised.exception.code))
         self.assertEqual(self.tmux, [])
+
+    def test_fix_opens_a_workspace_of_its_own(self) -> None:
+        user = git_clone(self.home / 'albion' / 'src' / 'albion', 'git@github.com:sbgisen/albion.git')
+        (self.home / 'albion' / 'install').mkdir()
+        (self.home / 'albion' / 'install' / 'setup.bash').touch()
+        self.gh = {}
+        ws = self.home / 'work' / 'auto' / 'albion-203'
+        self.start('--task', 'sbgisen/Albion#203', '--kind', 'fix')
+        self.assertEqual(self.cloned, [('sbgisen/Albion', ws / 'src' / f'.albion.cloning-{os.getpid()}')])
+        self.assertEqual(self.opened(self.tmux[0])[0], ws)
+        self.assertIn(f'作業フォルダ: {ws}（', self.tmux[0][-1])
+        self.assertIn(f'土台にする ws: {self.home / "albion"}', self.tmux[0][-1])
+        self.assertEqual([p.name for p in user.iterdir()], ['.git'])
+        # The clone made for the issue is reused, and never taken for the user's.
+        self.start('--task', 'sbgisen/albion#203', '--kind', 'fix')
+        self.assertEqual(self.cloned, [])
+        self.assertEqual(notify.locate('sbgisen/albion', mounts=[]).cwd, self.home / 'albion')
+
+    def test_fix_place_limits(self) -> None:
+        self.patch(notify, 'HOME', self.home)
+        self.patch(notify, 'ALLOWED_OWNERS', ('o',))
+        self.assertEqual(notify.fix_place('stranger/r', 'stranger/r#1', []).why, 'not-allowed')
+        git_clone(self.home / 'work' / 'auto' / 'r-1' / 'src' / 'r', 'git@github.com:x/r.git')
+        self.assertEqual(notify.fix_place('o/r', 'o/r#1', []).why, 'taken')
+        self.assertEqual(notify.fix_place('o/r', 'o/r#2', [self.home / 'work']).why, 'off-limits')
 
     def workspace(self) -> None:
         self.gh = {}

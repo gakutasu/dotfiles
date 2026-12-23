@@ -204,10 +204,10 @@ def start(target: str) -> str | None:
 
 
 def task_args(target: str, info: dict) -> list[str]:
-    """claude-handoff-notify's arguments. An issue is triage when newly assigned to me, else a reply (patrol 2.4)."""
+    """claude-handoff-notify's arguments. An issue assigned to me, not filed by me, is a fix, else a reply."""
     kind = info.get('kind') or 'pr'
     if kind == 'issue':
-        return ['--task', target, '--kind', 'triage' if info.get('assigned') and not info.get('mine') else 'reply']
+        return ['--task', target, '--kind', 'fix' if info.get('assigned') and not info.get('mine') else 'reply']
     return ['--task', target, '--kind', kind] + (['--mine'] if info.get('mine') else [])
 
 

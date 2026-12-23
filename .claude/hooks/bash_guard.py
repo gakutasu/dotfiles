@@ -42,7 +42,9 @@ is refused there; only this hook releases it (writes <id>.released), on
     notifications and messages from other sessions fire UserPromptSubmit too
 Only such a session may push a branch it made itself in a local clone
 (patrol_push); it may make one only from a clean clone on its default branch,
-and may not stash, reset, clean, restore or switch away (session_git).
+and may not stash, reset, clean, restore or switch away (session_git). It may
+open a draft pull request for a branch it pushed that way (draft_pr), and may
+build only under AUTO_DIR, where claude-handoff-notify clones for it.
 Released sessions older than UNTIL_MAX_AGE are removed from UNTIL_DIR, at most
 once per CLEAN_EVERY; a session not released keeps its file, since removing it
 would release it. For these two events the hook prints nothing.
@@ -220,6 +222,26 @@ PUSH_OPTIONS = {
 }
 # The hook gets 5 s (settings.json); past that Claude Code runs the command anyway.
 PUSH_BUDGET = 3.5
+# Where claude-handoff-notify makes a workspace per issue, the only place such a session builds.
+AUTO_DIR = '~/work/auto'
+PR_OWNERS = ('gakutasu', 'sbgisen', 'sbgisen-confidential')
+# The only options of `gh pr create` in such a session: {spelling: name}. No reviewer, label or --web.
+PR_OPTIONS = {
+    '-t': 'title',
+    '--title': 'title',
+    '-b': 'body',
+    '--body': 'body',
+    '-F': 'body-file',
+    '--body-file': 'body-file',
+    '-B': 'base',
+    '--base': 'base',
+    '-H': 'head',
+    '--head': 'head',
+    '-R': 'repo',
+    '--repo': 'repo'
+}
+# Variables that can point gh at another repository, host or account.
+GH_ENV = re.compile(r"(?:^|[\s;&|(`'\"])(?:GH_|GITHUB_)\w*=")
 PATROL_BRANCH = re.compile(r'^(feature|fix|hotfix|bugfix|docs|chore|ci|refactor|test)/\w[\w.-]*(/[\w.-]+)*$')
 # Variables that can point git at another repository or config (GIT_DIR, GIT_CONFIG_COUNT, ...), anywhere in the line.
 GIT_ENV = re.compile(r"(?:^|[\s;&|(`'\"])(?:(?:export|declare|typeset|readonly|local)\s|GIT_\w*=)")
@@ -573,6 +595,11 @@ def is_build(program: str, args: list[str]) -> bool:
     return False
 
 
+def in_auto_dir(path: str, home: str) -> bool:
+    auto = os.path.realpath(resolve(AUTO_DIR, home, home))
+    return os.path.realpath(path).startswith(auto + os.sep)
+
+
 def gh_writes(args: list[str]) -> bool:
     rest = positional(args, GH_OPTIONS_WITH_ARG)
     if not rest or any(a in ('--help', '-h', '--version') for a in args):
@@ -906,6 +933,58 @@ def guarded(check: Callable, failed: object, *args, **kwargs) -> object:
         return failed
 
 
+def origin_of(clone: str, deadline: float) -> tuple[str, str] | None:
+    """(owner, repo) on github.com when origin's fetch and push URLs all name it, else None."""
+    names = set()
+    for which in (('--push',), ()):
+        url = git_out(clone, 'remote', 'get-url', *which, '--all', 'origin', deadline=deadline)
+        m = re.fullmatch(
+            r'(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)([\w-]+)/([\w.-]+?)(?:\.git)?\n', url or
+            '')
+        if not m:
+            return None
+        names.add(m.groups())
+    return names.pop() if len(names) == 1 else None
+
+
+def draft_pr(raw: list[str], args: list[str], cwd: str, home: str, mounts: list[tuple[str, str]]) -> bool:
+    """Whether this `gh pr create` is a session the patrol started opening a draft for its own branch.
+
+    Needs --draft, --repo naming the origin of the clone it runs in (an owner in PR_OWNERS), and
+    --head naming a branch patrol_push let this session push from there. Anything not known denies.
+    """
+    if night_locked() or not waiting_for_user(SESSION_ID) or without_redirects(raw)[:1] != ['gh']:
+        return False
+    if GIT_ENV.search(COMMAND_TEXT) or GH_ENV.search(COMMAND_TEXT):
+        return False
+    words = without_redirects(args)
+    if words[:2] != ['pr', 'create']:
+        return False
+    given, draft, i = {}, False, 2
+    while i < len(words):
+        option, equals, value = words[i].partition('=')
+        i += 1
+        if option in ('-d', '--draft') and not equals:
+            draft = True
+            continue
+        name = PR_OPTIONS.get(option)
+        if not name or name in given or (equals and not option.startswith('--')):
+            return False
+        if not equals:
+            if i >= len(words):
+                return False
+            value, i = words[i], i + 1
+        given[name] = value
+    if not draft or not given.get('repo') or not given.get('head'):
+        return False
+    clone = clone_top(cwd, home, mounts)
+    origin = origin_of(clone, budget()) if clone else None
+    if not origin or origin[0].lower() not in PR_OWNERS or given['repo'].lower() != '/'.join(origin).lower():
+        return False
+    entry = session_branches(SESSION_ID, clone).get(given['head'])
+    return isinstance(entry, dict) and bool(entry.get('created')) and bool(entry.get('pushed'))
+
+
 def patrol_push(raw: list[str],
                 args: list[str],
                 cwd: str,
@@ -946,17 +1025,7 @@ def patrol_push(raw: list[str],
     if not clone:
         return False
     deadline = budget()
-    # The fetch URL too: ls-remote below asks that one.
-    names = set()
-    for which in (('--push',), ()):
-        url = git_out(clone, 'remote', 'get-url', *which, '--all', 'origin', deadline=deadline)
-        m = re.fullmatch(
-            r'(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)([\w-]+)/([\w.-]+?)(?:\.git)?\n', url or
-            '')
-        if not m:
-            return False
-        names.add(m.groups())
-    if len(names) != 1:
+    if not origin_of(clone, deadline):
         return False
     if git_out(clone, 'config', '--get-regexp', PUSH_CONFIG, deadline=deadline) != '':
         return False
@@ -1338,10 +1407,14 @@ def inspect(text: str,
                 yield 'ビルドは %s では実行しない: %s' % (remote, ' '.join(words)[:120])
                 continue
             options = BUILD_DIR_OPTIONS.get(program, ())
+            auto_only = night and not night_locked() and waiting_for_user(SESSION_ID)
             for directory in [walk.cwd] + [resolve(v, walk.cwd, home) for v in option_values(args, options)]:
                 why = robot_side(directory, home, mounts)
                 if why:
                     yield 'ビルドは実機側では実行しない。%s: %s' % (why, directory)
+                    break
+                if auto_only and not in_auto_dir(directory, home):
+                    yield 'ユーザーの返事を待つ裏のセッションでは、%s の下でだけビルドする: %s' % (AUTO_DIR, directory)
                     break
             continue
         elif program == 'git':
@@ -1379,8 +1452,12 @@ def inspect(text: str,
                 yield ('離席モードでは claude を入れ子で起動しない'
                        '（子のセッションは離席モードにならない）: %s' % ' '.join(words)[:120])
         elif program == 'gh':
-            if night and gh_writes(args):
-                yield ('離席モードでは書き込む gh コマンドを実行しない。'
+            if night and gh_writes(args) and (remote or
+                                              not guarded(draft_pr, False, raw, args, walk.cwd, home, mounts)):
+                yield ('離席モードでは書き込む gh コマンドを実行しない'
+                       '（パトロールが起動した裏のセッションだけは、自分で push したブランチの clone の中から '
+                       '`gh pr create --draft --repo <origin の owner/repo> --head <ブランチ> --base … --title … '
+                       '--body-file …` でドラフト PR を作れる。ほかのオプションは付けない）。'
                        '報告の「ユーザーが決めること」に書く: gh %s' % ' '.join(args[:3]))
 
         if not remote and night_locked():
