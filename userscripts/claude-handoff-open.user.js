@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
 // @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      21
+// @version      22
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
@@ -124,16 +124,20 @@
     document.head.appendChild(el);
   };
 
-  // [POST path, what pressing does]. The daemon answers on this PC only, so a session opens in VS Code.
-  const action = (s) => {
+  // [POST path, what pressing does] of the label. The daemon answers on this PC only, so a session opens in VS Code.
+  const opens = (s) => {
     const id = s.url?.match(/session_[A-Za-z0-9]+/)?.[0];
+    const target = encodeURIComponent(s.target);
     if (id) return [`/open?id=${id}`, 'VS Code で開く'];
-    if (s.start) return [`/start?github=${encodeURIComponent(s.target)}`, s.known ? '前のセッションを VS Code で開く' : 'Claude Code で開く'];
+    if (s.start) return [`/start?github=${target}`, s.known ? '前のセッションを VS Code で開く' : 'Claude Code で開く'];
     // s.known: a session that handled it before can be opened again.
-    if (s.known && !s.request) return [`/open?github=${encodeURIComponent(s.target)}`, '前のセッションを VS Code で開く'];
-    if (s.request) return [`/draft?github=${encodeURIComponent(s.target)}`, s.known ? '前のセッションで続ける' : 'Claude Code で下書き'];
+    if (s.known) return [`/open?github=${target}`, '前のセッションを VS Code で開く'];
     return [null, null];
   };
+  // The same of the run button.
+  const runs = (s) => s.request
+    ? [`/draft?github=${encodeURIComponent(s.target)}`, s.known ? '前のセッションで続ける' : 'Claude Code で下書き']
+    : [null, null];
 
   let card;
   const float = (el) => {
@@ -152,7 +156,7 @@
     float(el);
   };
 
-  const showCard = (el, s, withAction) => {
+  const showCard = (el, s) => {
     card?.remove();
     const [text, tone] = LABELS[s.state] || [s.state, 'neutral'];
     card = document.createElement('div');
@@ -167,7 +171,7 @@
       ['セッション', s.session],
       ['パトロール', s.patrol],
       ['再開', s.resume],
-      ['押すと', withAction && action(s)[1]],
+      ['押すと', opens(s)[1]],
     ].filter(([, v]) => v);
     for (const [k, v] of rows) {
       const dt = document.createElement('dt');
@@ -202,16 +206,16 @@
   // A label, plus a run button when Claude can be asked to draft it.
   const badge = (s) => {
     const [text, tone] = LABELS[s.state] || [s.state, 'neutral'];
-    const [path, does] = action(s);
-    const run = s.request && path;
+    const [path] = opens(s);
+    const [run, does] = runs(s);
     const group = document.createElement('span');
     group.className = 'chb-group claude-handoff-btn';
-    const el = document.createElement(path && !run ? 'a' : 'span');
+    const el = document.createElement(path ? 'a' : 'span');
     el.className = `chb chb-${tone}`;
     el.textContent = text;
-    el.addEventListener('mouseenter', () => showCard(el, s, !run));
+    el.addEventListener('mouseenter', () => showCard(el, s));
     el.addEventListener('mouseleave', () => card?.remove());
-    if (path && !run) go(el, path);
+    if (path) go(el, path);
     group.appendChild(el);
     if (run) {
       const b = document.createElement('a');
@@ -220,7 +224,7 @@
       b.innerHTML = `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="${PLAY}"></path></svg>`;
       b.addEventListener('mouseenter', () => showTip(b, does));
       b.addEventListener('mouseleave', () => card?.remove());
-      go(b, path);
+      go(b, run);
       group.appendChild(b);
     }
     return group;

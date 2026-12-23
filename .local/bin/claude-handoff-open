@@ -34,7 +34,6 @@ import urllib.parse
 
 PORT = int(os.environ.get('CLAUDE_HANDOFF_PORT', '47613'))
 STATE = pathlib.Path.home() / '.claude' / 'handoff' / 'sessions'
-MOVED = pathlib.Path.home() / '.claude' / 'handoff' / 'moved'
 TMUX = ['tmux', '-L', 'handoff']
 ID = re.compile(r'session_[A-Za-z0-9]+')
 BIN = pathlib.Path(__file__).resolve().parent
@@ -50,6 +49,7 @@ WORKING_MAX = 3 * 3600
 REQUESTED = HOME / '.claude' / 'handoff' / 'requested'
 GITHUB_TTL = 60
 DIALOG_TIMEOUT = 8
+OPEN_TIMEOUT = 8
 TEAMS_TTL = 3600
 TEAMS_RETRY = 300
 PATROL_TTL = 60
@@ -132,8 +132,7 @@ def load_json(path: pathlib.Path, default: object) -> object:
 
 def live_session(rec: dict) -> dict | None:
     """~/.claude/sessions/<pid>.json of the session, or None when it has ended."""
-    live = load_json(HOME / '.claude' / 'sessions' / f"{rec.get('pid')}.json", None)
-    return live if isinstance(live, dict) else None
+    return notify_mod.session_info(rec.get('pid'))
 
 
 def session_status(rec: dict) -> str | None:
@@ -582,7 +581,8 @@ def open_session(find: Callable[[], dict | None], drafted: bool = False) -> tupl
     if not rec:
         return 404, 'このセッションは見つかりません。'
     # The lock claude-handoff-notify starts a session under, so the tmux name still means this one.
-    with open_lock, notify_mod.target_lock(rec.get('key') or rec.get('github') or rec['tmux']):
+    key = notify_mod.rec_key(rec)
+    with open_lock, notify_mod.target_lock(key):
         rec = find()
         if not rec:
             return 404, 'このセッションは見つかりません。'
@@ -592,18 +592,28 @@ def open_session(find: Callable[[], dict | None], drafted: bool = False) -> tupl
             refused = leave_tmux(rec)
             if refused:
                 return refused
+            # The record goes once VS Code has the session; from then on this one tells of it.
+            notify_mod.remember(key, rec)
         elif drafted and not notify_mod.live_session(rec['session']):
             mark_moved(rec, 'draft')
-        open_in_vscode(rec['cwd'], session=rec['session'])
+        try:
+            open_in_vscode(rec['cwd'], session=rec['session'])
+        except (OSError, subprocess.SubprocessError) as e:
+            (notify_mod.MOVED / rec['session']).unlink(missing_ok=True)
+            return 500, f'VS Code を開けませんでした: {e}'
         if rec.get('tmux'):
             (STATE / f"{rec['url'].rsplit('/', 1)[-1]}.json").unlink(missing_ok=True)
+        # Until its process shows, claude-handoff-notify would take the session for closed.
+        deadline = time.time() + OPEN_TIMEOUT
+        while time.time() < deadline and not notify_mod.live_session(rec['session']):
+            time.sleep(0.2)
         return 200, f"VS Code で開きました: {rec.get('name')}"
 
 
 def mark_moved(rec: dict, why: str) -> pathlib.Path:
-    MOVED.mkdir(parents=True, exist_ok=True)
-    (MOVED / rec['session']).write_text(why)
-    return MOVED / rec['session']
+    notify_mod.MOVED.mkdir(parents=True, exist_ok=True)
+    (notify_mod.MOVED / rec['session']).write_text(why)
+    return notify_mod.MOVED / rec['session']
 
 
 def leave_tmux(rec: dict) -> tuple[int, str] | None:
@@ -619,7 +629,7 @@ def leave_tmux(rec: dict) -> tuple[int, str] | None:
     if notify_mod.last_dialog(notify_mod.transcript(rec['session'], pathlib.Path(rec['cwd'])))[1]:
         mark_moved(rec, 'question')
     if not stop_tmux(rec):
-        (MOVED / rec['session']).unlink(missing_ok=True)
+        (notify_mod.MOVED / rec['session']).unlink(missing_ok=True)
         return 500, 'tmux のセッションを止められませんでした。'
     return None
 
