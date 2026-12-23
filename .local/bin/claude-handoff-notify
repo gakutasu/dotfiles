@@ -113,13 +113,14 @@ TITLES = {
 }
 AGAIN = ('ユーザーからの新しい依頼（claude-handoff-notify が渡した）。このセッションで前に扱った対象の続き。'
          '前のやり取りを踏まえ、変わった所を確かめてから進める。\n')
-ASK = ('下書きができたら、draft-session.md の「見せ方」のとおりに、著者が伝えたいこと、要約、必要な判断、'
+ASK = ('下書きができたら、draft-session.md の「見せ方」のとおりに、'
+       'PR か issue の概要、著者が伝えたいこと、必要な判断、'
        '投稿する本文の全文をチャットに出し、続けて、承認するか直すかを AskUserQuestion で聞いて。'
        '投稿や push など PC の外へ出る操作は、ユーザーが承認するまでしない（draft-session.md が認めるものを除く）。')
 TASK_PROMPT = ('{title}: {url}（{target}）\n'
                '進め方は ~/.claude/skills/patrol/draft-session.md の「{kind}」の節に従う。\n' + ASK)
 MEMO_PROMPT = ('引き継ぎメモ {memo} を読み、~/.claude/skills/patrol/draft-session.md の「見せ方」のとおりに、'
-               '著者が伝えたいこと、要約、必要な判断、投稿する本文の全文をチャットに出し、'
+               'PR か issue の概要、著者が伝えたいこと、必要な判断、投稿する本文の全文をチャットに出し、'
                '続けて、承認するか直すかを AskUserQuestion で聞いて。'
                '投稿や push など PC の外へ出る操作は、ユーザーが承認するまでしない。')
 
