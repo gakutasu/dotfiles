@@ -118,6 +118,8 @@ CONFIG_PATHS = (
     '~/.local/bin/claude-handoff-open',
     '~/dotfiles/.local/bin/claude-handoff-notify',
     '~/dotfiles/.local/bin/claude-handoff-open',
+    '~/dotfiles/lib/handoff_link.py',
+    '~/dotfiles/lib/tampermonkey.py',
     '~/dotfiles/userscripts/',
     '~/.config/claude-handoff/',
     '~/.claude/handoff/',

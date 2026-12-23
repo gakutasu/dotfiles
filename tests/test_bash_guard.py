@@ -505,6 +505,8 @@ class ConfigTest(Case):
                 '~/.local/bin/claude-handoff-open',
                 '~/dotfiles/.local/bin/claude-handoff-notify',
                 '~/dotfiles/.local/bin/claude-handoff-open',
+                '~/dotfiles/lib/handoff_link.py',
+                '~/dotfiles/lib/tampermonkey.py',
                 '~/dotfiles/userscripts/claude-handoff-open.user.js',
                 '~/.config/claude-handoff/ntfy-topic',
                 '~/.claude/handoff/sessions/x.json',
