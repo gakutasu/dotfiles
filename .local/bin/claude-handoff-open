@@ -65,7 +65,12 @@ GITHUB_FIELDS = """__typename
   commits(last: 1) { nodes { commit { committedDate } } } participants(first: 50) { nodes { login } } }
 ... on Issue {
   state author { login } comments(last: 1) { nodes { author { login } createdAt } }
-  assignees(first: 10) { nodes { login } } participants(first: 50) { nodes { login } } }"""
+  assignees(first: 10) { nodes { login } } participants(first: 50) { nodes { login } }
+  closedByPullRequestsReferences(first: 5, includeClosedPrs: false) { nodes { number } }
+  timelineItems(itemTypes: [ASSIGNED_EVENT], last: 10) { nodes {
+    ... on AssignedEvent { createdAt assignee { ... on User { login } } } } } }"""
+# The patrol takes only issues assigned from here on (patrol 2.4); an older one is started by hand.
+AUTO_SINCE = '2026-12-22T15:00:00Z'
 github_cache: dict = {}
 github_lock = threading.Lock()
 open_lock = threading.Lock()
@@ -211,7 +216,7 @@ def task_args(target: str, info: dict) -> list[str]:
     """
     kind = info.get('kind') or 'pr'
     if kind == 'issue':
-        if not info.get('assigned') or (info.get('mine') and info.get('state') == 'todo'):
+        if not info.get('assigned') or (info.get('mine') and not info.get('own')):
             return ['--task', target, '--kind', 'reply']
         return ['--task', target, '--kind', 'fix' if notify_mod.allowed(target) else 'triage']
     return ['--task', target, '--kind', kind] + (['--mine'] if info.get('mine') else [])
@@ -270,6 +275,9 @@ def github_state(item: dict, me: str, teams: frozenset = frozenset()) -> dict:
         base['pending_reviews'] = [str(n.get('fullDatabaseId')) for n in pending if by_me(n)]
     else:
         base['assigned'] = me in {n['login'] for n in item['assignees']['nodes']}
+        at = [n['createdAt'] for n in (item.get('timelineItems') or {}).get('nodes') or []
+              if ((n or {}).get('assignee') or {}).get('login') == me]  # yapf: disable
+        base['auto'] = bool(at) and at[-1] >= AUTO_SINCE
     if item['state'] != 'OPEN':
         return {**base, 'state': 'done', 'reason': 'マージ済み' if item['state'] == 'MERGED' else 'クローズ'}
     events = []
@@ -294,6 +302,12 @@ def github_state(item: dict, me: str, teams: frozenset = frozenset()) -> dict:
     assigned = base.get('assigned', False)
     last = max(events)[1] if events else author
     if last == me:
+        prs = [n['number'] for n in (item.get('closedByPullRequestsReferences') or {}).get('nodes') or []]
+        if prs:
+            return {**base, 'state': 'waiting', 'reason': f'PR #{prs[-1]} が open'}
+        # Filed by me for myself, with nobody else in it: there is no one to wait for.
+        if base['mine'] and assigned:
+            return {**base, 'own': True, 'state': 'todo', 'reason': '自分で起票して自分に assign'}
         return {**base, 'state': 'waiting', 'reason': '最後に動いたのは自分'}
     if base['mine'] or assigned or me in {n['login'] for n in item['participants']['nodes']}:
         return {**base, 'state': 'todo', 'reason': f'{last} が最後に動いた'}
@@ -496,7 +510,7 @@ def status(wanted: list[str] = ()) -> dict:
         if not review_posted(from_github.get(target.lower()), rec):
             put(target, 'draft', draft='保留中のレビュー（GitHub）', start=True)
     for entry in from_github.values():
-        for key in ('reviewed', 'pending_reviews', 'assigned'):
+        for key in ('reviewed', 'pending_reviews', 'assigned', 'auto'):
             entry.pop(key, None)
     for f in REQUESTED.glob('*.json') if REQUESTED.exists() else []:
         req = load_json(f, {})
@@ -534,12 +548,14 @@ def status(wanted: list[str] = ()) -> dict:
             targets[target] = entry
     for target, entry in from_github.items():
         final = entry.pop('final', False)
+        own = entry.pop('own', False)
         # Waiting for the patrol is only for a review requested from me.
         if final and targets.get(target, {}).get('state') == 'queued':
             del targets[target]
         if target in targets:
             continue
-        if entry['state'] == 'todo' and target in skipped:
+        # What the patrol passed over is still mine to do when I assigned it to myself.
+        if entry['state'] == 'todo' and target in skipped and not own:
             entry = {**entry, **skipped[target]}
         put(target, **entry)
     for target, entry in skipped.items():
@@ -549,13 +565,17 @@ def status(wanted: list[str] = ()) -> dict:
         if entry['state'] not in ('todo', 'queued'):
             continue
         # A fix makes its own clone, a ROS repository's too.
-        fix = task_args(target, github_cache.get(target.lower(), (0, None))[1] or {})[-1] == 'fix'
+        info = github_cache.get(target.lower(), (0, None))[1] or {}
+        fix = task_args(target, info)[-1] == 'fix'
         why = None if fix else clone_state(target, marked=target in marked)
         if why:
             text = notify_mod.NEEDS_CLONE_TEXT if why == 'needs-clone' else notify_mod.NOT_ALLOWED_TEXT
             entry.update(state='needs_clone', reason=text)
         else:
-            entry.update(state='todo', request=True, **(blocked or {'patrol': '動ける（見回りで始める）'}))
+            patrol = blocked or {'patrol': '動ける（見回りで始める）'}
+            if fix and not info.get('auto'):
+                patrol = {'patrol': '始めない（12/23 より前の assign。▶ で頼める）'}
+            entry.update(state='todo', request=True, **patrol)
     for target, entry in targets.items():
         if target in known and 'session' not in entry:
             entry.update(session=known[target].get('name'), known=True)

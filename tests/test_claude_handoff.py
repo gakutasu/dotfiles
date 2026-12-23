@@ -218,8 +218,8 @@ class TaskArgs(unittest.TestCase):
         self.assertEqual(self.args(issue(assignees=['me'])), ['--task', 'o/r#1', '--kind', 'triage'])
         with mock.patch.object(daemon.notify_mod, 'ALLOWED_OWNERS', ('o',)):
             self.assertEqual(self.args(issue(assignees=['me'])), ['--task', 'o/r#1', '--kind', 'fix'])
-            mine = daemon.github_state(issue(author='me', assignees=['me'], last='me'), 'me')
-            self.assertEqual(daemon.task_args('o/r#1', mine), ['--task', 'o/r#1', '--kind', 'fix'])
+            self.assertEqual(self.args(issue(author='me', assignees=['me'], last='me')),
+                             ['--task', 'o/r#1', '--kind', 'fix'])
 
     def test_pull_requests_keep_the_old_kind(self) -> None:
         self.assertEqual(daemon.task_args('o/r#1', {
@@ -229,6 +229,26 @@ class TaskArgs(unittest.TestCase):
         self.assertEqual(daemon.task_args('o/r#1', {}), ['--task', 'o/r#1', '--kind', 'pr'])
         self.assertEqual(notify.task_kind('reply', False, 'o/r#1', {}), 'reply')
         self.assertEqual(notify.task_url('o/r#1', 'reply', 'reply'), 'https://github.com/o/r/issues/1')
+
+
+class OwnIssue(unittest.TestCase):
+
+    def state(self, **extra: object) -> dict:
+        return daemon.github_state({**issue(author='me', assignees=['me'], last='me'), **extra}, 'me')
+
+    def test_waits_only_for_an_open_pull_request(self) -> None:
+        self.assertEqual(self.state()['state'], 'todo')
+        linked = self.state(closedByPullRequestsReferences={'nodes': [{'number': 7}]})
+        self.assertEqual((linked['state'], linked['reason']), ('waiting', 'PR #7 が open'))
+        # Someone else's issue I answered last, and my own that is not assigned to me.
+        for item in (issue(assignees=['me'], last='me'), issue(author='me', last='me')):
+            self.assertEqual(daemon.github_state(item, 'me')['state'], 'waiting')
+
+    def test_patrol_takes_new_assignments_only(self) -> None:
+        for at, who, auto in (('2026-12-23T03:23:26Z', 'me', True), ('2026-12-22T14:59:59Z', 'me', False),
+                              ('2026-12-23T03:23:26Z', 'bob', False)):
+            nodes = [{'createdAt': at, 'assignee': {'login': who}}]
+            self.assertIs(self.state(timelineItems={'nodes': nodes})['auto'], auto, (at, who))
 
 
 class Status(TempHome):

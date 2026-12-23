@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
-// @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      23
+// @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications, the assigned issues and PR/issue pages. Needs claude-handoff-open on this PC.
+// @version      24
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
@@ -239,6 +239,12 @@
     return { row, link, target: link && ref(link.href) };
   }).filter((r) => r.target);
 
+  // Rows of github.com/issues/assigned.
+  const issueRows = () => !location.pathname.startsWith('/issues/assigned') ? []
+    : [...document.querySelectorAll('a[data-testid="issue-listitem-title-link"], a[data-testid="issue-pr-title-link"]')]
+      .map((link) => ({ row: link.closest('li, [role="listitem"], [role="row"]'), link, target: ref(link.href) }))
+      .filter((r) => r.row && r.target);
+
   const reasonOf = (row) => [...row.querySelectorAll('span, div, p')].reverse()
     .find((el) => !el.closest('.claude-handoff-btn') && REASON.test(el.textContent.trim()));
 
@@ -279,6 +285,22 @@
         (repoLine(row) || link.parentElement).appendChild(b);
       }
     }
+    for (const { row, link, target } of issueRows()) {
+      const s = status.targets[target];
+      const key = s ? JSON.stringify(s) : '';
+      const old = row.querySelector('.claude-handoff-btn');
+      if (old && old.dataset.key === key) continue;
+      (old?.closest('.chb-slot') || old)?.remove();
+      if (!s) continue;
+      const b = badge(s);
+      b.dataset.key = key;
+      const slot = document.createElement('span');
+      slot.className = 'chb-slot';
+      slot.appendChild(b);
+      const meta = row.querySelector('[class*="metadataContainer"]');
+      if (meta) meta.prepend(slot);
+      else (link.closest('h3, h4') || link).insertAdjacentElement('afterend', b);
+    }
     // PR or issue page title.
     const s = status.targets[ref(location.href)];
     const title = document.querySelector('.gh-header-title, [data-component="TitleArea"] h1, bdi.markdown-title');
@@ -294,7 +316,7 @@
 
   let last = '';
   const load = () => {
-    const wanted = new Set(rows().map((r) => r.target));
+    const wanted = new Set([...rows(), ...issueRows()].map((r) => r.target));
     const page = ref(location.href);
     if (page) wanted.add(page);
     get(`/status?targets=${encodeURIComponent([...wanted].join(','))}`, (res) => {
