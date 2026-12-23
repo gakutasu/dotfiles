@@ -15,78 +15,77 @@ import subprocess
 import sys
 import time
 
-WORKERS = os.path.expanduser("~/.claude/away/workers")
-PROJECTS = os.path.expanduser("~/.claude/projects")
+WORKERS = os.path.expanduser('~/.claude/away/workers')
+PROJECTS = os.path.expanduser('~/.claude/projects')
 
 
-def transcript(name):
+def transcript(name: str) -> str | None:
     tag = f'"worker-{name}"'
     newest = None
-    for path in sorted(glob.glob(os.path.join(PROJECTS, "*", "*.jsonl")), key=os.path.getmtime, reverse=True)[:60]:
+    for path in sorted(glob.glob(os.path.join(PROJECTS, '*', '*.jsonl')), key=os.path.getmtime, reverse=True)[:60]:
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
+            with open(path, encoding='utf-8', errors='replace') as f:
                 head = f.read(200_000)
         except OSError:
             continue
-        if tag in head or f"worker-{name}" in head[:20_000]:
+        if tag in head or f'worker-{name}' in head[:20_000]:
             newest = path
             break
     return newest
 
 
-def summarize(path, keep=8):
-    calls, said, first = [], "", None
-    with open(path, encoding="utf-8", errors="replace") as f:
+def summarize(path: str, keep: int = 8) -> tuple[list[str], str, str | None]:
+    calls, said, first = [], '', None
+    with open(path, encoding='utf-8', errors='replace') as f:
         for line in f:
             try:
                 rec = json.loads(line)
             except ValueError:
                 continue
-            first = first or rec.get("timestamp")
-            msg = rec.get("message") or {}
-            if rec.get("type") != "assistant" or not isinstance(msg.get("content"), list):
+            first = first or rec.get('timestamp')
+            msg = rec.get('message') or {}
+            if rec.get('type') != 'assistant' or not isinstance(msg.get('content'), list):
                 continue
-            for c in msg["content"]:
-                if c.get("type") == "tool_use":
-                    inp = c.get("input") or {}
-                    hint = inp.get("description") or inp.get("command") or inp.get("id") or ""
-                    if not hint and "code" in inp:
-                        hint = inp["code"].strip().splitlines()[0] if inp["code"].strip() else ""
+            for c in msg['content']:
+                if c.get('type') == 'tool_use':
+                    inp = c.get('input') or {}
+                    hint = inp.get('description') or inp.get('command') or inp.get('id') or ''
+                    if not hint and 'code' in inp:
+                        hint = inp['code'].strip().splitlines()[0] if inp['code'].strip() else ''
                     calls.append(f"{c.get('name', '?').replace('mcp__solidcraft__', 'sc:')} {str(hint)[:90]}")
-                elif c.get("type") == "text" and c.get("text", "").strip():
-                    said = " ".join(c["text"].split())
+                elif c.get('type') == 'text' and c.get('text', '').strip():
+                    said = ' '.join(c['text'].split())
     return calls, said, first
 
 
-def unit_active(name):
-    r = subprocess.run(["systemctl", "--user", "is-active", f"claude-worker-{name}"],
-                       capture_output=True, text=True)
+def unit_active(name: str) -> str:
+    r = subprocess.run(['systemctl', '--user', 'is-active', f'claude-worker-{name}'], capture_output=True, text=True)
     return r.stdout.strip()
 
 
-def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("-")]
-    verbose = "-v" in sys.argv
-    names = args or sorted(os.path.basename(p)[:-7] for p in glob.glob(os.path.join(WORKERS, "*.prompt")))
+def main() -> None:
+    args = [a for a in sys.argv[1:] if not a.startswith('-')]
+    verbose = '-v' in sys.argv
+    names = args or sorted(os.path.basename(p)[:-7] for p in glob.glob(os.path.join(WORKERS, '*.prompt')))
     for name in names:
-        done = os.path.join(WORKERS, f"{name}.done")
+        done = os.path.join(WORKERS, f'{name}.done')
         state = unit_active(name)
         if os.path.exists(done):
-            state = f"finished (exit {open(done).read().strip()})"
-        started = os.path.getmtime(os.path.join(WORKERS, f"{name}.prompt"))
+            state = f'finished (exit {open(done).read().strip()})'
+        started = os.path.getmtime(os.path.join(WORKERS, f'{name}.prompt'))
         end = os.path.getmtime(done) if os.path.exists(done) else time.time()
-        print(f"== {name}: {state}, {int((end - started) // 60)} min")
+        print(f'== {name}: {state}, {int((end - started) // 60)} min')
         path = transcript(name)
         if not path:
-            print("   no transcript yet")
+            print('   no transcript yet')
             continue
         calls, said, _ = summarize(path)
-        print(f"   tool calls: {len(calls)}   transcript: {path}")
+        print(f'   tool calls: {len(calls)}   transcript: {path}')
         for c in (calls[-8:] if verbose else calls[-1:]):
-            print(f"   > {c}")
+            print(f'   > {c}')
         if said:
-            print(f"   said: {said[:300]}")
+            print(f'   said: {said[:300]}')
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

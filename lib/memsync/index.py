@@ -1,8 +1,8 @@
 import re
 
 # The title may itself contain parentheses, so the target is the "(...)" right after "]".
-_ITEM = re.compile(r"- \[.*?\]\(([^)]*)\)")
-_HEADING = "## "
+_ITEM = re.compile(r'- \[.*?\]\(([^)]*)\)')
+_HEADING = '## '
 
 
 def _blank(line: str) -> bool:
@@ -14,13 +14,13 @@ def _local_target(line: str) -> str | None:
     if not m:
         return None
     target = m.group(1)
-    if "/" in target or ":" in target:
+    if '/' in target or ':' in target:
         return None
     return target
 
 
 def _lines_to_drop(lines: list[str], existing: set[str], base: str | None) -> set[int]:
-    base_lines = {b.rstrip() for b in base.split("\n")} if base is not None else set()
+    base_lines = {b.rstrip() for b in base.split('\n')} if base is not None else set()
     drop: set[int] = set()
     by_target: dict[str, list[int]] = {}
     in_section = False
@@ -67,7 +67,7 @@ def _join_parts(parts: list[list[str]]) -> list[str]:
 
 
 def tidy_index(text: str, existing: set[str], base: str | None = None) -> str:
-    lines = text.split("\n")
+    lines = text.split('\n')
     drop = _lines_to_drop(lines, existing, base)
 
     preamble: list[str] = []
@@ -97,9 +97,9 @@ def tidy_index(text: str, existing: set[str], base: str | None = None) -> str:
         result.append(line)
     while result and _blank(result[-1]):
         result.pop()
-    return "\n".join(result) + "\n" if result else ""
+    return '\n'.join(result) + '\n' if result else ''
 
 
 def index_size(text: str) -> tuple[int, int]:
-    lines = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
-    return len(text.encode("utf-8")), lines
+    lines = text.count('\n') + (1 if text and not text.endswith('\n') else 0)
+    return len(text.encode('utf-8')), lines

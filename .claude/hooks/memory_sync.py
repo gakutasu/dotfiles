@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Hooks that share memory and handoff notes across machines and harnesses
-through the git repository ~/ai-memory (see lib/memsync and the README).
+"""Hooks that share memory and handoff notes across machines and harnesses.
+
+They go through the git repository ~/ai-memory (see lib/memsync and the README).
 Claude Code runs them from settings.json; lib/codex_sync.py mirrors them to
 Codex with --harness=codex.
 
@@ -13,16 +14,16 @@ is 0, except for rewake, which exits 2 to wake the model.
 """
 
 import os
+from pathlib import Path
 import sys
 import traceback
-from pathlib import Path
 
-LIB = Path(__file__).resolve().parents[2] / "lib"
+LIB = Path(__file__).resolve().parents[2] / 'lib'
 
 
-def main():
+def main() -> int:
     # Keep the bytecode out of the dotfiles repository.
-    sys.pycache_prefix = os.path.expanduser("~/.cache/ai-memsync")
+    sys.pycache_prefix = os.path.expanduser('~/.cache/ai-memsync')
     sys.path.insert(0, str(LIB))
     try:
         from memsync import hooks
@@ -33,11 +34,11 @@ def main():
             from memsync import state
             from memsync.config import Ctx
 
-            state.log(Ctx.from_env(), "hook failed: " + traceback.format_exc())
+            state.log(Ctx.from_env(), 'hook failed: ' + traceback.format_exc())
         except Exception:  # noqa: BLE001
             pass
         return 0
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     sys.exit(main())
