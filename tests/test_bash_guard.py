@@ -555,10 +555,17 @@ class McpTest(unittest.TestCase):
             "mcp__solidcraft__run_script",
             "mcp__x__describe_type",
             "mcp__x__fetch",
+            "mcp__claude_ai_Slack__slack_read_thread",
+            "mcp__claude_ai_Slack__slack_search_public_and_private",
+            "mcp__claude_ai_Google_Drive__read_file_content",
+            "mcp__claude_ai_Google_Drive__search_files",
         ):
             self.assertIsNone(guard.night_mcp(tool), tool)
         for tool in (
             "mcp__claude_ai_Slack__slack_send_message",
+            "mcp__claude_ai_Slack__slack_send_message_draft",
+            "mcp__claude_ai_Slack__slack_schedule_message",
+            "mcp__claude_ai_Slack__slack_add_reaction",
             "mcp__claude_ai_Gmail__send_message",
             "mcp__claude_ai_Gmail__create_draft",
             "mcp__claude_ai_Google_Drive__share_file",
@@ -952,16 +959,16 @@ class PatrolReviewTest(Unlocked):
             self.assertIsNone(guard.decide(cmd, home, home, mounts), cmd)
 
 
+GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@x", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@x")
+
+
 class PatrolPushTest(unittest.TestCase):
-    """The patrol session pushes its own branches from its own clones, and nothing else."""
+    """A session the patrol started pushes only branches it made in that clone, and leaves the clone alone otherwise."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = str(Path(self.tmp.name).resolve())
-        self.clone = os.path.join(self.home, ".claude/patrol/repos/sbgisen/pochi")
-        os.makedirs(self.clone)
-        self.git("init", "-q")
-        self.git("remote", "add", "origin", "git@github.com:sbgisen/pochi.git")
+        self.clone = self.make_clone("pochi/src/pochi", "git@github.com:sbgisen/pochi.git")
         self.record = os.path.join(self.home, "branches.json")
         self.until = os.path.join(self.home, "until-user")
         os.makedirs(self.until)
@@ -970,7 +977,7 @@ class PatrolPushTest(unittest.TestCase):
         for patcher in (
             mock.patch.object(guard, "remote_branch", lambda clone, branch, deadline=None: self.on_origin.get(branch, False)),
             mock.patch.dict("os.environ", {"BASH_GUARD_NIGHT": ""}),
-            mock.patch.object(guard, "PATROL_BRANCHES", self.record),
+            mock.patch.object(guard, "SESSION_BRANCHES", self.record),
             mock.patch.object(guard, "UNTIL_DIR", self.until),
             mock.patch.object(guard, "SESSION_ID", "bg"),
         ):
@@ -981,21 +988,82 @@ class PatrolPushTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def git(self, *args, cwd=None):
-        subprocess.run(["git", "-C", cwd or self.clone, *args], check=True, capture_output=True)
+        subprocess.run(["git", "-C", cwd or self.clone, *args], check=True, capture_output=True, env=GIT_ENV)
 
-    def decide(self, command, cwd=None):
-        return guard.decide(command, cwd or self.clone, self.home, [("/", "ext4")], night=True)
+    def make_clone(self, rel, origin):
+        """A clone on main, clean, whose origin/HEAD points at origin/main."""
+        clone = os.path.join(self.home, rel)
+        os.makedirs(clone)
+        self.git("init", "-q", "-b", "main", cwd=clone)
+        self.git("remote", "add", "origin", origin, cwd=clone)
+        self.git("commit", "-q", "--allow-empty", "-m", "x", cwd=clone)
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD", cwd=clone)
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main", cwd=clone)
+        return clone
+
+    def decide(self, command, cwd=None, mounts=(("/", "ext4"),)):
+        return guard.decide(command, cwd or self.clone, self.home, list(mounts), night=True)
+
+    def make(self, branch, cwd=None):
+        """Have this session make the branch (the hook records it; the branch itself is not made)."""
+        self.assertIsNone(self.decide("git switch -c %s origin/main" % branch, cwd), branch)
+
+    def recorded(self, session="bg"):
+        return {
+            (os.path.relpath(clone, self.home), branch): sorted(entry)
+            for clone, branches in guard.load_branches(self.record).get(session, {}).items()
+            for branch, entry in branches.items()
+        }
 
     def test_own_new_branch_passes(self):
+        for branch in ("fix/12-readme", "docs/3-typo", "feature/9-ci"):
+            self.make(branch)
         for command in (
             "git push -u origin fix/12-readme",
             "git push -u origin fix/12-readme 2>&1 | tail -5",
             "git push origin docs/3-typo >/tmp/log 2>&1",
-            "git -C ~/.claude/patrol/repos/sbgisen/pochi push -uv origin feature/9-ci",
+            "git -C ~/pochi/src/pochi push -uv origin feature/9-ci",
         ):
             self.assertIsNone(self.decide(command), command)
+        self.assertEqual(self.recorded()[("pochi/src/pochi", "fix/12-readme")], ["created", "pushed"])
+
+    def test_branch_this_session_did_not_make_is_denied(self):
+        # The user's unpublished branch, a branch made by another session, and one made in another clone.
+        self.assertTrue(self.decide("git push -u origin fix/1-users"))
+        with mock.patch.object(guard, "SESSION_ID", "other"):
+            open(os.path.join(self.until, "other"), "w").close()
+            self.make("fix/2-other")
+        self.assertTrue(self.decide("git push -u origin fix/2-other"))
+        work = self.make_clone("work/pochi", "git@github.com:sbgisen/pochi.git")
+        self.make("fix/3-work", work)
+        self.assertTrue(self.decide("git push -u origin fix/3-work"))
+        self.assertIsNone(self.decide("git push -u origin fix/3-work", work))
+        for command in ("git branch fix/4-plain", "git checkout -b fix/5-co", "git switch --create=fix/6-eq", "git switch -cfix/7-short"):
+            self.assertIsNone(self.decide(command), command)
+        for branch in ("fix/4-plain", "fix/5-co", "fix/6-eq", "fix/7-short"):
+            self.assertIsNone(self.decide("git push -u origin " + branch), branch)
+
+    def test_clones_in_a_workspace_or_work_pass(self):
+        nested = self.make_clone("albion/src/sensors/livox_ros_driver2", "https://github.com/sbgisen/livox_ros_driver2.git")
+        work = self.make_clone("work/lidar-colorization", "ssh://git@github.com/sbgisen/lidar-colorization")
+        os.makedirs(os.path.join(work, "docs"))
+        self.make("fix/1-a", nested)
+        self.make("fix/1-a", work)
+        self.assertIsNone(self.decide("git -C ~/work/lidar-colorization switch -c fix/2-b", self.home))
+        self.assertIsNone(self.decide("git push -u origin fix/1-a", nested))
+        self.assertIsNone(self.decide("git push -u origin fix/1-a", os.path.join(work, "docs")))
+        self.assertIsNone(self.decide("git -C ~/work/lidar-colorization push -u origin fix/2-b", self.home))
+        self.assertEqual(
+            sorted(self.recorded()),
+            [
+                ("albion/src/sensors/livox_ros_driver2", "fix/1-a"),
+                ("work/lidar-colorization", "fix/1-a"),
+                ("work/lidar-colorization", "fix/2-b"),
+            ],
+        )
 
     def test_everything_else_is_denied(self):
+        self.make("fix/12")
         for command in (
             "git push",
             "git push -u origin main",
@@ -1029,50 +1097,79 @@ class PatrolPushTest(unittest.TestCase):
             "systemd-run --user --working-directory=/home/u/albion git push -u origin fix/12",
             "command git push -u origin fix/12",
             "./git push -u origin fix/12",
+            # Variables set earlier in the line reach git too.
+            "export GIT_DIR=/x/.git; git push -u origin fix/12",
+            "export GIT_DIR=/x/.git && git push -u origin fix/12",
+            "GIT_CONFIG_COUNT=1; git push -u origin fix/12",
+            "cd . && export X=1 && git push -u origin fix/12",
+            "declare -x GIT_WORK_TREE=/x; git push -u origin fix/12",
         ):
             self.assertTrue(self.decide(command), command)
+        self.assertIsNone(self.decide("git push -u origin fix/12"))
 
-    def test_other_places_are_denied(self):
-        other = os.path.join(self.home, "albion")
-        os.makedirs(other)
-        self.git("init", "-q", cwd=other)
-        self.git("remote", "add", "origin", "git@github.com:sbgisen/albion.git", cwd=other)
-        link = os.path.join(self.home, ".claude/patrol/repos/sbgisen/albion")
-        os.symlink(other, link)
-        self.assertTrue(self.decide("git push -u origin fix/1", other))
-        self.assertTrue(self.decide("git push -u origin fix/1", link))
+    def test_robot_side_and_non_clones_are_denied(self):
+        robot = self.make_clone("albion_robot/ros/src/albion", "git@github.com:sbgisen/albion.git")
+        self.assertTrue(self.decide("git switch -c fix/1", robot))
+        self.assertTrue(self.decide("git push -u origin fix/1", robot))
+        self.assertTrue(self.decide("git -C ~/albion_robot/ros/src/albion push -u origin fix/1", self.home))
+        link = os.path.join(self.home, "albion")
+        os.symlink(os.path.join(self.home, "albion_robot/ros"), link)
+        self.assertTrue(self.decide("git push -u origin fix/1", os.path.join(link, "src/albion")))
+        mounted = self.make_clone("mnt/ws/src/x", "git@github.com:sbgisen/x.git")
+        sshfs = (("/", "ext4"), (os.path.join(self.home, "mnt"), "fuse.sshfs"))
+        self.make("fix/1", mounted)
+        self.assertIsNone(self.decide("git push -u origin fix/1", mounted))
+        self.assertTrue(self.decide("git switch -c fix/2", mounted, mounts=sshfs))
+        self.assertTrue(self.decide("git push -u origin fix/1", mounted, mounts=sshfs))
+        plain = os.path.join(self.home, "plain")
+        os.makedirs(plain)
+        self.assertTrue(self.decide("git switch -c fix/1", plain))
+        self.assertTrue(self.decide("git push -u origin fix/1", plain))
+        self.assertTrue(self.decide("git push -u origin fix/1", os.path.join(self.home, "missing")))
+        self.assertEqual(sorted(self.recorded()), [("mnt/ws/src/x", "fix/1")])
 
-    def test_origin_must_be_the_matching_github_repo(self):
+    def test_origin_must_be_one_github_repo(self):
+        for branch in ("fix/1", "fix/2"):
+            self.make(branch)
         self.git("remote", "set-url", "origin", "/home/u/albion")
         self.assertTrue(self.decide("git push -u origin fix/1"))
-        self.git("remote", "set-url", "origin", "git@github.com:sbgisen/other.git")
+        self.git("remote", "set-url", "origin", "git@gitlab.com:sbgisen/pochi.git")
         self.assertTrue(self.decide("git push -u origin fix/1"))
         self.git("remote", "set-url", "origin", "git@github.com:sbgisen/other.git")
         self.git("remote", "set-url", "--push", "origin", "git@github.com:sbgisen/pochi.git")
         self.assertTrue(self.decide("git push -u origin fix/1"))
+        self.git("config", "--unset", "remote.origin.pushurl")
+        self.assertIsNone(self.decide("git push -u origin fix/1"))
+        self.git("remote", "set-url", "--add", "origin", "git@github.com:sbgisen/pochi.git")
+        self.assertTrue(self.decide("git push -u origin fix/2"))
 
     def test_push_redirecting_config_is_denied(self):
+        self.make("fix/1")
         self.git("config", "remote.origin.push", "refs/heads/fix/1:refs/heads/main")
         self.assertTrue(self.decide("git push -u origin fix/1"))
 
-    def test_existing_remote_branch_needs_an_earlier_push_by_patrol(self):
+    def test_existing_remote_branch_needs_an_earlier_push_by_this_rule(self):
+        self.make("fix/7-theirs")
         self.on_origin["fix/7-theirs"] = True
         self.assertTrue(self.decide("git push origin fix/7-theirs"))
+        self.make("fix/8-mine")
         self.assertIsNone(self.decide("git push -u origin fix/8-mine"))
         self.on_origin["fix/8-mine"] = True
         self.assertIsNone(self.decide("git push origin fix/8-mine"))
 
     def test_branch_is_asked_of_origin_not_the_local_refs(self):
-        self.git("commit", "-q", "--allow-empty", "-m", "x")
         self.git("update-ref", "refs/remotes/origin/fix/7-theirs", "HEAD")
+        self.make("fix/5-mine")
         self.assertIsNone(self.decide("git push origin fix/5-mine"))
+        self.make("fix/6-theirs")
         self.on_origin["fix/6-theirs"] = True
         self.assertTrue(self.decide("git push origin fix/6-theirs"))
 
     def test_unknown_branch_state_is_denied(self):
+        self.make("fix/1")
         self.on_origin["fix/1"] = None
         self.assertTrue(self.decide("git push -u origin fix/1"))
-        self.assertEqual(guard.load_patrol_branches(self.record), {})
+        self.assertEqual(self.recorded(), {("pochi/src/pochi", "fix/1"): ["created"]})
         with mock.patch.object(guard, "git_out", return_value=None):
             self.assertTrue(self.decide("git push -u origin fix/2"))
 
@@ -1087,6 +1184,7 @@ class PatrolPushTest(unittest.TestCase):
         self.assertIsNone(REMOTE_BRANCH(self.clone, "fix/1", deadline=time.monotonic() - 1))
 
     def test_only_a_session_waiting_for_the_user_gets_the_exception(self):
+        self.make("fix/1")
         with mock.patch.object(guard, "SESSION_ID", "other"):
             self.assertTrue(self.decide("git push -u origin fix/1"))
         with mock.patch.dict("os.environ", {"BASH_GUARD_NIGHT": "locked"}), mock.patch.object(guard, "SESSION_ID", "patrol"):
@@ -1095,6 +1193,95 @@ class PatrolPushTest(unittest.TestCase):
             self.assertTrue(self.decide("git push -u origin fix/1"))
         guard.release(os.path.join(self.until, "bg"))
         self.assertTrue(self.decide("git push -u origin fix/1"))
+
+    def test_branch_is_made_only_from_a_clean_clone_on_the_default_branch(self):
+        busy = "clone が作業中なので、直し方の案だけにする"
+        with open(os.path.join(self.clone, "notes.txt"), "w") as f:
+            f.write("wip")
+        for command in ("git switch -c fix/1", "git checkout -b fix/1", "git checkout -B fix/1", "git branch fix/1"):
+            self.assertIn(busy, self.decide(command), command)
+        os.remove(os.path.join(self.clone, "notes.txt"))
+        self.git("switch", "-q", "-c", "feature/users-work")
+        self.assertIn(busy, self.decide("git switch -c fix/1 origin/main"))
+        self.git("switch", "-q", "main")
+        # A branch that is there already may be the user's.
+        self.assertTrue(self.decide("git checkout -B feature/users-work"))
+        self.assertTrue(self.decide("git switch -c feature/users-work"))
+        self.git("symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        self.assertIn("origin/HEAD", self.decide("git switch -c fix/1"))
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        self.git("switch", "-q", "--detach")
+        self.assertTrue(self.decide("git switch -c fix/1"))
+        self.git("switch", "-q", "main")
+        self.assertEqual(self.recorded(), {})
+        # A day session, and a session no longer waiting, are not held to this.
+        with mock.patch.object(guard, "SESSION_ID", "other"):
+            self.assertIsNone(self.decide("git stash"))
+        self.assertIsNone(guard.decide("git stash", self.clone, self.home, [("/", "ext4")]))
+
+    def test_git_failures_deny(self):
+        with mock.patch.object(guard, "PUSH_BUDGET", -1):
+            self.assertTrue(self.decide("git switch -c fix/1"))
+            self.assertTrue(self.decide("git switch main"))
+        with mock.patch.object(guard, "git_out", return_value=None):
+            self.assertTrue(self.decide("git switch -c fix/1"))
+        with mock.patch.object(guard, "note_branch", return_value=False):
+            self.assertTrue(self.decide("git switch -c fix/1"))
+        self.assertEqual(self.recorded(), {})
+        self.make("fix/2")
+        with mock.patch.object(guard, "clone_top", side_effect=RuntimeError("bug")):
+            self.assertTrue(self.decide("git switch -c fix/3"))
+            self.assertTrue(self.decide("git push -u origin fix/2"))
+
+    def test_clone_is_left_as_the_user_had_it(self):
+        for command in (
+            "git stash", "git stash push -m x", "git stash pop", "git reset --hard", "git reset HEAD~1",
+            "git clean -fdx", "git restore .", "git restore --staged a", "git checkout -- a", "git checkout a",
+            "git checkout .", "git switch main", "git switch -", "git switch --detach", "git checkout --orphan x",
+            "git switch -f main", "git switch --discard-changes main", "git branch -D main", "git branch -m fix/1",
+            "git branch -f main HEAD~1", "git branch --delete x", "git -c core.worktree=/x switch -c fix/1",
+            "X=1 git switch -c fix/1", "env git stash",
+        ):  # fmt: skip
+            self.assertTrue(self.decide(command), command)
+        for command in (
+            "git stash list", "git stash show", "git branch", "git branch -a", "git branch --show-current", "git branch -vv",
+            "git status", "export X=1; git branch --show-current",
+        ):  # fmt: skip
+            self.assertIsNone(self.decide(command), command)
+
+    def test_moving_between_own_branches(self):
+        self.make("fix/1-a")
+        self.make("fix/2-b")
+        self.git("switch", "-q", "-c", "fix/1-a")
+        self.git("branch", "fix/2-b")
+        for command in ("git switch fix/2-b", "git checkout fix/2-b", "git switch main", "git checkout -q main"):
+            self.assertIsNone(self.decide(command), command)
+        for command in ("git switch feature/users", "git checkout -- a", "git switch -c fix/3", "git stash"):
+            self.assertTrue(self.decide(command), command)
+        self.git("switch", "-q", "main")
+        # Back from a clean default branch to its own; not from a dirty one, nor to the user's.
+        self.assertIsNone(self.decide("git switch fix/1-a"))
+        self.assertTrue(self.decide("git switch feature/users"))
+        with open(os.path.join(self.clone, "wip"), "w") as f:
+            f.write("x")
+        self.assertTrue(self.decide("git switch fix/1-a"))
+
+    def test_records_are_kept_per_session_and_pruned(self):
+        self.assertTrue(guard.note_branch("s1", "/c", "fix/1", "created", self.record))
+        self.assertTrue(guard.note_branch("s2", "/c", "fix/1", "created", self.record))
+        self.assertEqual(sorted(guard.load_branches(self.record)), ["s1", "s2"])
+        data = guard.load_branches(self.record)
+        data["s1"]["/c"]["fix/1"]["created"] -= guard.SESSION_BRANCHES_MAX_AGE + 1
+        with open(self.record, "w") as f:
+            json.dump(data, f)
+        self.assertTrue(guard.note_branch("s2", "/c", "fix/2", "created", self.record))
+        self.assertEqual(sorted(guard.load_branches(self.record)), ["s2"])
+
+    def test_record_is_protected_configuration(self):
+        home = os.path.expanduser("~")
+        for path in (os.path.join(home, ".cache/claude-bash-guard/session-branches.json"),
+                     os.path.join(home, ".cache/claude-bash-guard/session-branches.json.lock")):
+            self.assertTrue(guard.config_file(path, home, []), path)
 
 
 if __name__ == "__main__":

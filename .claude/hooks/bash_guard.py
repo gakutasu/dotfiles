@@ -39,7 +39,9 @@ is refused there; only this hook releases it (writes <id>.released), on
     prompt id is kept in <id>.pending and counts once the transcript shows the
     prompt came from a person (origin human), since scheduled wakeups, task
     notifications and messages from other sessions fire UserPromptSubmit too
-Only such a session may push its own branch from a patrol clone (patrol_push).
+Only such a session may push a branch it made itself in a local clone
+(patrol_push); it may make one only from a clean clone on its default branch,
+and may not stash, reset, clean, restore or switch away (session_git).
 Released sessions older than UNTIL_MAX_AGE are removed from UNTIL_DIR, at most
 once per CLEAN_EVERY; a session not released keeps its file, since removing it
 would release it. For these two events the hook prints nothing.
@@ -52,6 +54,7 @@ blocks a session. It is a guard against mistakes, not against a command built
 to get around it.
 """
 
+import fcntl
 import functools
 import json
 import os
@@ -72,8 +75,11 @@ PENDING_MAX = 20
 # A faked prompt in the transcript would release a session that waits for the user.
 TRANSCRIPT = re.compile(r"(^|/)\.claude/projects/[^/]+/[^/]+\.jsonl$")
 PATROL_REVIEW_READ = {"show", "delete"}
-# Set from the hook input, for patrol_push.
+# Set from the hook input, for patrol_push and session_git.
 SESSION_ID = ""
+# Set by decide(): the whole command line, and the deadline its git commands share.
+COMMAND_TEXT = ""
+DEADLINE = None
 # shlex is quadratic in the length of one token; past this size only the
 # coarse check runs, so the hook stays inside its timeout.
 MAX_PARSE = 100_000
@@ -163,13 +169,32 @@ TMUX_INPUT = ("send-keys", "paste-buffer", "load-buffer", "set-buffer")
 TMUX_INPUT_ALIASES = {"send", "pasteb", "loadb", "setb"}
 TMUX_OTHER_ALIASES = {"set"}
 TMUX_GLOBAL_WITH_ARG = set("cfLST")
-# A session the patrol started (one that waits for the user) may push a branch of its own from the patrol clones.
-PATROL_REPOS = "~/.claude/patrol/repos/"
-PATROL_BRANCHES = os.path.expanduser("~/.cache/claude-bash-guard/patrol-branches.json")
+# A session the patrol started (one that waits for the user) may push only a branch it made itself in that
+# clone: {session: {clone realpath: {branch: {"created": ts, "pushed": ts}}}}. Under ~/.cache/claude-bash-guard/,
+# which CONFIG_PATHS keeps away from unattended sessions.
+SESSION_BRANCHES = os.path.expanduser("~/.cache/claude-bash-guard/session-branches.json")
+SESSION_BRANCHES_MAX_AGE = 30 * 24 * 3600
 PUSH_OPTIONS = {"-u", "--set-upstream", "-v", "--verbose", "-q", "--quiet", "-n", "--dry-run", "--porcelain", "--progress"}
 # The hook gets 5 s (settings.json); past that Claude Code runs the command anyway.
 PUSH_BUDGET = 3.5
 PATROL_BRANCH = re.compile(r"^(feature|fix|hotfix|bugfix|docs|chore|ci|refactor|test)/\w[\w.-]*(/[\w.-]+)*$")
+# Variables that can point git at another repository or config (GIT_DIR, GIT_CONFIG_COUNT, ...), anywhere in the line.
+GIT_ENV = re.compile(r"(?:^|[\s;&|(`'\"])(?:(?:export|declare|typeset|readonly|local)\s|GIT_\w*=)")
+# git commands a session that waits for the user may not run in the user's clone, and those checked first.
+SESSION_GIT_DENY = {"stash", "reset", "clean", "restore"}
+SESSION_GIT_CHECK = SESSION_GIT_DENY | {"switch", "checkout", "branch"}
+SWITCH_OPTIONS = {"-q", "--quiet", "-t", "--track", "--no-track", "--no-guess"}
+BRANCH_LIST_OPTIONS = {
+    "-l", "--list", "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--show-current", "--contains",
+    "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format", "--column", "--no-column",
+    "-i", "--ignore-case", "--omit-empty",
+}  # fmt: skip
+BRANCH_LIST_PREFIXES = ("--contains=", "--no-contains=", "--merged=", "--no-merged=", "--points-at=", "--sort=", "--format=", "--column=")
+NO_SESSION_GIT = (
+    "ユーザーの返事を待つ裏のセッションでは、ユーザーの clone の作業ツリーとブランチを動かさない"
+    "（stash、reset、clean、restore、ブランチの切り替え・改名・削除）。直すのは、clone がきれいな時に自分で切ったブランチの上だけ: %s"
+)
+CLONE_BUSY = "clone が作業中なので、直し方の案だけにする（%s）: %s"
 # Settings that send a push somewhere other than the named branch of origin.
 PUSH_CONFIG = r"^(remote\.origin\.(push|pushurl|mirror)|push\.(recursesubmodules|followtags|pushoption))$"
 GH_READ = {
@@ -511,24 +536,240 @@ def remote_branch(clone, branch, deadline=None):
     return None if done is None else {0: True, 2: False}.get(done.returncode)
 
 
-def load_patrol_branches(path=None):
+def budget():
+    """The deadline for the git commands of this hook call (they share the 5 s of the hook)."""
+    return DEADLINE or time.monotonic() + PUSH_BUDGET
+
+
+def load_branches(path=None):
     try:
-        with open(path or PATROL_BRANCHES) as f:
-            return json.load(f)
+        with open(path or SESSION_BRANCHES) as f:
+            value = json.load(f)
     except (OSError, ValueError):
         return {}
+    return value if isinstance(value, dict) else {}
 
 
-def patrol_push(raw, args, cwd, home, path=None):
+def session_branches(session, clone, path=None):
+    """{branch: entry} of the branches this session made in the clone."""
+    value = load_branches(path).get(session or "")
+    value = value.get(clone) if isinstance(value, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def note_branch(session, clone, branch, key, path=None):
+    """Write `key` (created / pushed) of the session's branch; False when the record could not be written."""
+    path = path or SESSION_BRANCHES
+    now = time.time()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = load_branches(path)
+            entry = data.setdefault(session, {}).setdefault(clone, {}).setdefault(branch, {})
+            entry[key] = now
+            for sid in list(data):
+                clones = data[sid] if isinstance(data[sid], dict) else {}
+                for c in list(clones):
+                    branches = clones[c] if isinstance(clones[c], dict) else {}
+                    for b in list(branches):
+                        e = branches[b]
+                        if not isinstance(e, dict) or now - max(e.get("created", 0), e.get("pushed", 0)) > SESSION_BRANCHES_MAX_AGE:
+                            del branches[b]
+                    if not branches:
+                        del clones[c]
+                if not clones:
+                    del data[sid]
+            tmp = "%s.%d.tmp" % (path, os.getpid())
+            with open(tmp, "w") as f:
+                json.dump(data, f, indent=1, sort_keys=True)
+            os.replace(tmp, path)
+    except (OSError, TypeError, AttributeError):
+        return False
+    return True
+
+
+def git_words(raw, args):
+    """(git words before the subcommand, the subcommand's words) of a plain `git [-C dir]... <sub> ...`.
+
+    None when anything else could change where or how git runs: a wrapper or an assignment before
+    `git`, an option other than -C, or GIT_* / export anywhere in the command line.
+    """
+    if without_redirects(raw)[:1] != ["git"] or GIT_ENV.search(COMMAND_TEXT):
+        return None
+    words = without_redirects(args)
+    i = 0
+    while i < len(words) and words[i] == "-C" and i + 1 < len(words):
+        i += 2
+    if i >= len(words) or words[i].startswith("-"):
+        return None
+    return words[:i], words[i:]
+
+
+def git_dir_of(head, cwd, home):
+    for i in range(1, len(head), 2):
+        cwd = resolve(head[i], cwd, home)
+    return cwd
+
+
+def clone_top(cwd, home, mounts):
+    """The realpath of the clone `cwd` is in, or None (not a clone, robot side, or git failed)."""
+    if robot_side(cwd, home, mounts):
+        return None
+    top = git_out(cwd, "rev-parse", "--show-toplevel", deadline=budget())
+    clone = os.path.realpath(top.strip()) if top and top.strip() else None
+    return None if not clone or robot_side(clone, home, mounts) else clone
+
+
+def default_branch(clone):
+    """The branch origin/HEAD points at, or None."""
+    head = git_out(clone, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", deadline=budget())
+    head = (head or "").strip()
+    return head.split("/", 1)[1] if head.startswith("origin/") else None
+
+
+def current_branch(clone):
+    head = git_out(clone, "symbolic-ref", "--short", "-q", "HEAD", deadline=budget())
+    return (head or "").strip() or None
+
+
+def creation(sub, rest):
+    """(new branch name, other positional words) when `git <sub> rest` makes a branch; (None, words) when not.
+
+    Raises ValueError for an option this check does not know.
+    """
+    name, words, i = None, [], 0
+    flags = {"switch": ("-c", "-C", "--create", "--force-create"), "checkout": ("-b", "-B")}[sub]
+    while i < len(rest):
+        arg = rest[i]
+        i += 1
+        if arg in flags:
+            if i >= len(rest):
+                raise ValueError(arg)
+            name, i = rest[i], i + 1
+        elif any(arg.startswith(f + "=") for f in flags if f.startswith("--")):
+            name = arg.split("=", 1)[1]
+        elif re.fullmatch(r"-[cCbB].+", arg) and arg[:2] in flags:
+            name = arg[2:]
+        elif arg in SWITCH_OPTIONS:
+            continue
+        elif arg.startswith("-"):
+            raise ValueError(arg)
+        else:
+            words.append(arg)
+    return name, words
+
+
+def branch_command(rest):
+    """What `git branch rest` does: ("list", None), ("make", name) or ("change", None)."""
+    opts = [a for a in rest if a.startswith("-")]
+    for o in opts:
+        if o.startswith("--"):
+            if o.split("=", 1)[0] in ("--move", "--copy", "--delete", "--force", "--edit-description"):
+                return "change", None
+        elif set(o[1:]) & set("mMcCdDf"):
+            return "change", None
+    if any(o in BRANCH_LIST_OPTIONS or o.startswith(BRANCH_LIST_PREFIXES) for o in opts):
+        return "list", None
+    words = [a for a in rest if not a.startswith("-")]
+    return ("make", words[0]) if words else ("list", None)
+
+
+def session_git(raw, args, cwd, home, mounts):
+    """In a session that waits for the user: why this git command may disturb the user's clone, or None.
+
+    Such a session fixes an issue only on a branch it made itself from a clean clone on its default
+    branch; otherwise it leaves the clone as the user had it. Anything not known denies.
+    """
+    rest = positional(args, GIT_OPTIONS_WITH_ARG)
+    if not rest or rest[0] not in SESSION_GIT_CHECK:
+        return None
+    text = " ".join(without_redirects(raw))[:120]
+    after = without_redirects(args)[without_redirects(args).index(rest[0]) + 1 :] if rest[0] in args else []
+    # Reading passes whatever else the line holds.
+    if (rest[0] == "stash" and rest[1:2] in (["list"], ["show"])) or (rest[0] == "branch" and branch_command(after)[0] == "list"):
+        return None
+    if robot_side(cwd, home, mounts):
+        return None  # robot_touch denies it, without running git there
+    split = git_words(raw, args)
+    if split is None:
+        return NO_SESSION_GIT % text
+    head, (sub, *sub_args) = split
+    cwd = git_dir_of(head, cwd, home)
+    if robot_side(cwd, home, mounts):
+        return None
+    if sub in SESSION_GIT_DENY:
+        return NO_SESSION_GIT % text
+    if sub == "branch":
+        what, name = branch_command(sub_args)
+        if what == "change":
+            return NO_SESSION_GIT % text
+        others = []
+    else:
+        try:
+            name, others = creation(sub, sub_args)
+        except ValueError:
+            return NO_SESSION_GIT % text
+    clone = clone_top(cwd, home, mounts)
+    if not clone:
+        return "clone を確かめられなかったので通さない（git が失敗した、または時間切れ）: %s" % text
+    if name is None:
+        # Moving between the branches this session made, and back to the default one.
+        if len(others) != 1:
+            return NO_SESSION_GIT % text
+        mine = session_branches(SESSION_ID, clone)
+        current = current_branch(clone)
+        if current in mine and (others[0] in mine or others[0] == default_branch(clone)):
+            return None
+        # Back from a clean default branch to one of its own.
+        if others[0] in mine and current and current == default_branch(clone):
+            status = git_out(clone, "status", "--porcelain", "--untracked-files=all", deadline=budget())
+            if status == "":
+                return None
+        return NO_SESSION_GIT % text
+    if len(others) > 1 or not name or name.startswith("-"):
+        return NO_SESSION_GIT % text
+    status = git_out(clone, "status", "--porcelain", "--untracked-files=all", deadline=budget())
+    if status is None:
+        return "clone の状態を確かめられなかったので通さない（git status が失敗した、または時間切れ）: %s" % text
+    if status.strip():
+        return CLONE_BUSY % ("未コミットの変更がある", text)
+    default = default_branch(clone)
+    if not default:
+        return "origin/HEAD が分からないので通さない（`git remote set-head origin --auto` で設定できる）: %s" % text
+    if current_branch(clone) != default:
+        return CLONE_BUSY % ("デフォルトのブランチ %s にいない" % default, text)
+    done = run_git(clone, ("show-ref", "--verify", "--quiet", "refs/heads/" + name), budget())
+    if done is None or done.returncode not in (0, 1):
+        return "ブランチの有無を確かめられなかったので通さない: %s" % text
+    if done.returncode == 0:
+        return "ブランチ %s はもうある（ユーザーのものかもしれない）。別の名前にする: %s" % (name, text)
+    if not note_branch(SESSION_ID, clone, name, "created"):
+        return "作ったブランチを記録できなかったので通さない: %s" % text
+    return None
+
+
+def guarded(check, failed, *args, **kwargs):
+    """check(*args, **kwargs), or `failed` when it raises: these two fail closed, unlike the rest of the hook."""
+    try:
+        return check(*args, **kwargs)
+    except Exception:  # noqa: BLE001
+        return failed
+
+
+def patrol_push(raw, args, cwd, home, path=None, mounts=None):
     """Whether this `git push` is a session the patrol started pushing a branch of its own.
 
-    Only `git [-C dir]... push [-u|-v|-q|-n...] origin <prefix>/<name>` from a clone under
-    PATROL_REPOS whose origin is github.com/<owner>/<repo> passes, with nothing before `git`
-    (a wrapper such as `env -C` would run it somewhere else), and only for a branch that origin
-    does not have yet or that this rule let through before. Anything not known denies.
+    Only `git [-C dir]... push [-u|-v|-q|-n...] origin <prefix>/<name>` from a git clone on a
+    local disk (not the robot side) whose origin, fetch and push URL alike, is
+    github.com/<owner>/<repo> passes, with nothing before `git` (a wrapper such as `env -C` would
+    run it somewhere else) and no GIT_* or export anywhere in the line, and only for a branch this
+    session made in this clone (session_git) that origin does not have yet or that this rule let
+    through before. Anything not known denies.
     """
-    deadline = time.monotonic() + PUSH_BUDGET
     if night_locked() or not waiting_for_user(SESSION_ID) or without_redirects(raw)[:1] != ["git"]:
+        return False
+    if GIT_ENV.search(COMMAND_TEXT):
         return False
     words = without_redirects(args)
     if "push" not in words:
@@ -545,33 +786,31 @@ def patrol_push(raw, args, cwd, home, path=None):
     if len(rest) != 2 or rest[0] != "origin" or not PATROL_BRANCH.match(rest[1]) or ".." in rest[1]:
         return False
     branch = rest[1]
-    repos = os.path.realpath(home + PATROL_REPOS[1:].rstrip("/"))
-    clone = os.path.realpath(cwd)
-    parts = os.path.relpath(clone, repos).split(os.sep)
-    if len(parts) != 2 or parts[0] in (".", ".."):
+    mounts = read_mounts() if mounts is None else mounts
+    # Checked before git runs there: git on an sshfs mount asks the robot, which can hang.
+    clone = clone_top(cwd, home, mounts)
+    if not clone:
         return False
-    owner, repo = parts
+    deadline = budget()
     # The fetch URL too: ls-remote below asks that one.
+    names = set()
     for which in (("--push",), ()):
         url = git_out(clone, "remote", "get-url", *which, "--all", "origin", deadline=deadline)
-        if not url or not re.fullmatch(r"(git@github\.com:|ssh://git@github\.com/|https://github\.com/)%s/%s(\.git)?\n"
-                                        % (re.escape(owner), re.escape(repo)), url):
+        m = re.fullmatch(r"(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)([\w-]+)/([\w.-]+?)(?:\.git)?\n", url or "")
+        if not m:
             return False
+        names.add(m.groups())
+    if len(names) != 1:
+        return False
     if git_out(clone, "config", "--get-regexp", PUSH_CONFIG, deadline=deadline) != "":
         return False
-    key = "%s/%s:%s" % (owner, repo, branch)
-    known = load_patrol_branches(path)
+    entry = session_branches(SESSION_ID, clone, path).get(branch)
+    if not isinstance(entry, dict) or not entry.get("created"):
+        return False
     exists = remote_branch(clone, branch, deadline)
-    if exists is None or (exists and key not in known):
+    if exists is None or (exists and not entry.get("pushed")):
         return False
-    known[key] = time.strftime("%Y-%m-%dT%H:%M:%S")
-    try:
-        os.makedirs(os.path.dirname(path or PATROL_BRANCHES), exist_ok=True)
-        with open(path or PATROL_BRANCHES, "w") as f:
-            json.dump(known, f, indent=1, sort_keys=True)
-    except OSError:
-        return False
-    return True
+    return note_branch(SESSION_ID, clone, branch, "pushed", path)
 
 
 def abbreviates(name, options):
@@ -942,12 +1181,17 @@ def inspect(text, cwd, home, mounts, night=False, remote=None, depth=0):
             rest = positional(args, GIT_OPTIONS_WITH_ARG)
             if rest[:2] == ["worktree", "add"]:
                 yield NO_WORKTREE
-            elif night and rest[:1] == ["push"] and (remote or not patrol_push(raw, args, walk.cwd, home)):
+            elif night and rest[:1] == ["push"] and (remote or not guarded(patrol_push, False, raw, args, walk.cwd, home, mounts=mounts)):
                 yield (
-                    "離席モードでは git push しない（パトロールが起動した裏のセッションだけは、パトロールの clone %s から "
-                    "`git push -u origin <fix/ などの接頭辞>/<名前>` で自分のブランチを push できる）。"
-                    "報告の「ユーザーが決めること」に書く: %s" % (PATROL_REPOS, " ".join(words)[:120])
+                    "離席モードでは git push しない（パトロールが起動した裏のセッションだけは、ローカルの clone（実機側でないもの）から "
+                    "`git push -u origin <fix/ などの接頭辞>/<名前>` で、そのセッションがその clone で切った自分のブランチを push できる。"
+                    "origin に既にあるブランチは、前にこの規則で push したものだけ）。"
+                    "報告の「ユーザーが決めること」に書く: %s" % " ".join(words)[:120]
                 )
+            elif night and not remote and not night_locked() and waiting_for_user(SESSION_ID):
+                why = guarded(session_git, NO_SESSION_GIT % "確かめる途中で失敗した", raw, args, walk.cwd, home, mounts)
+                if why:
+                    yield why
         elif program in ("curl", "wget") or program in HTTPIE:
             writes = {"curl": curl_writes, "wget": wget_writes}.get(program, httpie_writes)
             if night and writes(args):
@@ -993,6 +1237,8 @@ def decide(command, cwd, home=None, mounts=None, night=False):
     """Return the reason to deny a Bash command line, or None."""
     home = home or os.path.expanduser("~")
     mounts = read_mounts() if mounts is None else mounts
+    global COMMAND_TEXT, DEADLINE
+    COMMAND_TEXT, DEADLINE = command, time.monotonic() + PUSH_BUDGET
     found = []
     if len(command) > MAX_PARSE:
         found.extend(coarse(command, cwd, home, mounts, night))
@@ -1024,8 +1270,13 @@ def night_mcp(tool):
     """At night: the reason to deny an MCP tool, or None."""
     if tool.startswith(MCP_ALLOW_PREFIXES):
         return None
-    name = tool.rsplit("__", 1)[-1]
-    if name.lower().startswith(MCP_READ_VERBS):
+    parts = tool.split("__")
+    name = parts[-1].lower()
+    # Tools that repeat the server's name, such as mcp__claude_ai_Slack__slack_read_thread.
+    server = parts[1].rsplit("_", 1)[-1].lower() if len(parts) > 2 else ""
+    if server and name.startswith(server + "_"):
+        name = name[len(server) + 1 :]
+    if name.startswith(MCP_READ_VERBS):
         return None
     return "離席モードでは、読むだけの MCP ツール（名前が %s で始まるもの）とタスクボード以外を使わない: %s" % (
         " / ".join(MCP_READ_VERBS),
