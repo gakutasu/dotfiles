@@ -61,6 +61,9 @@ class VscodeSettings(unittest.TestCase):
         self.assertTrue(vs.update('// a').startswith('// a\n{'))
         self.check('// a')
         self.check('/* { */\n')
+        self.assertNotIn('\n', vs.update('// a\r\n').replace('\r\n', ''))
+        for end in ('\r', '\u2028', '\u2029'):
+            self.assertEqual(self.check('// a%s{"x": 16}' % end)['x'], 16)
         new = self.check('{"githubPullRequests.openPullLinks": true, "x": {"y": [{}]}}')
         self.assertEqual(new['x'], {'y': [{}]})
         self.check('{"workbench.externalUriOpeners": {\n  // x\n  "*": "c"\n}}')
@@ -68,6 +71,16 @@ class VscodeSettings(unittest.TestCase):
         for openers in ('{"a.com": "b", "*": "c"}', '{"a.com": "b", "*": "default",}', '{"*": "c"}', '{}', 'null'):
             new = self.check('{"workbench.externalUriOpeners": %s}' % openers)
             self.assertEqual(new[vs.OPENERS].get('a.com'), 'b' if 'a.com' in openers else None)
+
+    def test_moved_rule_keeps_its_comments(self) -> None:
+        rules = '"a": "b", // 1\n /* 2 */ "*" /* 3 */: /* 4 */ "c" /* 5 */%s // 6\n'
+        rules = '{"workbench.externalUriOpeners": {' + rules + '}}'
+        for comma in (',', ''):
+            out = vs.update(rules % comma)
+            self.check(rules % comma)
+            for n in range(1, 7):
+                self.assertEqual(out.count(f'// {n}') + out.count(f'/* {n} */'), 1, (n, out))
+        self.assertIn('{"*": /* x */ "default"}', vs.update('{"workbench.externalUriOpeners": {"*": /* x */ "c"}}'))
 
     def test_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -84,7 +97,8 @@ class VscodeSettings(unittest.TestCase):
 
             self.assertEqual(run(), (0, 'changed'))
             self.assertEqual(run(), (0, ''))
-            for broken in ('{"a": ', '[1]', '{"a": 1}}', '{"a":1/}', '{,}', '{"a": 1,,}', '{"a" 1}', '{"a": "x'):
+            for broken in ('{"a": ', '[1]', '{"a": 1}}', '{"a":1/}', '{,}', '{"a": 1,,}', '{"a" 1}', '{"a": "x',
+                           '{"a": NaN}', '{"a": -Infinity}'):
                 file.write_text(broken)
                 self.assertEqual(run(), (1, ''), broken)
                 self.assertEqual(file.read_text(), broken)

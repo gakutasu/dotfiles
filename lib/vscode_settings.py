@@ -19,7 +19,8 @@ FILE = CONFIG / 'Code' / 'User' / 'settings.json'
 PULL_LINKS = 'githubPullRequests.openPullLinks'
 OPENERS = 'workbench.externalUriOpeners'
 SHARED = 'workbench.settings.applyToAllProfiles'
-TOKEN = re.compile(r'\s+|//[^\n]*|/\*.*?\*/|("(?:[^"\\]|\\.)*"|[{}\[\],:]|[^\s{}\[\],:"/]+)', re.S)
+BLANK = r'\s+|//[^\r\n\u2028\u2029]*|/\*.*?\*/'
+TOKEN = re.compile(BLANK + r'|("(?:[^"\\]|\\.)*"|[{}\[\],:]|[^\s{}\[\],:"/]+)', re.S)
 
 
 class Json:
@@ -39,12 +40,17 @@ class Json:
             closes = self.tokens[i + 1].group() in '}]' if i + 1 < len(self.tokens) else False
             if m.group() != ',' or not closes or not kept or kept[-1] in '{[,:':
                 kept.append(m.group())
-        self.value = json.loads(' '.join(kept))
+        self.value = json.loads(' '.join(kept), parse_constant=self.refuse)
         if not isinstance(self.value, dict):
             raise ValueError('not an object')
 
+    @staticmethod
+    def refuse(name: str) -> None:
+        """VS Code does not take NaN and Infinity, which Python does."""
+        raise ValueError(f'{name} is not JSON')
+
     def members(self, name: str | None = None) -> dict:
-        """Return {key: (its start, start and end of its value, end with the comma)}, of all or of one object."""
+        """Return {key: (its start, start and end of its value, place of the comma)}, of all or of one object."""
         at = 0
         if name is not None:
             start = self.members()[name][1]
@@ -54,8 +60,8 @@ class Json:
             t = self.tokens[i].group()
             if depth == 1 and first is not None and t in ',}':
                 key, value, last = self.tokens[first], self.tokens[first + 2], self.tokens[i - 1]
-                end = self.tokens[i].end() if t == ',' else last.end()
-                found[json.loads(key.group())] = (key.start(), value.start(), last.end(), end)
+                comma = self.tokens[i].start() if t == ',' else None
+                found[json.loads(key.group())] = (key.start(), value.start(), last.end(), comma)
                 first = None
             elif depth == 1 and first is None and t.startswith('"'):
                 first = i
@@ -88,13 +94,18 @@ def step(text: str) -> str:
             return text[:start] + 'false' + text[end:]
         # The first rule that matches counts, so this one goes before the others.
         if key == OPENERS and next(iter(old.items()), None) != ('*', 'default'):
+            rule = '"*": "default"'
             if '*' in old:
-                first, _, _, last = doc.members(OPENERS)['*']
-                # A line of its own goes as a whole.
-                if re.match(r'[ \t]*\r?\n', text[last:]):
+                first, value_at, last, comma = doc.members(OPENERS)['*']
+                if next(iter(old)) == '*':
+                    return text[:value_at] + '"default"' + text[last:]
+                # Comments inside the rule go with it, those after it stay.
+                rule = text[first:value_at] + '"default"'
+                rest = text[last:] if comma is None else text[last:comma] + text[comma + 1:]
+                if re.match(r'[ \t]*\r?\n', rest):
                     first = len(text[:first].rstrip())
-                return text[:first] + text[last:]
-            return put_first(text, start, '\n    "*": "default"', bool(old))
+                text = text[:first] + rest
+            return put_first(text, start, f'\n    {rule}', bool(old))
         missing = [k for k in value if k not in old] if key == SHARED else []
         if missing:
             return put_first(text, start, ''.join(f'\n    {json.dumps(k)},' for k in missing)[:-1], bool(old))
@@ -103,8 +114,9 @@ def step(text: str) -> str:
 
 def update(text: str) -> str:
     """Return the text with the wanted settings in it."""
-    if not re.sub(r'\s+|//[^\n]*|/\*.*?\*/', '', text, flags=re.S):
-        text += '{\n}\n' if not text or text.endswith('\n') else '\n{\n}\n'
+    if not re.sub(BLANK, '', text, flags=re.S):
+        end = '\r\n' if '\r\n' in text else '\n'
+        text += ('' if not text or text.endswith('\n') else end) + '{' + end + '}' + end
     for _ in range(10):
         after = step(text)
         if after == text:
