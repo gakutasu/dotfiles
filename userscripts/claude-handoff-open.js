@@ -127,11 +127,12 @@
     const id = s.url?.match(/session_[A-Za-z0-9]+/)?.[0];
     // s.via: the issue whose session works on this pull request.
     const target = encodeURIComponent(s.via || s.target);
+    const own = encodeURIComponent(s.target);
     if (s.link) return [null, 'PR を開く'];
     // Another PC has it: its session opens in the browser.
     if (s.pc) return [null, id ? 'claude.ai で開く' : null];
     if (id) return [`/open?id=${id}`, 'VS Code で開く'];
-    if (s.start) return [`/start?github=${target}`, s.known ? '前のセッションを VS Code で開く' : 'Claude Code で開く', !s.known];
+    if (s.start) return [`/start?github=${own}`, s.known ? '前のセッションを VS Code で開く' : 'Claude Code で開く', !s.known];
     // s.known: a session that handled it before can be opened again.
     if (s.known) return [`/open?github=${target}`, '前のセッションを VS Code で開く'];
     return [null, null];
@@ -266,7 +267,7 @@
     el.textContent = s.pc && s.state === 'working' ? `${s.pc} で作業中` : s.label || text;
     el.addEventListener('mouseenter', () => !menu && showCard(el, s));
     el.addEventListener('mouseleave', () => card?.remove());
-    if (path) go(el, path, claude && { target: s.via || s.target, action: 'start', dev: s.dev });
+    if (path) go(el, path, claude && { target: s.target, action: 'start', dev: s.dev });
     if (link) {
       Object.assign(el, { href: link, target: '_blank', rel: 'noopener' });
       el.addEventListener('click', (e) => e.stopPropagation());

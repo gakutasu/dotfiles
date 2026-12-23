@@ -66,6 +66,8 @@ TEAMS_RETRY = 300
 PATROL_TTL = 60
 CLONE_TTL = 60
 TEAM_FRAGMENT = ' ... on Team { slug organization { login } }'
+# Labels that nothing else replaces.
+SETTLED = ('done', 'pr', 'handled')
 FIX_FIELDS = 'number url state mergedAt headRefName author { login } repository { nameWithOwner }'
 GITHUB_FIELDS = """__typename
 ... on PullRequest {
@@ -81,6 +83,7 @@ GITHUB_FIELDS = """__typename
   state author { login } comments(last: 1) { nodes { author { login } createdAt } }
   assignees(first: 10) { nodes { login } } participants(first: 50) { nodes { login } }
   closedByPullRequestsReferences(first: 5, includeClosedPrs: true) { nodes { %s } }
+  reopened: timelineItems(itemTypes: [REOPENED_EVENT], last: 1) { nodes { ... on ReopenedEvent { createdAt } } }
   mentions: timelineItems(itemTypes: [CROSS_REFERENCED_EVENT], last: 20) { nodes {
     ... on CrossReferencedEvent { source { ... on PullRequest { %s } } } } }
   timelineItems(itemTypes: [ASSIGNED_EVENT], last: 10) { nodes {
@@ -315,10 +318,19 @@ def reviewer_of(node: dict) -> str | None:
     return None
 
 
+def nodes(item: dict, key: str) -> list[dict]:
+    """Nodes of a connection. GitHub puts null for one that I may not see."""
+    return [n for n in (item.get(key) or {}).get('nodes') or [] if n]
+
+
 def issue_number(branch: str | None) -> str | None:
     """Return the issue number in a branch name such as feature/203-short-name."""
-    m = re.fullmatch(r'(?:[\w.-]+/)?(\d+)[-_].*', branch or '')
+    m = re.fullmatch(r'(?:[\w.-]+/)?(?:issue[-_]?)?(\d+)(?:[-_].*)?', branch or '')
     return m and m.group(1)
+
+
+def repo_of(node: dict) -> str:
+    return ((node.get('repository') or {}).get('nameWithOwner') or '').lower()
 
 
 def fixes(item: dict, me: str, target: str) -> list[dict]:
@@ -328,23 +340,22 @@ def fixes(item: dict, me: str, target: str) -> list[dict]:
     leaves the issue open, and GitHub then links the two by the mention alone.
     """
     repo, _, number = target.lower().partition('#')
-    linked = (item.get('closedByPullRequestsReferences') or {}).get('nodes') or []
-    mentions = [(n or {}).get('source') or {} for n in (item.get('mentions') or {}).get('nodes') or []]
-    named = [
-        p for p in mentions
-        if issue_number(p.get('headRefName')) == number and p['repository']['nameWithOwner'].lower() == repo
-    ]
+    mentions = [n.get('source') or {} for n in nodes(item, 'mentions')]
+    named = [p for p in mentions if issue_number(p.get('headRefName')) == number and repo_of(p) == repo]
     found = {}
-    for p in linked + named:
+    for p in nodes(item, 'closedByPullRequestsReferences') + named:
         if (p.get('author') or {}).get('login') == me and p.get('url'):
             found[p['url']] = p
     return sorted(found.values(), key=lambda p: p['number'])
 
 
-def fixed_state(prs: list[dict], last: tuple[str, str | None], me: str) -> dict | None:
-    """State of an open issue by the pull requests that fix it, or None when they do not settle it."""
+def fixed_state(item: dict, prs: list[dict], last: tuple[str, str | None], me: str) -> dict | None:
+    """State of an issue by the pull requests that fix it, or None when they do not settle it."""
+    closed = item['state'] != 'OPEN'
     opened = [p for p in prs if p['state'] == 'OPEN']
     merged = [p for p in prs if p['state'] == 'MERGED']
+    if opened and closed:
+        return None
     if opened:
         more = f' ほか {len(opened) - 1} 件' if len(opened) > 1 else ''
         reason = f"PR #{opened[-1]['number']} が open"
@@ -356,12 +367,15 @@ def fixed_state(prs: list[dict], last: tuple[str, str | None], me: str) -> dict 
             'reason': reason,
             'link': opened[-1]['url'],
         }
-    # Whoever spoke after the merge may want something else.
-    if not merged or last[1] != me and last[0] > max(p['mergedAt'] or '' for p in merged):
+    if not merged:
+        return None
+    # Whoever spoke or opened it again after the merge may want something else.
+    later = [n['createdAt'] for n in nodes(item, 'reopened')] + ([last[0]] if last[1] != me else [])
+    if not closed and max(later, default='') > max(p['mergedAt'] or '' for p in merged):
         return None
     return {
         'state': 'handled',
-        'label': '対応済み（issue は open）',
+        'label': '対応済み' if closed else '対応済み（issue は open）',
         'reason': f"PR #{merged[-1]['number']} がマージ済み",
         'link': merged[-1]['url'],
     }
@@ -379,17 +393,19 @@ def github_state(item: dict, me: str, teams: frozenset = frozenset(), target: st
         # BigInt, a string: REST review ids no longer fit databaseId (Int).
         base['pending_reviews'] = [str(n.get('fullDatabaseId')) for n in pending if by_me(n)]
         number = issue_number(item.get('headRefName'))
-        closes = (item.get('closingIssuesReferences') or {}).get('nodes') or []
-        issues = [f"{n['repository']['nameWithOwner']}#{n['number']}".lower() for n in closes]
+        issues = [f"{repo_of(n)}#{n['number']}" for n in nodes(item, 'closingIssuesReferences') if repo_of(n)]
         if number and target:
             issues.append(f"{target.lower().partition('#')[0]}#{number}")
-        base['issues'] = list(dict.fromkeys(issues)) if base['mine'] else []
+        base['issues'] = [i for i in dict.fromkeys(issues) if i != target.lower()] if base['mine'] else []
     else:
         base['assigned'] = me in {n['login'] for n in item['assignees']['nodes']}
         at = [n['createdAt'] for n in (item.get('timelineItems') or {}).get('nodes') or []
               if ((n or {}).get('assignee') or {}).get('login') == me]  # yapf: disable
         base['auto'] = bool(at) and at[-1] >= AUTO_SINCE
     if item['state'] != 'OPEN':
+        settled = base['kind'] == 'issue' and fixed_state(item, fixes(item, me, target), ('', me), me)
+        if settled:
+            return {**base, **settled}
         return {**base, 'state': 'done', 'reason': 'マージ済み' if item['state'] == 'MERGED' else 'クローズ'}
     events = []
     for c in item['comments']['nodes']:
@@ -414,11 +430,11 @@ def github_state(item: dict, me: str, teams: frozenset = frozenset(), target: st
     newest = max(events) if events else ('', author)
     last = newest[1]
     if base['kind'] == 'issue':
-        settled = fixed_state(fixes(item, me, target), newest, me)
+        settled = fixed_state(item, fixes(item, me, target), newest, me)
         if settled:
             return {**base, **settled}
     if last == me:
-        linked = (item.get('closedByPullRequestsReferences') or {}).get('nodes') or []
+        linked = nodes(item, 'closedByPullRequestsReferences')
         prs = [n['number'] for n in linked if n.get('state', 'OPEN') == 'OPEN']
         if prs:
             return {**base, 'state': 'waiting', 'reason': f'PR #{prs[-1]} が open'}
@@ -438,9 +454,10 @@ def graphql(targets: list[str]) -> dict:
         repo, num = t.split('#')
         owner, name = repo.split('/')
         parts.append(f'r{i}: repository(owner: "{owner}", name: "{name}") '
-                     f'{{ issueOrPullRequest(number: {int(num)}) {{ {fields} }} }}')
-    out = subprocess.run(
-        ['gh', 'api', 'graphql', '-f', 'query=query { %s }' % '\n'.join(parts)], capture_output=True, text=True)
+                     f'{{ issueOrPullRequest(number: {int(num)}) {{ ...item }} }}')
+    # A fragment: with the fields at each target, a long list is too long for one argument.
+    query = 'query { %s } fragment item on IssueOrPullRequest { %s }' % ('\n'.join(parts), fields)
+    out = subprocess.run(['gh', 'api', 'graphql', '-f', f'query={query}'], capture_output=True, text=True)
     try:
         return json.loads(out.stdout or '{}')
     except ValueError:
@@ -724,7 +741,7 @@ def show_asked(targets: dict) -> None:
         if 'answer' in ask:
             if entry and not ask['answer'].get('ok'):
                 entry['answer'] = ask['answer'].get('text')
-        elif not entry or entry['state'] not in ('working', 'ready', 'done'):
+        elif not entry or entry['state'] not in ('working', 'ready', *SETTLED):
             # Running it here takes the request back.
             keep = {k: v for k, v in (entry or {}).items() if k in ('request', 'start', 'here', 'known', 'session')}
             targets[target] = {'state': 'asked', 'reason': '開発 PC の返事を待っている', **keep, 'dev': '依頼済み'}
@@ -783,10 +800,11 @@ def status(wanted: list[str] = ()) -> dict:
         if entry['state'] != 'idle':
             put(target, **entry)
 
+    direct = dict(targets)
     for target, issues in issues_of.items():
-        for issue in issues:
-            if issue in targets:
-                put(target, **targets[issue], via=issue)
+        issue = next((i for i in issues if i in direct), None)
+        if issue:
+            put(target, **direct[issue], via=issue)
     for target, memo in open_memos().items():
         put(target, 'draft', draft=memo.name, start=True)
     for target, rec in patrol_data('pending').items():
@@ -827,7 +845,7 @@ def status(wanted: list[str] = ()) -> dict:
 
     # A merged or closed one is done, whatever drafts are still lying around.
     for target, entry in from_github.items():
-        if entry['state'] in ('done', 'pr', 'handled'):
+        if entry['state'] in SETTLED:
             targets[target] = entry
     for target, entry in from_github.items():
         final = entry.pop('final', False)
@@ -868,28 +886,34 @@ def status(wanted: list[str] = ()) -> dict:
             entry.update(state='todo', **patrol)
         if not here or not dev:
             entry.update(request=True, here=here, dev=dev)
+
+    def source(target: str, entry: dict, sessions: dict) -> str | None:
+        """Return the target or the issue behind it, whichever has a session. A draft of its own comes first."""
+        issues = (entry['via'],) if 'via' in entry else () if entry.get('start') else issues_of.get(target, ())
+        return next((t for t in (target, *issues) if t in sessions), None)
+
     for target, entry in targets.items():
-        other = elsewhere.get(next((t for t in (target, *issues_of.get(target, ())) if t in elsewhere), None))
+        at = source(target, entry, elsewhere)
+        other = elsewhere.get(at)
         # A session of this PC keeps its own label.
-        if not other or entry['state'] in ('done', 'pr', 'handled') or entry.get('url') and not entry.get('pc'):
+        if not other or entry['state'] in SETTLED or entry.get('url') and not entry.get('pc'):
             continue
         if other['state'] == 'idle':
             for key in ('request', 'start'):
                 entry.pop(key, None)
             entry.update({k: other[k] for k in ('pc', 'url', 'session', 'silent') if other.get(k)},
-                         open=other['reason'])
+                         open=other['reason'],
+                         **({
+                             'via': at
+                         } if at != target else {}))
         if other.get('silent'):
             _, here, dev = places(target)
             if not here or not dev:
                 entry.update(request=True, here=here, dev=dev)
     for target, entry in targets.items():
-        source = next((t for t in (target, *issues_of.get(target, ())) if t in known), None)
-        if source and 'session' not in entry:
-            entry.update(session=known[source].get('name'),
-                         known=True,
-                         **({
-                             'via': source
-                         } if source != target else {}))
+        at = source(target, entry, known)
+        if at and 'session' not in entry:
+            entry.update(session=known[at].get('name'), known=True, **({'via': at} if at != target else {}))
     show_asked(targets)
     return {'targets': targets, 'notifs': notifs}
 
@@ -1185,6 +1209,9 @@ def draft(target: str) -> tuple[int, str]:
     memo = open_memos().get(target)
     args = [str(memo)] if memo else task_args(target, github_cache.get(target, (0, None))[1] or {})
     # The user pressed it knowing that the PC that has it is silent.
+    # The session of the issue goes on with its pull request.
+    if entry.get('known') and entry.get('via') and not memo:
+        args += ['--session-of', entry['via']]
     spawn_session(target, *(['--take'] if target in live_elsewhere() else []), *args)
     return 200, '裏で下書きを始めました。'
 

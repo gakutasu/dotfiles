@@ -1364,6 +1364,7 @@ def main() -> None:
     ap.add_argument('--kind', choices=[*KINDS, 'pr', 'issue'], help='what to draft (pr/issue: old names)')
     ap.add_argument('--mine', action='store_true', help='with --kind pr: the pull request is mine (reply)')
     ap.add_argument('--label', help='text inside 【】 (default: the folder the session opens in)')
+    ap.add_argument('--session-of', metavar='TARGET', help='without a session of its own, go on with that of TARGET')
     ap.add_argument('--take', action='store_true', help='take the target over from a PC that has been silent')
     ap.add_argument('--dry-run', action='store_true', help='start the session but do not notify')
     ap.add_argument('--gc', action='store_true', help='remove sessions of finished or old memos')
@@ -1428,12 +1429,14 @@ def main() -> None:
             sys.exit(f'claude-handoff-notify: {cwd} is on the robot side; no session')
         key = github or tmux_name
         with target_lock(key):
-            before = remembered(key)
+            before = remembered(key) or args.session_of and remembered(args.session_of)
             name = before['name'] if before else f'【{args.label or folder_label(cwd)}】{heading}'
             # A fix moves the target's session from the user's workspace to the one made for it.
             if before and kind != 'fix' and local_dir(pathlib.Path(before['cwd']), mounts):
                 cwd = pathlib.Path(before['cwd'])
             running = existing(github, tmux_name)
+            if not running and before and args.session_of:
+                running = existing(args.session_of, safe_name(args.session_of.lower()))
             if not running and before and open_elsewhere(before['session']):
                 # A second process on the same session would split its transcript.
                 running = before

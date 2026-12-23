@@ -269,6 +269,8 @@ class FixedIssue(unittest.TestCase):
         self.assertEqual(self.state(fix_pr(), linked=(fix_pr(),))['label'], 'PR 作成済み（#7）')
 
     def test_one_that_only_mentions_the_issue_does_not_count(self) -> None:
+        for branch in ('feature/1', '1-x', 'fix/issue-1-x'):
+            self.assertEqual(self.state(fix_pr(branch=branch))['state'], 'pr', branch)
         for other in (fix_pr(branch='feature/12-x'), fix_pr(branch='feature/x-1'), fix_pr(branch='main'),
                       fix_pr(author='alice'), fix_pr(repo='o/other')):
             self.assertEqual(self.state(other)['state'], 'todo', other)
@@ -288,8 +290,35 @@ class FixedIssue(unittest.TestCase):
             self.state(fix_pr(7, 'MERGED', merged='2026-12-21T00:00:00Z'), last='bob')['state'], 'handled')
 
     def test_closed_issue_is_done(self) -> None:
-        item = {**issue(author='me'), 'state': 'CLOSED', 'mentions': {'nodes': [{'source': fix_pr()}]}}
-        self.assertEqual(daemon.github_state(item, 'me', target='o/r#1')['state'], 'done')
+        merged = fix_pr(8, 'MERGED', merged='2026-12-19T00:00:00Z')
+        for prs, want in (((), ('done', None)), ((fix_pr(),), ('done', None)), ((merged,), ('handled', '対応済み')),
+                          ((fix_pr(9, 'CLOSED'),), ('done', None))):
+            item = {**issue(author='me', last='bob'), 'state': 'CLOSED'}
+            item['mentions'] = {'nodes': [{'source': p} for p in prs]}
+            state = daemon.github_state(item, 'me', target='o/r#1')
+            self.assertEqual((state['state'], state.get('label')), want)
+
+    def test_opened_again_after_the_merge(self) -> None:
+        for at, want in (('2026-12-18T00:00:00Z', 'handled'), ('2026-12-20T00:00:00Z', 'todo')):
+            item = issue(author='me', assignees=('me',), last='me')
+            item['mentions'] = {'nodes': [{'source': fix_pr(7, 'MERGED', merged='2026-12-19T00:00:00Z')}]}
+            item['reopened'] = {'nodes': [{'createdAt': at}]}
+            self.assertEqual(daemon.github_state(item, 'me', target='o/r#1')['state'], want)
+
+    def test_null_nodes(self) -> None:
+        null = {'nodes': [None, {'number': 1, 'repository': None}]}
+        item = {**issue(author='me', assignees=('me',), last='me'), 'mentions': {'nodes': [None]}, 'reopened': None}
+        item['closedByPullRequestsReferences'] = {'nodes': [None]}
+        self.assertEqual(daemon.github_state(item, 'me', target='o/r#1')['state'], 'todo')
+        item = {**pr(author='me'), 'closingIssuesReferences': null}
+        self.assertEqual(daemon.github_state(item, 'me', target='o/r#7')['issues'], [])
+
+    def test_long_list_fits_one_argument(self) -> None:
+        sent = []
+        self.enterContext(
+            mock.patch.object(daemon.subprocess, 'run', lambda cmd, **k: sent.append(cmd) or mock.Mock(stdout='')))
+        daemon.graphql([f'owner-name/a-rather-long-repository#{n}' for n in range(200)])
+        self.assertLess(max(len(a.encode()) for a in sent[0]), 128 * 1024)
 
     def test_pull_request_knows_its_issues(self) -> None:
         item = {**pr(author='me'), 'headRefName': 'feature/1-x'}
@@ -423,7 +452,8 @@ class Status(TempHome):
             'o/r#7': {'state': 'waiting', 'kind': 'pr', 'issues': ['o/r#1']},
         }  # yapf: disable
         self.patch(daemon, 'github_status', lambda wanted: {t: dict(github[t]) for t in wanted})
-        (self.home / 'memos' / 'x.md').write_text('---\nstatus: open\n---\nhttps://github.com/o/r/pull/7\n')
+        memo = self.home / 'memos' / 'x.md'
+        memo.write_text('---\nstatus: open\n---\nhttps://github.com/o/r/pull/7\n')
         rec = {'session': 's1', 'github': 'o/r#1', 'name': 'n', 'url': 'https://claude.ai/code/session_x'}
         daemon.notify_mod.remember('o/r#1', rec)
         live = {'entrypoint': 'claude-vscode', 'status': 'waiting'}
@@ -433,8 +463,18 @@ class Status(TempHome):
             self.assertEqual((entry['state'], entry['url'], entry['via']), ('ready', rec['url'], 'o/r#1'))
             self.assertNotIn('issues', entry)
         self.assertEqual(daemon.status(['o/r#1'])['targets']['o/r#1']['label'], 'PR 作成済み（#7）')
-        # Once the session has ended, the pull request opens that one again.
+        # Of two issues, everything comes from the one at work. A follow-up to a pull request is no issue.
+        github['o/r#7']['issues'] = ['o/r#2', 'o/r#1']
+        github['o/r#9'] = {'state': 'waiting', 'kind': 'pr', 'issues': ['o/r#7']}
+        self.patch(daemon, 'live_elsewhere', lambda: {'o/r#2': {'state': 'idle', 'pc': 'B', 'url': 'b', 'reason': ''}})
+        entry = daemon.status(['o/r#7', 'o/r#9'])['targets']['o/r#7']
+        self.assertEqual((entry['url'], entry['via'], entry.get('pc')), (rec['url'], 'o/r#1', None))
+        self.patch(daemon, 'live_elsewhere', dict)
+        # Once the session has ended, a draft of the pull request itself opens, else that session again.
         self.patch(daemon.notify_mod, 'live_session', lambda session: None)
+        entry = daemon.status(['o/r#7'])['targets']['o/r#7']
+        self.assertEqual((entry['state'], entry.get('known'), entry.get('via')), ('draft', None, None))
+        memo.unlink()
         entry = daemon.status(['o/r#7'])['targets']['o/r#7']
         self.assertEqual((entry['known'], entry['via']), (True, 'o/r#1'))
 
@@ -1658,6 +1698,18 @@ class NotifyMain(TempHome):
         self.start('--task', 'o/r#2', '--kind', 'review')
         self.assertIsNotNone(self.arg('--session-id'))
 
+    def test_pull_request_goes_on_in_the_session_of_its_issue(self) -> None:
+        self.workspace()
+        self.start('--task', 'o/r#1', '--kind', 'review')
+        first = self.arg('--session-id')
+        self.transcript_of(first)
+        self.start('--task', 'o/r#7', '--kind', 'pr', '--mine', '--session-of', 'o/r#1')
+        self.assertEqual((self.arg('--resume'), self.arg('--session-id')), (first, None))
+        self.start('--task', 'o/r#7', '--kind', 'pr', '--mine')
+        self.assertEqual(self.arg('--resume'), first)
+        self.start('--task', 'o/r#8', '--kind', 'pr', '--mine', '--session-of', 'o/r#2')
+        self.assertIsNone(self.arg('--resume'))
+
     def test_session_whose_transcript_is_gone_is_not_resumed(self) -> None:
         self.workspace()
         self.start('--task', 'o/r#1', '--kind', 'review')
@@ -2195,6 +2247,13 @@ class TwoPcs(TempHome):
             entry = self.label('laptop', 'o/r#7')
             self.assertEqual((entry['pc'], entry['url'], entry.get('request')), ('開発 PC', 'u', None))
 
+    def test_request_does_not_cover_a_pull_request_label(self) -> None:
+        self.patch(daemon, 'sync', {**daemon.sync, 'asked': {'o/r#1': {'id': 'x', 'at': 0}}, 'failed': {}})
+        for state in ('pr', 'handled', 'done'):
+            targets = {'o/r#1': {'state': state}}
+            daemon.show_asked(targets)
+            self.assertEqual(targets['o/r#1']['state'], state)
+
     def test_run_here(self) -> None:
         self.rounds('main', 'laptop')
         with self.on('laptop'):
@@ -2334,6 +2393,17 @@ class TwoPcs(TempHome):
         with self.on('main'):
             self.assertEqual(daemon.draft('o/r#1')[0], 200)
         self.assertEqual(args[0], '--take')
+
+    def test_run_button_of_a_pull_request_goes_on_with_the_issue(self) -> None:
+        self.todo.update(kind='pr', mine=True, issues=['o/r#1'])
+        args = []
+        self.patch(daemon, 'spawn_session', lambda target, *a: args.extend((target, *a)))
+        rec = {'session': 's1', 'github': 'o/r#1', 'name': 'n', 'url': 'u'}
+        self.patch(daemon, 'remembered_sessions', lambda: [rec])
+        self.patch(daemon.notify_mod, 'live_session', lambda s: None)
+        with self.on('main'):
+            self.assertEqual(daemon.draft('o/r#7')[0], 200)
+        self.assertEqual((args[:3], args[-2:]), (['o/r#7', '--task', 'o/r#7'], ['--session-of', 'o/r#1']))
 
     def test_start_that_comes_to_nothing_is_told_where_it_was_asked(self) -> None:
         with self.on('laptop'):
