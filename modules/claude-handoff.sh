@@ -121,7 +121,8 @@ show_userscript_steps() {
     section "Userscript (manual, once per Chrome profile)"
     echo "  1. Restart Chrome and enable Tampermonkey if Chrome asks"
     echo "  2. chrome://extensions > Tampermonkey > Details: turn on 'Allow User Scripts'"
-    echo "  3. Open http://127.0.0.1:$PORT/claude-handoff-open.user.js and press Install"
+    echo "  3. chrome://extensions > Tampermonkey > Details: turn on \"Allow access to file URLs\","
+    echo "     then open http://127.0.0.1:$PORT/claude-handoff-open.user.js and press Install"
     echo "  Tampermonkey then updates it from the same URL."
 }
 
