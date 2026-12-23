@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Claude handoff: open in VS Code
 // @description  Moves handoff sessions (claude.ai/code/session_...) to VS Code, and shows the draft status (and a Claude button) on GitHub notifications and PR/issue pages. Needs claude-handoff-open on this PC.
-// @version      22
+// @version      23
 // @match        https://claude.ai/code/session_*
 // @match        https://github.com/*
 // @grant        GM_xmlhttpRequest
@@ -16,7 +16,7 @@
   const HEADERS = { 'X-Claude-Handoff': '1' };
   const call = (method, path, onload, onerror = () => {}) =>
     GM_xmlhttpRequest({
-      method, url: base + path, headers: HEADERS, timeout: method === 'POST' ? 30000 : 1500,
+      method, url: base + path, headers: HEADERS, timeout: method === 'POST' ? 30000 : 4500,
       onload, onerror, ontimeout: onerror,
     });
   const get = (path, onload) => call('GET', path, onload);

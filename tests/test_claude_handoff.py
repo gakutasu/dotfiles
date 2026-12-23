@@ -163,6 +163,43 @@ def issue(author: str = 'alice', assignees: tuple = (), participants: tuple = ()
     }
 
 
+class GithubCache(unittest.TestCase):
+
+    def setUp(self) -> None:
+        self.asked = []
+        self.now = 1000.0
+        for name, value in (('github_cache', {}), ('gh_login', lambda: 'me'), ('my_teams', frozenset), ('graphql',
+                                                                                                        self.graphql)):
+            patcher = mock.patch.object(daemon, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(daemon.time, 'time', lambda: self.now)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def graphql(self, targets: list) -> dict:
+        self.asked.append(list(targets))
+        return {'data': {f'r{i}': {'issueOrPullRequest': pr(state='MERGED')} for i in range(len(targets))}}
+
+    def test_asks_again_every_third_poll(self) -> None:
+        for _ in range(7):
+            self.assertEqual(daemon.github_status(['o/r#1'])['o/r#1']['state'], 'done')
+            self.now += 5
+        self.assertEqual(len(self.asked), 3)
+
+    def test_one_stale_target_refreshes_all(self) -> None:
+        daemon.github_status(['o/r#1'])
+        self.now += 5
+        daemon.github_status(['o/r#1', 'o/r#2'])
+        self.now += 10
+        daemon.github_status(['o/r#1', 'o/r#2'])
+        self.assertEqual(self.asked, [['o/r#1'], ['o/r#1', 'o/r#2']])
+
+    def test_nothing_wanted_asks_nothing(self) -> None:
+        self.assertEqual(daemon.github_status([]), {})
+        self.assertEqual(self.asked, [])
+
+
 class TaskArgs(unittest.TestCase):
 
     def args(self, item: dict) -> list[str]:

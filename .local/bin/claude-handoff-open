@@ -47,7 +47,7 @@ PATROL = HOME / '.claude' / 'patrol'
 TARGET = re.compile(r'[\w.-]+/[\w.-]+#\d+')
 WORKING_MAX = 3 * 3600
 REQUESTED = HOME / '.claude' / 'handoff' / 'requested'
-GITHUB_TTL = 60
+GITHUB_TTL = 14  # Just under three of the page's 5 s polls.
 DIALOG_TIMEOUT = 8
 OPEN_TIMEOUT = 8
 TEAMS_TTL = 3600
@@ -311,21 +311,23 @@ def graphql(targets: list[str]) -> dict:
 
 
 def github_status(targets: list[str]) -> dict:
-    """States from GitHub for the targets, cached for GITHUB_TTL seconds. Returns copies."""
+    """States from GitHub for the targets, cached for GITHUB_TTL seconds. Returns copies.
+
+    One stale target refreshes them all: a query costs the same rate limit point for one target as for ten.
+    """
     now, result = time.time(), {}
     with github_lock:
-        missing = [t for t in targets if now - github_cache.get(t, (0, None))[0] > GITHUB_TTL]
-        if missing:
-            reply = graphql(missing)
+        if any(now - github_cache.get(t, (0, None))[0] > GITHUB_TTL for t in targets):
+            reply = graphql(targets)
             scope_error = any(e.get('type') == 'INSUFFICIENT_SCOPES' for e in reply.get('errors') or [])
             if scope_error and team_fields['ok']:
                 # No read:org: team review requests cannot be read, personal ones still can.
                 team_fields['ok'] = False
-                reply = graphql(missing)
+                reply = graphql(targets)
             data = reply.get('data') or {}
             me = gh_login()
             teams = my_teams() if team_fields['ok'] else frozenset()
-            for i, t in enumerate(missing):
+            for i, t in enumerate(targets):
                 item = (data.get(f'r{i}') or {}).get('issueOrPullRequest')
                 github_cache[t] = (now, github_state(item, me, teams) if item and me else None)
         for t in targets:
