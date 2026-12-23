@@ -204,10 +204,16 @@ def start(target: str) -> str | None:
 
 
 def task_args(target: str, info: dict) -> list[str]:
-    """claude-handoff-notify's arguments. An issue assigned to me, not filed by me, is a fix, else a reply."""
+    """claude-handoff-notify's arguments, as the patrol decides them (patrol 2.4).
+
+    An issue assigned to me is a fix, or a triage when its owner is not one of ours. A reply is for
+    the rest, and for my own issue once somebody else spoke last.
+    """
     kind = info.get('kind') or 'pr'
     if kind == 'issue':
-        return ['--task', target, '--kind', 'fix' if info.get('assigned') and not info.get('mine') else 'reply']
+        if not info.get('assigned') or (info.get('mine') and info.get('state') == 'todo'):
+            return ['--task', target, '--kind', 'reply']
+        return ['--task', target, '--kind', 'fix' if notify_mod.allowed(target) else 'triage']
     return ['--task', target, '--kind', kind] + (['--mine'] if info.get('mine') else [])
 
 
@@ -542,7 +548,9 @@ def status(wanted: list[str] = ()) -> dict:
     for target, entry in targets.items():
         if entry['state'] not in ('todo', 'queued'):
             continue
-        why = clone_state(target, marked=target in marked)
+        # A fix makes its own clone, a ROS repository's too.
+        fix = task_args(target, github_cache.get(target.lower(), (0, None))[1] or {})[-1] == 'fix'
+        why = None if fix else clone_state(target, marked=target in marked)
         if why:
             text = notify_mod.NEEDS_CLONE_TEXT if why == 'needs-clone' else notify_mod.NOT_ALLOWED_TEXT
             entry.update(state='needs_clone', reason=text)

@@ -215,7 +215,11 @@ class TaskArgs(unittest.TestCase):
         self.assertEqual(self.args(issue(participants=['me'])), ['--task', 'o/r#1', '--kind', 'reply'])
 
     def test_assigned_issue_is_fix(self) -> None:
-        self.assertEqual(self.args(issue(assignees=['me'])), ['--task', 'o/r#1', '--kind', 'fix'])
+        self.assertEqual(self.args(issue(assignees=['me'])), ['--task', 'o/r#1', '--kind', 'triage'])
+        with mock.patch.object(daemon.notify_mod, 'ALLOWED_OWNERS', ('o',)):
+            self.assertEqual(self.args(issue(assignees=['me'])), ['--task', 'o/r#1', '--kind', 'fix'])
+            mine = daemon.github_state(issue(author='me', assignees=['me'], last='me'), 'me')
+            self.assertEqual(daemon.task_args('o/r#1', mine), ['--task', 'o/r#1', '--kind', 'fix'])
 
     def test_pull_requests_keep_the_old_kind(self) -> None:
         self.assertEqual(daemon.task_args('o/r#1', {
@@ -1384,6 +1388,10 @@ class NotifyMain(TempHome):
         git_clone(self.home / 'work' / 'auto' / 'r-1' / 'src' / 'r', 'git@github.com:x/r.git')
         self.assertEqual(notify.fix_place('o/r', 'o/r#1', []).why, 'taken')
         self.assertEqual(notify.fix_place('o/r', 'o/r#2', [self.home / 'work']).why, 'off-limits')
+        user = git_clone(self.home / 'ws' / 'src' / 'r', 'git@github.com:o/r.git')
+        (self.home / 'work' / 'auto' / 'r-3').mkdir()
+        (self.home / 'work' / 'auto' / 'r-3' / 'src').symlink_to(user.parent)
+        self.assertEqual(notify.fix_place('o/r', 'o/r#3', []).why, 'off-limits')
 
     def workspace(self) -> None:
         self.gh = {}
