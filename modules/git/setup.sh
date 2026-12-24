@@ -44,7 +44,7 @@ setup_lfs() {
 
 generate_ssh_key() {
     section "Generating SSH key"
-    if [ -f "$SSH_KEY" ]; then
+    if [ -f "$SSH_KEY" ] && [ -f "$SSH_KEY.pub" ]; then
         log_ok "$SSH_KEY (already exists)"
         return
     fi
@@ -52,11 +52,24 @@ generate_ssh_key() {
         request_todo "SSH 鍵を作って GitHub に登録する: sh ~/dotfiles/setup.sh git"
         return
     fi
+    if [ -f "$SSH_KEY" ]; then
+        ssh-keygen -y -f "$SSH_KEY" > "$SSH_KEY.pub.tmp"
+        mv "$SSH_KEY.pub.tmp" "$SSH_KEY.pub"
+        log_ok "restored $SSH_KEY.pub from the private key"
+        return
+    fi
     install -d -m 700 "$HOME/.ssh"
     ssh-keygen -t ed25519 -C "$(git config --global user.email)" -f "$SSH_KEY"
     log_ok "generated $SSH_KEY"
-    # So that the later clones do not stop for the passphrase.
-    [ -z "${SSH_AUTH_SOCK:-}" ] || ssh-add "$SSH_KEY" || true
+}
+
+# The claude module clones ~/ai-memory later, when nobody is there to type the
+# passphrase.
+unlock_ssh_key() {
+    can_ask && [ -f "$SSH_KEY" ] && [ -n "${SSH_AUTH_SOCK:-}" ] || return 0
+    [ ! -e "${AI_MEMORY_REPO:-$HOME/ai-memory}/.git" ] || return 0
+    ! ssh-keygen -y -P "" -f "$SSH_KEY" >/dev/null 2>&1 || return 0
+    ssh-add -T "$SSH_KEY.pub" >/dev/null 2>&1 || ssh-add "$SSH_KEY" || true
 }
 
 # GitHub's host keys from its HTTPS API, so the first ssh connection neither
@@ -121,6 +134,7 @@ use_ssh_remote() {
 
 login() {
     generate_ssh_key
+    unlock_ssh_key
     trust_github_host
     if register_ssh_key; then
         use_ssh_remote

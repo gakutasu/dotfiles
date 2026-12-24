@@ -86,6 +86,7 @@ enable_units() {
 
 check_commands() {
     section "Commands the handoff sessions need"
+    ensure_local_bin_in_path
     for cmd in claude gh code tmux python3; do
         if command -v "$cmd" >/dev/null 2>&1; then
             log_ok "$cmd"

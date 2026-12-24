@@ -10,6 +10,7 @@ Codex CLI。Claude Code の設定を Codex に写す（Claude → Codex の一�
 | 権限の `Bash(xxx *)` | `~/.codex/rules/claude.rules` |
 | `~/ai-memory` | `config.toml` の `writable_roots` |
 
+- [claude](../claude/README.md) の後に実行する（プラグインの場所を読む）
 - スキル、フック、プラグインが変わると、[systemd](../systemd/README.md) の `codex-sync` が自動で写す
 - 手で写すには `sh ~/dotfiles/setup.sh codex`
 - フックが変わった時だけ、Codex の `/hooks` で承認が要る。Codex の安全の仕組みなので自動化しない

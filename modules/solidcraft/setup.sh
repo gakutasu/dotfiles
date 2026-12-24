@@ -185,7 +185,7 @@ first_start() {
     [ ! -f "$SETTINGS" ] || return 0
     section "Starting SolidCraft once to create its settings"
     if [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
-        log_skip "no graphical session; run again from the desktop"
+        request_todo "デスクトップの端末で、もう一度: sh ~/dotfiles/setup.sh solidcraft"
         return
     fi
     ready="$(dirname "$SETTINGS")/graphics.json"
@@ -201,6 +201,12 @@ first_start() {
     rm -f "$mark"
     sleep 3
     kill "$app" 2>/dev/null || true
+    waited=0
+    while [ "$waited" -lt 20 ] && kill -0 "$app" 2>/dev/null; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    kill -KILL "$app" 2>/dev/null || true
     wait "$app" 2>/dev/null || true
     if [ -f "$SETTINGS" ]; then
         log_ok "$SETTINGS"

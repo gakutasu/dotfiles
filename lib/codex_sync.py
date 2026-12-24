@@ -112,6 +112,18 @@ def load_json(path: Path, default: dict) -> dict:
         return default
 
 
+def load_source(path: Path) -> dict:
+    """Like load_json, but a file that cannot be read stops the sync.
+
+    Taking it for empty would remove everything mirrored so far.
+    """
+    try:
+        return json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        emit('warn', f'nothing synced: cannot read {path}: {exc}')
+        sys.exit(1)
+
+
 def backup(path: Path) -> None:
     dest = Path(f"{path}.backup.{time.strftime('%Y%m%d-%H%M%S')}")
     path.rename(dest)
@@ -139,7 +151,7 @@ class Plugin:
 
 
 def enabled_plugins(settings: dict) -> Iterator[Plugin]:
-    installed = load_json(INSTALLED_PLUGINS, {}).get('plugins', {})
+    installed = load_source(INSTALLED_PLUGINS).get('plugins', {}) if INSTALLED_PLUGINS.exists() else {}
     for plugin_id, enabled in settings.get('enabledPlugins', {}).items():
         if not enabled:
             continue
@@ -370,8 +382,6 @@ def sync_hooks(settings: dict, plugins: list[Plugin], previous_digest: str | Non
         return None
     text = json.dumps({'hooks': hooks}, indent=2, ensure_ascii=False) + '\n'
     new_digest = write_owned(HOOKS_FILE, text, previous_digest, 'hooks')
-    if new_digest != previous_digest:
-        emit('todo', 'Codex を開き、/hooks で変わったフックを承認する')
     return new_digest
 
 
@@ -516,7 +526,8 @@ def sync_native_plugins(settings: dict, previous: list[str], quick: bool = False
 
 def main() -> None:
     dotfiles = Path(sys.argv[1]).resolve()
-    settings = load_json(dotfiles / '.claude' / 'settings.json', {})
+    quick = '--quick' in sys.argv[2:]
+    settings = load_source(dotfiles / '.claude' / 'settings.json')
     CODEX_HOME.mkdir(parents=True, exist_ok=True)
     # setup.sh and codex-sync.path may run this at the same time.
     lock = open(CODEX_HOME / 'claude-sync.lock', 'w')
@@ -530,9 +541,15 @@ def main() -> None:
         'skills': sync_skills(collect_skills(dotfiles, plugins), previous.get('skills', [])),
         'hooks': sync_hooks(settings, plugins, previous.get('hooks')),
         'rules': sync_rules(settings, previous.get('rules')),
-        'plugins': sync_native_plugins(settings, previous.get('plugins', []), '--quick' in sys.argv[2:]),
+        'plugins': sync_native_plugins(settings, previous.get('plugins', []), quick),
     }
     sync_memory_root()
+    changed = manifest['hooks'] is not None and manifest['hooks'] != previous.get('hooks')
+    if changed or (previous.get('hooks_untold') and not quick):
+        emit('todo', 'Codex を開き、/hooks で変わったフックを承認する')
+    # codex-sync.path can get here before the codex module of the same setup
+    # run, whose list at the end must still name the approval.
+    manifest['hooks_untold'] = quick and (changed or previous.get('hooks_untold', False))
     MANIFEST.write_text(json.dumps(manifest, indent=2) + '\n')
 
 

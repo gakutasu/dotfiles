@@ -29,21 +29,39 @@ symlink_dotfiles() {
 # installs. A failed login only warns: the module lists it again at the end.
 ask_first() {
     [ -t 0 ] || return 0
-    if [ "$ALL_MODULES" = yes ]; then
+    if may_need_sudo "$@"; then
         section "最初にまとめて入力してください(パスワード、ログイン)"
         if ! sudo -v; then
-            log_warn "sudo が使えないので中止しました"
-            exit 1
+            if [ "$ALL_MODULES" = yes ]; then
+                log_warn "sudo が使えないので中止しました"
+                exit 1
+            fi
+            log_warn "sudo なしで続けます"
         fi
+        keep_sudo_alive
     fi
-    keep_sudo_alive
+    # Ctrl-C reaches this shell too; with a handler it only ends the login.
+    trap : INT
     for name in "$@"; do
         case " $LOGIN_MODULES " in
             *" $name "*) sh "$DOTFILES_DIR/modules/$name/setup.sh" login || log_warn "$name: ログインを終えられませんでした" ;;
         esac
     done
+    trap - INT
     [ "$ALL_MODULES" = yes ] && section "入力はここまでです。あとは最後まで自動で進みます"
     return 0
+}
+
+# "." and ".." would find this very script.
+is_module() {
+    [ "${1#.}" = "$1" ] && [ -f "$DOTFILES_DIR/modules/$1/setup.sh" ]
+}
+
+may_need_sudo() {
+    for name in "$@"; do
+        is_module "$name" && grep -qE 'sudo |ensure_apt_packages|install_deb_from_url' "$DOTFILES_DIR/modules/$name/setup.sh" && return 0
+    done
+    return 1
 }
 
 # sudo forgets the password after 15 minutes, less than the installs take.
@@ -52,8 +70,14 @@ keep_sudo_alive() {
     while kill -0 "$$" 2>/dev/null; do
         sudo -n -v 2>/dev/null
         sleep 60
-    done &
+    done >/dev/null 2>&1 &
     SUDO_LOOP=$!
+}
+
+stop_sudo_loop() {
+    [ -n "$SUDO_LOOP" ] || return 0
+    kill "$SUDO_LOOP" 2>/dev/null
+    SUDO_LOOP=
 }
 
 # Run each module in its own shell so one failure (e.g. no sudo, offline)
@@ -61,7 +85,7 @@ keep_sudo_alive() {
 run_modules() {
     failed=""
     for name in "$@"; do
-        if [ ! -f "$DOTFILES_DIR/modules/$name/setup.sh" ]; then
+        if ! is_module "$name"; then
             log_warn "unknown module: $name"
             failed="$failed $name"
             continue
@@ -112,7 +136,7 @@ main() {
     DOTFILES_TODO_FILE="$(mktemp)"
     export DOTFILES_RELOGIN_FILE DOTFILES_TODO_FILE
     SUDO_LOOP=
-    trap 'rm -f "$DOTFILES_RELOGIN_FILE" "$DOTFILES_TODO_FILE"; [ -z "$SUDO_LOOP" ] || kill "$SUDO_LOOP" 2>/dev/null' EXIT
+    trap 'rm -f "$DOTFILES_RELOGIN_FILE" "$DOTFILES_TODO_FILE"; stop_sudo_loop' EXIT
     status=0
     ALL_MODULES=no
     if [ $# -eq 0 ]; then
@@ -124,6 +148,8 @@ main() {
     symlink_dotfiles
     ask_first "$@"
     run_modules "$@" || status=$?
+    # Before the reboot question, which may wait for hours.
+    stop_sudo_loop
     show_todo
     offer_reboot
     return "$status"

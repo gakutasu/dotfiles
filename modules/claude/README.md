@@ -11,6 +11,7 @@ Claude Code。AI の構成の全体は [.claude/README.md](../../.claude/README.
 | 5 | 履歴とメモリの共通化を準備 |
 | 6 | `settings.json` にあるプラグインを導入、更新 |
 
+- 一部だけ入れる時は、[nodejs](../nodejs/README.md) も入れる（プラグインが使う）
 - プラグインの変更は、Claude Code の再起動か `/reload-plugins` で効く
 
 ## 履歴とメモリの共通化

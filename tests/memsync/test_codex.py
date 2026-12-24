@@ -271,6 +271,53 @@ class CodexSyncNativePluginsTest(unittest.TestCase):
         self.assertIn('no answer', out)
 
 
+class CodexSyncMainTest(TmpCase):
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.settings = self.tmp / 'dotfiles/.claude/settings.json'
+        self.settings.parent.mkdir(parents=True)
+        self.write_hook('one')
+        codex_home = self.tmp / 'codex'
+        for name, value in (
+            ('CODEX_HOME', codex_home),
+            ('HOOKS_FILE', codex_home / 'hooks.json'),
+            ('RULES_FILE', codex_home / 'claude.rules'),
+            ('CONFIG_FILE', codex_home / 'config.toml'),
+            ('MANIFEST', codex_home / 'claude-sync.json'),
+            ('LEGACY_CODEX_SKILLS', codex_home / 'skills'),
+            ('AGENTS_SKILLS', self.tmp / 'agents'),
+            ('MEMORY_REPO', self.tmp / 'none'),
+            ('INSTALLED_PLUGINS', self.tmp / 'installed_plugins.json'),
+            ('sync_native_plugins', lambda *_: []),
+        ):
+            patcher = mock.patch.object(codex_sync, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def write_hook(self, command: str) -> None:
+        hooks_json = {'Stop': [{'hooks': [{'type': 'command', 'command': command}]}]}
+        self.settings.write_text(json.dumps({'hooks': hooks_json}))
+
+    def todo(self, *args: str) -> bool:
+        argv = ['codex_sync.py', str(self.tmp / 'dotfiles'), *args]
+        with mock.patch.object(codex_sync.sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()) as out:
+            codex_sync.main()
+        return '\ntodo\t' in '\n' + out.getvalue()
+
+    def test_an_approval_found_by_the_quick_run_is_told_once_more_by_the_full_run(self) -> None:
+        runs = [self.todo('--quick'), self.todo('--quick'), self.todo(), self.todo()]
+        self.assertEqual(runs, [True, False, True, False])
+
+    def test_a_broken_settings_file_changes_nothing(self) -> None:
+        self.todo()
+        before = codex_sync.HOOKS_FILE.read_text()
+        self.settings.write_text('{"hooks": ')
+        with self.assertRaises(SystemExit):
+            self.todo('--quick')
+        self.assertEqual(codex_sync.HOOKS_FILE.read_text(), before)
+
+
 class CodexSyncMemoryRootTest(TmpCase):
 
     def setUp(self) -> None:

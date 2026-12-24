@@ -12,7 +12,7 @@ git clone https://github.com/gakutasu/dotfiles.git ~/dotfiles
 sh ~/dotfiles/setup.sh
 ```
 
-- 入力は最初だけ。sudo のパスワード、SSH 鍵、GitHub・Claude・Codex のログイン（済んだものは聞かない）
+- 入力は最初だけ。sudo のパスワード、SSH 鍵、GitHub・Claude・Codex のログイン（済んだものは聞かない。Ctrl-C で飛ばせる）
 - 手作業が残った時は、最後に表示される
 - 何度実行してもよい。アプリの更新も同じコマンド
 - 元の設定ファイルは `*.backup.<日時>` に残る
@@ -20,7 +20,7 @@ sh ~/dotfiles/setup.sh
 一部だけ入れる時は、名前を並べる。
 
 ```sh
-sh ~/dotfiles/setup.sh claude codex
+sh ~/dotfiles/setup.sh vscode ros2
 ```
 
 ## モジュール

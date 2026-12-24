@@ -8,6 +8,9 @@ ROS 2 と、ビルド用のコマンド。
 - ripvcs（`rv`）: `~/.local/bin/rv`
 - 設定: `cyclonedds.xml`、`ros2_alias.sh`、CycloneDDS 用の sysctl
 
+- システムの言語（`LANG`）が `en_US.UTF-8` になる
+- 入れた後は、新しい端末を開くと使える
+
 distro は、その Ubuntu 向けの LTS を自動で選ぶ（24.04 なら jazzy）。変えるには:
 
 ```sh

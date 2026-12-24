@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MODULES = sorted(p.parent.name for p in ROOT.glob('modules/*/setup.sh'))
 
 STUB_SUDO = '#!/bin/sh\n[ "$1" = -n ] || echo "sudo $*" >>"$LOG"\nexit ${SUDO_EXIT:-0}\n'
+# Stubs stay clear of the words setup.sh looks for to tell whether sudo is needed.
 STUB_MODULE = """#!/bin/sh
 . "$(dirname "$0")/../../lib/common.sh"
 asks=no
@@ -88,11 +89,13 @@ class SetupRunTest(unittest.TestCase):
                                     env=full_env,
                                     stdout=f,
                                     stdin=slave if tty else subprocess.DEVNULL,
-                                    timeout=30).returncode
+                                    timeout=30,
+                                    start_new_session=True).returncode
         os.close(slave)
         return status, out.read_text(), self.log.read_text().splitlines()
 
     def test_everything_is_asked_before_the_first_module(self) -> None:
+        self.script(self.repo / 'modules/vlc/setup.sh', STUB_MODULE + '# ensure_apt_packages\n')
         status, out, log = self.run_setup()
         self.assertEqual(status, 0, out)
         self.assertEqual(log[:4], ['sudo -v', 'git login asks=yes', 'claude login asks=yes', 'codex login asks=yes'])
@@ -107,7 +110,26 @@ class SetupRunTest(unittest.TestCase):
         _, _, log = self.run_setup('vlc', 'codex')
         self.assertEqual(log, ['codex login asks=yes', 'vlc run asks=no', 'codex run asks=no'])
 
+    def test_named_modules_that_use_sudo_ask_first_and_go_on_without_it(self) -> None:
+        self.script(self.repo / 'modules/vlc/setup.sh', STUB_MODULE + '# ensure_apt_packages\n')
+        for code in ('0', '1'):
+            self.log.write_text('')
+            _, _, log = self.run_setup('codex', 'vlc', SUDO_EXIT=code)
+            self.assertEqual(log, ['sudo -v', 'codex login asks=yes', 'codex run asks=no', 'vlc run asks=no'])
+
+    def test_ctrl_c_skips_one_login_only(self) -> None:
+        self.script(self.repo / 'modules/git/setup.sh', STUB_MODULE + '[ "${1:-}" != login ] || kill -INT 0\n')
+        status, out, log = self.run_setup('git', 'codex')
+        self.assertEqual(status, 0, out)
+        self.assertEqual(log, ['git login asks=yes', 'codex login asks=yes', 'git run asks=no', 'codex run asks=no'])
+
+    def test_a_path_is_not_a_module(self) -> None:
+        status, out, log = self.run_setup('..')
+        self.assertEqual((status, log), (1, []))
+        self.assertIn('unknown module: ..', out)
+
     def test_refused_sudo_stops_before_any_module(self) -> None:
+        self.script(self.repo / 'modules/vlc/setup.sh', STUB_MODULE + '# ensure_apt_packages\n')
         status, _, log = self.run_setup(SUDO_EXIT='1')
         self.assertEqual((status, log), (1, ['sudo -v']))
 

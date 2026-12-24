@@ -41,13 +41,16 @@ raise_inotify_watches() {
     section "Raising the inotify watch limit (requires sudo)"
     src="$DOTFILES_DIR/etc/sysctl.d/60-inotify-watches.conf"
     dest="/etc/sysctl.d/60-inotify-watches.conf"
-    if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then
-        log_ok "$dest -> $src (already linked)"
+    if cmp -s "$src" "$dest"; then
+        log_ok "$dest (up to date)"
         return
     fi
-    sudo ln -sf "$src" "$dest"
-    log_link "$dest -> $src"
-    sudo sysctl -q -p "$dest"
+    # Copied, not linked, so that only root can change a kernel setting.
+    if sudo install -m 644 "$src" "$dest" && sudo sysctl -q -p "$dest"; then
+        log_ok "$dest installed"
+    else
+        log_warn "the inotify limit stays at $(sysctl -n fs.inotify.max_user_watches)"
+    fi
 }
 
 enable_units() {

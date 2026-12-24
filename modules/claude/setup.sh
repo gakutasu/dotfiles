@@ -79,9 +79,14 @@ setup_memory_repo() {
         log_move "existing $MEMORY_REPO_DIR => $aside"
         mv "$MEMORY_REPO_DIR" "$aside"
     fi
+    # BatchMode: fail rather than wait for a passphrase in an unattended run.
+    if [ -n "${DOTFILES_UNATTENDED:-}" ]; then
+        GIT_SSH_COMMAND="ssh -o BatchMode=yes"
+        export GIT_SSH_COMMAND
+    fi
     if ! out="$(git clone --quiet "$MEMORY_REPO_URL" "$MEMORY_REPO_DIR" 2>&1)"; then
         log_cli_failure "git clone $MEMORY_REPO_URL" "$out"
-        log_skip "memory sync stays off until this clone works (is this machine's SSH key on GitHub?)"
+        request_todo "メモリの共有を始める(SSH 鍵を GitHub に登録してから): sh ~/dotfiles/setup.sh claude"
         if [ -n "$aside" ]; then
             rmdir "$MEMORY_REPO_DIR" 2>/dev/null || true
             if [ -e "$MEMORY_REPO_DIR" ]; then
