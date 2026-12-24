@@ -1168,6 +1168,18 @@ class Questions(TempHome):
         outcome = notify.wait_for_question(1, 's', self.home, timeout=60)
         return outcome, len(steps) - len(list(polls))
 
+    def test_background_work_that_ends_within_a_turn(self) -> None:
+        f = self.home / 't.jsonl'
+        started = self.result('Command running in background with ID: b1. Output is being written to: /tmp/x')
+        text = json.loads(self.notification('b1', 'completed'))['message']['content']
+        for prompt in (text, [{'type': 'text', 'text': text}] if isinstance(text, str) else text):
+            queued = {'type': 'attachment', 'attachment': {'type': 'queued_command', 'prompt': prompt}}
+            f.write_text('\n'.join([started, json.dumps(queued)]))
+            self.assertEqual(notify.read_transcript(f).background, frozenset())
+        other = {'type': 'attachment', 'attachment': {'type': 'file', 'prompt': None}}
+        f.write_text('\n'.join([started, json.dumps(other)]))
+        self.assertEqual(notify.read_transcript(f).background, {'b1'})
+
     def test_background_work_of_an_earlier_process_does_not_count(self) -> None:
         result = {'type': 'tool_result', 'content': 'Command running in background with ID: b1'}
         entry = {'timestamp': '2026-12-23T00:00:10.000Z', 'message': {'role': 'user', 'content': [result]}}

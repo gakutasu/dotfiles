@@ -832,8 +832,12 @@ def read_transcript(path: pathlib.Path | None, since: float = 0) -> Transcript:
             continue
         if since and entry_time(entry) < since:
             continue
-        if message.get('role') == 'user' and '<task-notification>' in block_text(content):
-            running -= set(BG_ENDED.findall(block_text(content)))
+        # The end of background work comes as a message, or within a turn that is still going on as an attachment.
+        queued = entry.get('attachment')
+        queued = queued.get('prompt') if isinstance(queued, dict) and queued.get('type') == 'queued_command' else None
+        for text in (block_text(content) if message.get('role') == 'user' else '', block_text(queued)):
+            if '<task-notification>' in text:
+                running -= set(BG_ENDED.findall(text))
         for block in content if isinstance(content, list) else []:
             if not isinstance(block, dict):
                 continue
