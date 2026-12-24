@@ -78,7 +78,8 @@ GITHUB_FIELDS = """__typename
   closingIssuesReferences(first: 5) { nodes { number repository { nameWithOwner } } }
   reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login }%s } } }
   reviews(last: 1) { nodes { author { login } submittedAt } }
-  latestReviews(first: 50) { nodes { author { login } state } }
+  myReviews: reviews(last: 1, author: "%s", states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) {
+    nodes { state } }
   pendingReviews: reviews(first: 20, states: [PENDING]) { nodes { fullDatabaseId author { login } } }
   comments(last: 1) { nodes { author { login } createdAt } }
   commits(last: 1) { nodes { commit { committedDate } } } participants(first: 50) { nodes { login } } }
@@ -118,7 +119,11 @@ RESULT_MAX = 600
 # A claim without a session: the start may still be cloning. Later on, moving to VS Code takes a moment.
 CLAIM_GRACE = 1200
 GONE_MIN = 60
-START_FAILED = {4: 'GitHub に届かず、始められませんでした。', 5: 'ほかの PC が先に始めていました。'}
+START_FAILED = {
+    3: 'clone が無く、始められませんでした。',
+    4: 'GitHub に届かず、始められませんでした。',
+    5: 'ほかの PC が先に始めていました。',
+}
 PEER_STALE = 180
 sync_wake = threading.Event()
 
@@ -389,10 +394,10 @@ def github_state(item: dict, me: str, teams: frozenset = frozenset(), target: st
     author = (item.get('author') or {}).get('login')
     base = {'kind': 'pr' if item['__typename'] == 'PullRequest' else 'issue', 'mine': author == me}
     if base['kind'] == 'pr':
-        latest = (item.get('latestReviews') or {}).get('nodes') or []
         pending = (item.get('pendingReviews') or {}).get('nodes') or []
         by_me = lambda n: (n.get('author') or {}).get('login') == me  # noqa: E731
-        base['reviewed'] = any(by_me(n) and n.get('state') != 'PENDING' for n in latest)
+        # Not latestReviews: GitHub leaves me out of it once my review is requested again.
+        base['reviewed'] = bool(nodes(item, 'myReviews'))
         # BigInt, a string: REST review ids no longer fit databaseId (Int).
         base['pending_reviews'] = [str(n.get('fullDatabaseId')) for n in pending if by_me(n)]
         number = issue_number(item.get('headRefName'))
@@ -457,7 +462,7 @@ def github_state(item: dict, me: str, teams: frozenset = frozenset(), target: st
 
 def graphql(targets: list[str]) -> dict:
     parts = []
-    fields = GITHUB_FIELDS % (TEAM_FRAGMENT if team_fields['ok'] else '', FIX_FIELDS, FIX_FIELDS)
+    fields = GITHUB_FIELDS % (TEAM_FRAGMENT if team_fields['ok'] else '', gh_login(), FIX_FIELDS, FIX_FIELDS)
     for i, t in enumerate(targets):
         repo, num = t.split('#')
         owner, name = repo.split('/')

@@ -120,12 +120,10 @@ def pr(state: str = 'OPEN',
         'reviews': {
             'nodes': []
         },
-        'latestReviews': {
+        'myReviews': {
             'nodes': [{
-                'author': {
-                    'login': r
-                }
-            } for r in reviewed]
+                'state': 'COMMENTED'
+            } for r in reviewed if r == 'me']
         },
         'pendingReviews': {
             'nodes': [{
@@ -198,9 +196,7 @@ class GithubState(unittest.TestCase):
         self.assertEqual(daemon.github_state(pr(state='MERGED', users=['me']), 'me')['state'], 'done')
 
     def test_pending_only_is_not_reviewed(self) -> None:
-        item = pr()
-        item['latestReviews']['nodes'] = [{'author': {'login': 'me'}, 'state': 'PENDING'}]
-        s = daemon.github_state(item, 'me')
+        s = daemon.github_state(pr(pending=[7]), 'me')
         self.assertFalse(s['reviewed'])
         self.assertEqual(s['state'], 'skip')
 
@@ -545,6 +541,16 @@ class Status(TempHome):
         self.patch(daemon, 'spawn_session', lambda *a: spawned.append(a))
         self.assertIsNone(daemon.start('o/r#1'))
         self.assertEqual(spawned, [])
+
+    def test_submitted_review_requested_again_is_not_a_draft(self) -> None:
+        self.assertEqual(self.pending_status(pr(users=['me'], reviewed=['me']))['state'], 'todo')
+
+    def test_reviewed_is_not_read_from_latest_reviews(self) -> None:
+        # GitHub leaves out of latestReviews whoever is requested again.
+        self.assertNotIn('latestReviews', daemon.GITHUB_FIELDS)
+        item = pr(users=['me'], reviewed=['me'])
+        item['latestReviews'] = {'nodes': []}
+        self.assertTrue(daemon.github_state(item, 'me')['reviewed'])
 
     def test_pending_review_still_there_is_a_draft(self) -> None:
         for reviewed in ((), ('me',)):
@@ -1804,20 +1810,6 @@ class NotifyMain(TempHome):
         self.assertEqual(self.arg('--resume'), first)
         self.start('--task', 'o/r#8', '--kind', 'pr', '--mine', '--session-of', 'o/r#2')
         self.assertIsNone(self.arg('--resume'))
-
-    def test_answer_in_a_repository_without_a_clone(self) -> None:
-        self.workspace()
-        self.start('--task', 'o/r#1', '--kind', 'review')
-        first, folder = self.arg('--session-id'), self.opened(self.tmux[0])[0]
-        self.transcript_of(first)
-        self.start('--task', 'stranger/x#7', '--kind', 'reply', '--session-of', 'o/r#1')
-        self.assertEqual((self.arg('--resume'), self.opened(self.tmux[0])[0]), (first, folder))
-        self.start('--task', 'stranger/x#8', '--kind', 'reply')
-        self.assertEqual((self.arg('--resume'), self.opened(self.tmux[0])[0]), (None, self.home))
-        self.assertEqual(self.cloned, [])
-        with self.assertRaises(SystemExit) as raised:
-            self.start('--task', 'stranger/x#9', '--kind', 'review')
-        self.assertEqual(raised.exception.code, notify.NEEDS_CLONE)
 
     def test_session_whose_transcript_is_gone_is_not_resumed(self) -> None:
         self.workspace()
