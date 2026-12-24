@@ -190,10 +190,10 @@ def memo_targets(path: pathlib.Path) -> list[str]:
     return [min(hits)[1]] if hits else []
 
 
-def open_memos(memos: pathlib.Path | None = None) -> dict:
+def open_memos(memos: pathlib.Path | None = None, names: str = '*.md') -> dict:
     """Open handoff memos by the GitHub targets they cover (lower case)."""
     result = {}
-    for memo in sorted((memos or MEMOS).glob('*.md')):
+    for memo in sorted((memos or MEMOS).glob(names)):
         if frontmatter(memo).get('status') != 'open':
             continue
         for target in memo_targets(memo):

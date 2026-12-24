@@ -74,7 +74,7 @@ SETTLED = ('done', 'pr', 'handled')
 FIX_FIELDS = 'number url state mergedAt headRefName author { login } repository { nameWithOwner }'
 GITHUB_FIELDS = """__typename
 ... on PullRequest {
-  state author { login } headRefName
+  state isDraft author { login } headRefName
   closingIssuesReferences(first: 5) { nodes { number repository { nameWithOwner } } }
   reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login }%s } } }
   reviews(last: 1) { nodes { author { login } submittedAt } }
@@ -419,15 +419,20 @@ def github_state(item: dict, me: str, teams: frozenset = frozenset(), target: st
         for c in item['commits']['nodes']:
             events.append((c['commit']['committedDate'], author))
         requested = {reviewer_of(n) for n in item['reviewRequests']['nodes']}
+        team = next((r[5:] for r in sorted(filter(None, requested)) if r.startswith('team:') and r[5:] in teams), None)
+        if not base['mine'] and item.get('isDraft'):
+            involved = me in requested or team or base['reviewed'] or base['pending_reviews']
+            state = 'waiting' if involved else 'skip'
+            return {**base, 'state': state, 'reason': 'Draft（相手の作業中）', 'final': True, 'theirs': True}
         if me in requested:
             return {**base, 'state': 'todo', 'reason': 'レビュー依頼'}
-        team = next((r[5:] for r in sorted(filter(None, requested)) if r.startswith('team:') and r[5:] in teams), None)
         if team:
             return {**base, 'state': 'todo', 'reason': f'チームにレビュー依頼（{team}）'}
         # On someone else's pull request only a review request is my turn, whatever was pushed since.
         if not base['mine']:
             if base['reviewed']:
-                return {**base, 'state': 'waiting', 'reason': 'レビュー済み（再依頼待ち）', 'final': True}
+                base.update(final=True, theirs=True)
+                return {**base, 'state': 'waiting', 'reason': 'レビュー済み（再依頼待ち）'}
             return {**base, 'state': 'skip', 'reason': 'レビュー依頼なし', 'final': True}
     assigned = base.get('assigned', False)
     newest = max(events) if events else ('', author)
@@ -774,6 +779,7 @@ def status(wanted: list[str] = ()) -> dict:
             targets[key.lower()] = {'state': state, **extra}
 
     memos, still_open = open_memos(), {}
+    answers = notify_mod.open_memos(notify_mod.MEMOS, '*-reply.md')
     for f in STATE.glob('*.json'):
         rec = load_json(f, {})
         if not isinstance(rec, dict) or not rec.get('github'):
@@ -867,6 +873,10 @@ def status(wanted: list[str] = ()) -> dict:
     for target, entry in from_github.items():
         final = entry.pop('final', False)
         own = entry.pop('own', False)
+        # A review not submitted yet waits with the author; an answer to them does not.
+        if entry.pop('theirs', False) and target not in answers and targets.get(target,
+                                                                                {}).get('state') in ('ready', 'draft'):
+            targets[target].update(state='waiting', reason=f"{entry['reason']}。未投稿の下書きあり")
         # Waiting for the patrol is only for a review requested from me.
         if final and targets.get(target, {}).get('state') == 'queued':
             del targets[target]

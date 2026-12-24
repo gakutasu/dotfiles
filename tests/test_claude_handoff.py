@@ -103,12 +103,14 @@ def pr(state: str = 'OPEN',
        users: tuple = (),
        teams: tuple = (),
        reviewed: tuple = (),
-       pending: tuple = ()) -> dict:
+       pending: tuple = (),
+       draft: bool = False) -> dict:
     nodes = [{'requestedReviewer': {'login': u}} for u in users]
     nodes += [{'requestedReviewer': {'slug': s, 'organization': {'login': o}}} for o, s in teams]
     return {
         '__typename': 'PullRequest',
         'state': state,
+        'isDraft': draft,
         'author': {
             'login': author
         },
@@ -545,8 +547,26 @@ class Status(TempHome):
         self.assertEqual(spawned, [])
 
     def test_pending_review_still_there_is_a_draft(self) -> None:
-        self.assertEqual(self.pending_status(pr(reviewed=['me'], pending=[6425115315]))['state'], 'draft')
-        self.assertEqual(self.pending_status(pr(users=['me']))['state'], 'draft')
+        for reviewed in ((), ('me',)):
+            item = pr(users=['me'], reviewed=reviewed, pending=[6425115315])
+            self.assertEqual(self.pending_status(item)['state'], 'draft')
+
+    def test_draft_waits_while_it_is_the_turn_of_the_author(self) -> None:
+        for item in (pr(reviewed=['me'], pending=[6425115315]), pr(teams=[('o', 'x')],
+                                                                   draft=True), pr(users=['me'], draft=True)):
+            entry = self.pending_status(item)
+            # The way to the draft stays.
+            self.assertEqual((entry['state'], entry['start']), ('waiting', True))
+            self.assertIn('未投稿の下書きあり', entry['reason'])
+            self.assertNotIn('theirs', entry)
+        # My own pull request is a draft of mine.
+        self.assertNotIn('theirs', daemon.github_state(pr(author='me', users=['x'], draft=True), 'me'))
+        # They asked something: the answer waits for me, whoever has the turn on the review.
+        memo = self.home / 'memos' / 'x-reply.md'
+        memo.write_text('---\nstatus: open\ngithub: o/r#1\n---\n')
+        self.assertEqual(self.pending_status(item)['state'], 'draft')
+        memo.write_text('---\nstatus: done\ngithub: o/r#1\n---\n')
+        self.assertEqual(self.pending_status(item)['state'], 'waiting')
 
     def test_unknown_github_state_keeps_the_draft(self) -> None:
         target = 'o/r#1'
