@@ -124,7 +124,8 @@ _ros_pkg_complete() {
 complete -F _ros_pkg_complete cb rosclean
 
 
-REAL_ROSDEP="$(command -v rosdep)"
+# type -P skips the function below when this file is sourced again.
+REAL_ROSDEP="$(type -P rosdep)"
 rosdep() {
     local sub="$1"
     shift
