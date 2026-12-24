@@ -3,7 +3,13 @@
 # ROS2 default workspace path
 ROS_WS=~/ros
 export _colcon_cd_root=$ROS_WS
-source $ROS_WS/install/setup.bash
+# The workspace loads /opt/ros by itself, so load that only without a workspace.
+if [ -f "$ROS_WS/install/setup.bash" ]; then
+    source "$ROS_WS/install/setup.bash"
+else
+    ros2_setup_bash=$(find /opt/ros -maxdepth 2 -name setup.bash 2>/dev/null | head -n 1)
+    [ -n "$ros2_setup_bash" ] && source "$ros2_setup_bash"
+fi
 
 # _ros_pids: own processes that have a ROS or Gazebo library loaded. Command
 # lines are no guide: "ros" is in "microsoft" and in any text that names a path.

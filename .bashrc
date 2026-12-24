@@ -173,8 +173,26 @@ _setup_sh_complete() {
 complete -o default -F _setup_sh_complete setup.sh sh
 
 # ROS2
-ros2_setup_bash=$(find /opt/ros -maxdepth 2 -name setup.bash | head -n 1)
-[ -n "$ros2_setup_bash" ] && source "$ros2_setup_bash"
+# The ROS and colcon setup files call this once per command, and each call starts
+# Python. Keep the output until argcomplete changes; ctime, because apt keeps
+# the old mtime of a file.
+register-python-argcomplete() {
+    local tool cache stamp saved out
+    tool=$(type -P register-python-argcomplete) || return
+    cache=~/.cache/argcomplete/${*//\//_}
+    stamp="# $(stat -Lc %Z.%Y.%s "$tool" /usr/lib/python3/dist-packages/argcomplete/shell_integration.py 2>/dev/null | tr '\n' ' ')"
+    if [ -f "$cache" ]; then
+        saved=$(<"$cache")
+        if [ "${saved%%$'\n'*}" = "$stamp" ]; then
+            printf '%s\n' "$saved"
+            return
+        fi
+    fi
+    out=$("$tool" "$@") || return
+    printf '%s\n' "$out"
+    # Through a temporary file, for terminals that open at the same time.
+    mkdir -p "${cache%/*}" && printf '%s\n' "$stamp" "$out" >"$cache.$$" && mv "$cache.$$" "$cache"
+}
 source /usr/share/vcstool-completion/vcs.bash
 # BEGIN ANSIBLE MANAGED BLOCK FOR ROS2 ENV
 export ROS_DOMAIN_ID=31
