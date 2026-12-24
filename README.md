@@ -2,7 +2,7 @@
 
 Ubuntu の PC を、コマンド 1 つでいつもの環境にする。
 
-<img src="docs/images/setup.svg" alt="setup.sh の流れ。最初に入力をまとめて済ませ、あとは自動で進み、最後に残りの手作業が出る" width="720">
+<img src="docs/images/architecture.svg" alt="構成図。GitHub の dotfiles を PC に clone し、setup.sh が AI、アプリ、開発、本体の設定をまとめて入れる。ai-memory は AI と自動で同期し、スマホに通知し、ロボットを自動でマウントする" width="880">
 
 ## 導入
 
