@@ -27,7 +27,11 @@
       (document.body || document.documentElement).appendChild(el);
       setTimeout(() => el.remove(), 8000);
     };
-    if (id) get(`/has?id=${id}`, (res) => {
+    // Another copy of this script, installed twice in Tampermonkey, is at it.
+    const { dataset } = document.documentElement;
+    if (!id || dataset.claudeHandoff === id) return;
+    dataset.claudeHandoff = id;
+    get(`/has?id=${id}`, (res) => {
       if (res.status !== 200) return;
       note('VS Code へ移しています…');
       post(`/open?id=${id}`, (text, ok) => {
@@ -161,6 +165,34 @@
   const closeMenu = () => { menu?.remove(); menu = null; };
   document.addEventListener('click', (e) => menu && !menu.contains(e.target) && closeMenu(), { capture: true, signal });
   document.addEventListener('keydown', (e) => e.key === 'Escape' && closeMenu(), { signal });
+
+  const stop = () => {
+    life.abort();
+    closeMenu();
+    card?.remove();
+    document.querySelectorAll('.chb-slot, .claude-handoff-btn, #chb-style').forEach((el) => el.remove());
+  };
+
+  // Two copies of this script (installed twice in Tampermonkey) replace each other's labels without end, which
+  // hangs the page. The first to notice stops, and the other one starts counting afresh so that it stays.
+  const ALONE = 'claude-handoff-alone';
+  let changes = new Map();
+  document.addEventListener(ALONE, () => { changes = new Map(); }, { signal });
+  // Count a change of the label. Whether this copy has stopped over it.
+  const contested = (label) => {
+    const now = performance.now();
+    const c = changes.get(label);
+    if (!c || now - c.since > 1000) {
+      changes.set(label, { since: now, count: 1 });
+      return false;
+    }
+    c.count += 1;
+    if (c.count <= 20) return false;
+    stop();
+    document.dispatchEvent(new Event(ALONE));
+    console.warn('Claude handoff: labels keep changing, so this copy stops. Is it installed twice in Tampermonkey?');
+    return true;
+  };
 
   // Ask which PC runs it: [text, why not, what to do] each.
   const showMenu = (el, items) => {
@@ -336,7 +368,8 @@
       const s = status.targets[target] || (id && status.notifs[id]);
       const key = s ? JSON.stringify(s) : '';
       const old = row.querySelector('.claude-handoff-btn');
-      if (old && old.dataset.key === key) continue;
+      if (old ? old.dataset.key === key : !s) continue;
+      if (contested(target)) return;
       (old?.closest('.chb-slot') || old)?.remove();
       if (!s) continue;
       const b = badge(s);
@@ -352,7 +385,8 @@
       const s = status.targets[target];
       const key = s ? JSON.stringify(s) : '';
       const old = row.querySelector('.claude-handoff-btn');
-      if (old && old.dataset.key === key) continue;
+      if (old ? old.dataset.key === key : !s) continue;
+      if (contested(target)) return;
       (old?.closest('.chb-slot') || old)?.remove();
       if (!s) continue;
       const b = badge(s);
@@ -368,7 +402,9 @@
     const s = status.targets[ref(location.href)];
     const title = document.querySelector('.gh-header-title, [data-component="TitleArea"] h1, bdi.markdown-title');
     const shown = document.querySelector('.claude-handoff-btn[data-page]');
-    if (shown && shown.dataset.key !== JSON.stringify(s)) shown.remove();
+    const stale = shown && shown.dataset.key !== JSON.stringify(s);
+    if ((stale || (s && title && !shown)) && contested('page')) return;
+    if (stale) shown.remove();
     if (s && title && !document.querySelector('.claude-handoff-btn[data-page]')) {
       const b = badge(s);
       b.dataset.key = JSON.stringify(s);
@@ -391,10 +427,7 @@
       status = JSON.parse(res.responseText);
       script ??= status.script;
       if (status.script !== script && typeof restart === 'function') {
-        life.abort();
-        closeMenu();
-        card?.remove();
-        document.querySelectorAll('.chb-slot, .claude-handoff-btn, #chb-style').forEach((el) => el.remove());
+        stop();
         restart();
         return;
       }

@@ -1,5 +1,7 @@
+import concurrent.futures
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -87,6 +89,69 @@ class Loader(unittest.TestCase):
         self.assertEqual(self.load(ask % 'http://127.0.0.1:47613/status')['outside'], 'http://127.0.0.1:47613/status')
         for url in ('http://127.0.0.1:8080/x', 'http://127.0.0.1:476130/x', 'https://example.com/'):
             self.assertEqual(self.load(ask % url)['outside'], 'none')
+
+
+# A page with one notification and copies of the body, whose daemon answers each request after the given time.
+TWICE = """<!DOCTYPE html><html><head><script>
+const answers = %s, seen = [];
+const GM_xmlhttpRequest = (o) => {
+  const [ms, state] = answers.shift() || [];
+  if (state) setTimeout(() => o.onload({ status: 200, responseText: JSON.stringify(
+    { targets: { 'a/b#1': { state } }, notifs: {}, pc: { dev: true }, script: 'x' }) }), ms);
+};
+console.warn = (text) => seen.push(text);
+</script></head><body><ul><li class="notifications-list-item">
+<a class="notification-list-item-link" href="https://github.com/a/b/pull/1"><p>a/b #1</p></a></li></ul>%s<script>
+setTimeout(() => { document.title = [document.querySelectorAll('.chb').length, seen.length].join(); }, 1500);
+</script></body></html>"""
+BODY = tampermonkey.SOURCE.with_name('claude-handoff-open.js')
+
+
+class InstalledTwice(unittest.TestCase):
+
+    @unittest.skipUnless(shutil.which('google-chrome'), 'needs google-chrome')
+    def test_one_copy_gives_way(self) -> None:
+        body = BODY.read_text()
+        # A copy from before the guard.
+        old = re.sub(r"contested\((target|'page')\)", 'false', body)
+        self.assertNotEqual(old, body)
+        same, other = [[100, 'ready'], [300, 'ready']], [[100, 'ready'], [300, 'waiting']]
+        cases = [('one', [body], same, '1,0')]
+        cases += [(f'{name} {i}', copies, answers, '1,1')
+                  for name, copies in (('both', [body, body]), ('old first', [old, body]), ('old last', [body, old]))
+                  for i, answers in enumerate((same, same[::-1], other))]
+
+        def title(copies: list[str], answers: list) -> str:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                page = pathlib.Path(tmp) / 'page.html'
+                page.write_text(TWICE % (json.dumps(answers), ''.join(f'<script>{c}</script>' for c in copies)))
+                try:
+                    out = subprocess.run([
+                        'google-chrome', '--headless=new', '--disable-gpu', '--no-first-run',
+                        f'--user-data-dir={tmp}/profile', '--virtual-time-budget=3000', '--dump-dom', page.as_uri()
+                    ], capture_output=True, text=True, timeout=20).stdout  # yapf: disable
+                except subprocess.TimeoutExpired:
+                    return 'hung'
+            return re.search('<title>(.*?)</title>', out)[1]
+
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            titles = list(pool.map(lambda c: title(c[1], c[2]), cases))
+        self.assertEqual({c[0]: t for c, t in zip(cases, titles)}, {c[0]: c[3] for c in cases})
+
+    @unittest.skipUnless(shutil.which('node'), 'needs node')
+    def test_session_is_moved_once(self) -> None:
+        run = """
+        const body = require('fs').readFileSync(process.argv[1], 'utf8');
+        const asked = [], root = { dataset: {} };
+        const tab = { hostname: 'claude.ai', pathname: '/code/session_a1' };
+        for (let i = 0; i < 2; i += 1) {
+          new Function('GM_xmlhttpRequest', 'location', 'document', body)(
+            (o) => asked.push(o.url), tab, { documentElement: root });
+        }
+        console.log(asked.join());
+        """
+        out = subprocess.run(['node', '-e', run, str(BODY)], capture_output=True, text=True, check=True)
+        self.assertEqual(out.stdout.strip(), 'http://127.0.0.1:47613/has?id=session_a1')
 
 
 class Tampermonkey(unittest.TestCase):
