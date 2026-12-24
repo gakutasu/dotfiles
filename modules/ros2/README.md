@@ -1,0 +1,30 @@
+# ros2
+
+ROS 2 と、ビルド用のコマンド。
+
+## 入るもの
+
+- `ros-<distro>-desktop`、`ros-dev-tools`、CycloneDDS、colcon の拡張、vcstool、`rosdep`
+- ripvcs（`rv`）: `~/.local/bin/rv`
+- 設定: `cyclonedds.xml`、`ros2_alias.sh`、CycloneDDS 用の sysctl
+
+distro は、その Ubuntu 向けの LTS を自動で選ぶ（24.04 なら jazzy）。変えるには:
+
+```sh
+ROS_DISTRO=<名前> sh ~/dotfiles/setup.sh ros2
+```
+
+## コマンド
+
+ワークスペースの中なら、どこからでも使える。
+
+| コマンド | 動き |
+|---|---|
+| `cb` | ワークスペース全体をビルド |
+| `cb <パッケージ>` | 指定したパッケージを、依存ごとビルド |
+| `cbt` | 今いるパッケージを、依存ごとビルド（`package.xml` のある場所で） |
+| `rosclean [パッケージ]` | ビルド結果を消す |
+| `rosdep install` | 足りない依存を入れる |
+| `rossource` | ワークスペースを読み込む |
+| `rtop` | ROS のノード名が出る htop |
+| `roskill` | コマンド行に `ros` を含むプロセスをすべて強制終了。`microsoft` なども止まるので注意 |

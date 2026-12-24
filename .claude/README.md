@@ -46,7 +46,7 @@ flowchart LR
 | 離席中の自走 | 対話のセッション | ユーザーがいない間、頼まれた作業を進める | `skills/away/` |
 | ワーカー | VS Code の外（systemd） | 離席中の作業を別のセッションで並列に進める | `.local/bin/claude-away-worker.sh` |
 | Codex | 各 PC | 相談役（読むだけ）。設定は Claude から写す | `skills/codex-consult/`、`lib/codex_sync.py` |
-| ai-memory | GitHub と各 PC の `~/ai-memory` | メモリと引き継ぎメモを PC 間で共有する | `../docs/design.md` の「メモリと引き継ぎメモの共有」 |
+| ai-memory | GitHub と各 PC の `~/ai-memory` | メモリと引き継ぎメモを PC 間で共有する | [lib/memsync](../lib/memsync/README.md) |
 | タスクボード | claude.ai の Artifact | ユーザーのタスクの一覧。朝に見る | `rules/task-board.md` |
 | routine | claude.ai のクラウド | 平日 8〜22 時の毎時、GitHub と Slack の変化をボードに写す | `rules/task-board.md` |
 
@@ -131,7 +131,7 @@ flowchart TD
 | `sonnet` | 見回り、検索、要約、ボードの記入（パトロールのメインもこれ） |
 | `haiku` | 一覧の取得、形式の変換 |
 
-セッションの既定のモデルは、PC 全体の設定 `etc/claude-code/managed-settings.d/50-defaults.json`（`opus`）が `settings.json` より優先される。前者は `modules/claude.sh` が root で入れる。
+セッションの既定のモデルは、PC 全体の設定 `etc/claude-code/managed-settings.d/50-defaults.json`（`opus`）が `settings.json` より優先される。前者は `modules/claude/setup.sh` が root で入れる。
 
 利用率は `python3 ~/.claude/hooks/usage.py --line` で読む。枠が埋まってくると、パトロールと離席中の自走は新しい作業を始めない（`rules/model-routing.md`）。
 
@@ -159,7 +159,7 @@ Claude ──run.py──▶ codex exec（読むだけ、サンドボックス�
 ```
 
 - 相談は必ず `skills/codex-consult/run.py` を通す。読むだけの設定とモデルの許可リストを強制する
-- サンドボックスは bwrap を使う。VS Code の外（パトロールなど）で動かすには、AppArmor の設定 `etc/apparmor.d/bwrap` が要る（`modules/codex.sh` が入れる）
+- サンドボックスは bwrap を使う。VS Code の外（パトロールなど）で動かすには、AppArmor の設定 `etc/apparmor.d/bwrap` が要る（`modules/codex/setup.sh` が入れる）
 
 ## 困った時
 
