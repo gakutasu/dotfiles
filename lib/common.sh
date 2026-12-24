@@ -33,6 +33,23 @@ request_relogin() {
     fi
 }
 
+# --- Left to the user -------------------------------------------------------
+# For a step no script can do. setup.sh collects them in DOTFILES_TODO_FILE
+# and lists them once, at the very end.
+request_todo() {
+    if [ -n "${DOTFILES_TODO_FILE:-}" ]; then
+        printf '%s\n' "$1" >> "$DOTFILES_TODO_FILE"
+    else
+        log_warn "$1"
+    fi
+}
+
+# Whether to prompt now. setup.sh asks everything before the long installs and
+# sets DOTFILES_UNATTENDED for the rest, so a skipped login never stops it.
+can_ask() {
+    [ -t 0 ] && [ -z "${DOTFILES_UNATTENDED:-}" ]
+}
+
 # Render the "<level>\t<message>" lines printed by the lib/*.py helpers.
 log_events() {
     tab="$(printf '\t')"
@@ -44,6 +61,7 @@ log_events() {
             move) log_move "$msg" ;;
             skip) log_skip "$msg" ;;
             relogin) request_relogin "$msg" ;;
+            todo) request_todo "$msg" ;;
             *) log_warn "$msg" ;;
         esac
     done

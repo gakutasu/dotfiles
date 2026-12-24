@@ -8,7 +8,7 @@
 set -eu
 
 MODULE_DIR="$(cd "$(dirname "$0")" && pwd)"
-DOTFILES_DIR="$(cd "$MODULE_DIR/.." && pwd)"
+DOTFILES_DIR="$(cd "$MODULE_DIR/../.." && pwd)"
 
 . "$DOTFILES_DIR/lib/common.sh"
 
@@ -63,8 +63,7 @@ ensure_topic() {
     chmod 600 "$TOPIC_FILE"
     log_ok "created $TOPIC_FILE"
     # The topic is a secret: show where it is, not what it is.
-    echo "  Subscribe to the topic in this file in the ntfy app (server ntfy.sh): $TOPIC_FILE"
-    echo "  To share one topic between PCs, copy the file from the other PC instead."
+    request_todo "スマホの ntfy アプリで、$TOPIC_FILE の中のトピックを購読する(ほかの PC と共有するなら、その PC のファイルをコピーする)"
 }
 
 enable_units() {
@@ -134,10 +133,10 @@ ensure_userscript() {
         log_ok "wrote $IMPORT_POLICY"
     fi
     if ! ls -d "$HOME"/.config/google-chrome/*/Extensions/"$TAMPERMONKEY_ID" >/dev/null 2>&1; then
-        problem "restart Chrome, enable Tampermonkey when it asks, then run: sh setup.sh claude-handoff"
+        request_todo "Chrome を再起動して Tampermonkey を有効にし、もう一度: sh ~/dotfiles/setup.sh claude-handoff"
     elif ! off="$(python3 "$DOTFILES_DIR/lib/tampermonkey.py" toggle)"; then
         # Chrome has no policy for this switch.
-        problem "chrome://extensions > Tampermonkey > Details: turn on 'Allow User Scripts' (profile: $off)"
+        request_todo "chrome://extensions の Tampermonkey の「詳細」で「ユーザー スクリプトを許可する」をオンにする(プロファイル: $off)"
     fi
 }
 

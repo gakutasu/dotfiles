@@ -7,7 +7,7 @@
 set -eu
 
 MODULE_DIR="$(cd "$(dirname "$0")" && pwd)"
-DOTFILES_DIR="$(cd "$MODULE_DIR/.." && pwd)"
+DOTFILES_DIR="$(cd "$MODULE_DIR/../.." && pwd)"
 
 . "$DOTFILES_DIR/lib/common.sh"
 

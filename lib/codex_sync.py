@@ -12,13 +12,16 @@ Everything this script creates is recorded in a manifest, so entries whose
 Claude source disappeared are removed on the next run, and entries it did not
 create are never touched.
 
-Output: one "<level>\t<message>" line per event (level: ok/link/move/skip/warn),
-rendered by modules/codex.sh.
+Output: one "<level>\t<message>" line per event (level: ok/link/move/skip/warn/todo),
+rendered by modules/codex/setup.sh.
 
-Usage: codex_sync.py <dotfiles_dir>
+Usage: codex_sync.py <dotfiles_dir> [--quick]
+  --quick  ask Codex about its own plugins only when the wanted ones changed
+           (codex-sync.path runs this on every change)
 """
 
 from collections.abc import Iterator
+import fcntl
 import hashlib
 import json
 import os
@@ -89,6 +92,8 @@ CODEX_HOOK_EVENTS = {
 }
 CODEX_HANDLER_KEYS = {'type', 'command', 'timeout', 'async', 'statusMessage'}
 DROPPED_HANDLER_KEYS = {'shell', 'powershell'}
+
+CODEX_TIMEOUT = 60
 
 GENERATED_MARKER = '.claude-sync-generated'
 
@@ -366,7 +371,7 @@ def sync_hooks(settings: dict, plugins: list[Plugin], previous_digest: str | Non
     text = json.dumps({'hooks': hooks}, indent=2, ensure_ascii=False) + '\n'
     new_digest = write_owned(HOOKS_FILE, text, previous_digest, 'hooks')
     if new_digest != previous_digest:
-        emit('warn', 'Codex hooks changed: approve them once with /hooks inside Codex')
+        emit('todo', 'Codex を開き、/hooks で変わったフックを承認する')
     return new_digest
 
 
@@ -468,11 +473,17 @@ def sync_rules(settings: dict, previous_digest: str | None) -> str | None:
 
 
 def codex(*args) -> subprocess.CompletedProcess:
-    return subprocess.run(['codex', *args], capture_output=True, text=True)
+    # These ask a server that sometimes never answers.
+    try:
+        return subprocess.run(['codex', *args], capture_output=True, text=True, timeout=CODEX_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 1, '', f'no answer in {CODEX_TIMEOUT} s')
 
 
-def sync_native_plugins(settings: dict, previous: list[str]) -> list[str]:
+def sync_native_plugins(settings: dict, previous: list[str], quick: bool = False) -> list[str]:
     wanted = {NATIVE_PLUGINS[p] for p, on in settings.get('enabledPlugins', {}).items() if on and p in NATIVE_PLUGINS}
+    if quick and set(previous) == wanted:
+        return sorted(wanted)
     result = codex('plugin', 'list', '--json')
     if result.returncode != 0:
         emit('warn', f'codex plugin list failed: {result.stderr.strip()}')
@@ -506,6 +517,10 @@ def sync_native_plugins(settings: dict, previous: list[str]) -> list[str]:
 def main() -> None:
     dotfiles = Path(sys.argv[1]).resolve()
     settings = load_json(dotfiles / '.claude' / 'settings.json', {})
+    CODEX_HOME.mkdir(parents=True, exist_ok=True)
+    # setup.sh and codex-sync.path may run this at the same time.
+    lock = open(CODEX_HOME / 'claude-sync.lock', 'w')
+    fcntl.flock(lock, fcntl.LOCK_EX)
     previous = load_json(MANIFEST, {})
 
     plugins = list(enabled_plugins(settings))
@@ -515,7 +530,7 @@ def main() -> None:
         'skills': sync_skills(collect_skills(dotfiles, plugins), previous.get('skills', [])),
         'hooks': sync_hooks(settings, plugins, previous.get('hooks')),
         'rules': sync_rules(settings, previous.get('rules')),
-        'plugins': sync_native_plugins(settings, previous.get('plugins', [])),
+        'plugins': sync_native_plugins(settings, previous.get('plugins', []), '--quick' in sys.argv[2:]),
     }
     sync_memory_root()
     MANIFEST.write_text(json.dumps(manifest, indent=2) + '\n')

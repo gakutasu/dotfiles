@@ -4,7 +4,7 @@
 # through /usr/bin/bwrap; inside VS Code it inherits the vscode profile and
 # works, but from systemd, tmux or ssh it fails with
 # "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted".
-# Same shape as Ubuntu's own /etc/apparmor.d/code. Installed by modules/codex.sh.
+# Same shape as Ubuntu's own /etc/apparmor.d/code. Installed by modules/codex/setup.sh.
 abi <abi/4.0>,
 include <tunables/global>
 

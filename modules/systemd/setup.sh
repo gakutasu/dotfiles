@@ -9,7 +9,7 @@
 set -eu
 
 MODULE_DIR="$(cd "$(dirname "$0")" && pwd)"
-DOTFILES_DIR="$(cd "$MODULE_DIR/.." && pwd)"
+DOTFILES_DIR="$(cd "$MODULE_DIR/../.." && pwd)"
 
 . "$DOTFILES_DIR/lib/common.sh"
 
@@ -33,6 +33,21 @@ link_units() {
         link "$unit" "$UNIT_DEST/$(basename "$unit")"
     done
     systemctl --user daemon-reload
+}
+
+# Editors and the many Claude Code sessions use up the default 65536 watches,
+# and a path unit that cannot get one fails for good.
+raise_inotify_watches() {
+    section "Raising the inotify watch limit (requires sudo)"
+    src="$DOTFILES_DIR/etc/sysctl.d/60-inotify-watches.conf"
+    dest="/etc/sysctl.d/60-inotify-watches.conf"
+    if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then
+        log_ok "$dest -> $src (already linked)"
+        return
+    fi
+    sudo ln -sf "$src" "$dest"
+    log_link "$dest -> $src"
+    sudo sysctl -q -p "$dest"
 }
 
 enable_units() {
@@ -60,6 +75,7 @@ apply_vscode_pets_patch() {
 main() {
     link_scripts
     link_units
+    raise_inotify_watches
     enable_units
     apply_vscode_pets_patch
 }

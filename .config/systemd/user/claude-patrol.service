@@ -1,7 +1,7 @@
 [Unit]
 Description=Claude Code patrol session (tmux, see .claude/skills/patrol)
 
-# Not enabled by modules/systemd.sh: enable it by hand on the one machine that
+# Not enabled by modules/systemd/setup.sh: enable it by hand on the one machine that
 # stays on. A dedicated tmux server (-L patrol) keeps the service's processes in
 # its own cgroup, apart from any tmux the user runs.
 [Service]

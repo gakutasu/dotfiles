@@ -249,6 +249,28 @@ class CodexSyncHooksTest(unittest.TestCase):
         self.assertEqual([len(g['hooks']) for g in target['SessionStart'] + target['Stop']], [1, 1])
 
 
+class CodexSyncNativePluginsTest(unittest.TestCase):
+    settings = {'enabledPlugins': dict.fromkeys(codex_sync.NATIVE_PLUGINS, True)}
+    wanted = sorted(codex_sync.NATIVE_PLUGINS.values())
+
+    def sync(self, previous: list[str], quick: bool, run: object) -> tuple[list[str], str]:
+        with mock.patch.object(codex_sync.subprocess, 'run', side_effect=run) as self.run_mock:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                managed = codex_sync.sync_native_plugins(self.settings, previous, quick)
+        return managed, out.getvalue()
+
+    def test_quick_asks_codex_only_when_the_wanted_plugins_changed(self) -> None:
+        listed = mock.Mock(returncode=0, stdout='{"installed": []}')
+        self.assertEqual(self.sync(self.wanted, True, [])[0], self.wanted)
+        self.run_mock.assert_not_called()
+        self.assertEqual(self.sync([], True, [listed, listed])[0], self.wanted)
+
+    def test_a_server_that_does_not_answer_keeps_the_record(self) -> None:
+        managed, out = self.sync(self.wanted, False, codex_sync.subprocess.TimeoutExpired('codex', 1))
+        self.assertEqual(managed, self.wanted)
+        self.assertIn('no answer', out)
+
+
 class CodexSyncMemoryRootTest(TmpCase):
 
     def setUp(self) -> None:

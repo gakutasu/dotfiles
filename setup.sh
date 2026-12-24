@@ -1,6 +1,6 @@
 #!/bin/sh
 # Entry point: link home dotfiles, then run the setup modules under modules/.
-# Every module is standalone (sh modules/<name>.sh) and safe to re-run.
+# Every module is standalone (sh modules/<name>/setup.sh) and safe to re-run.
 #
 #   sh setup.sh              # run everything
 #   sh setup.sh claude codex # run only the named modules
@@ -12,10 +12,11 @@ DOTFILES_DIR="$(cd "$(dirname "$0")" && pwd)"
 # Modules do not depend on each other at setup time; the order only follows
 # runtime needs: the systemd relink unit guards ~/.claude/settings.json before
 # claude links it, plugin hooks run node, and the Claude Code codex plugin
-# calls the codex binary. git comes early so its interactive ssh-keygen prompt
-# is reached before the long installs. solidcraft comes last: it registers its
-# MCP server with the claude and codex CLIs.
+# calls the codex binary. solidcraft comes last: it registers its MCP server
+# with the claude and codex CLIs.
 DEFAULT_MODULES="rtc grub network git cli-tools terminator chrome vscode slack gitkraken vlc simplescreenrecorder ros2 japanese audio systemd nodejs claude claude-handoff codex solidcraft"
+# Modules with a "login" step, which holds everything they ask for.
+LOGIN_MODULES="git claude codex"
 
 symlink_dotfiles() {
     section "Linking home dotfiles"
@@ -24,23 +25,60 @@ symlink_dotfiles() {
     done
 }
 
+# Everything that needs someone at the terminal happens here, before the long
+# installs. A failed login only warns: the module lists it again at the end.
+ask_first() {
+    [ -t 0 ] || return 0
+    if [ "$ALL_MODULES" = yes ]; then
+        section "最初にまとめて入力してください(パスワード、ログイン)"
+        if ! sudo -v; then
+            log_warn "sudo が使えないので中止しました"
+            exit 1
+        fi
+    fi
+    keep_sudo_alive
+    for name in "$@"; do
+        case " $LOGIN_MODULES " in
+            *" $name "*) sh "$DOTFILES_DIR/modules/$name/setup.sh" login || log_warn "$name: ログインを終えられませんでした" ;;
+        esac
+    done
+    [ "$ALL_MODULES" = yes ] && section "入力はここまでです。あとは最後まで自動で進みます"
+    return 0
+}
+
+# sudo forgets the password after 15 minutes, less than the installs take.
+# Until a password was given once, -n makes this do nothing.
+keep_sudo_alive() {
+    while kill -0 "$$" 2>/dev/null; do
+        sudo -n -v 2>/dev/null
+        sleep 60
+    done &
+    SUDO_LOOP=$!
+}
+
 # Run each module in its own shell so one failure (e.g. no sudo, offline)
 # does not stop the rest. Failed modules are listed at the end.
 run_modules() {
     failed=""
     for name in "$@"; do
-        if [ ! -f "$DOTFILES_DIR/modules/$name.sh" ]; then
+        if [ ! -f "$DOTFILES_DIR/modules/$name/setup.sh" ]; then
             log_warn "unknown module: $name"
             failed="$failed $name"
             continue
         fi
-        sh "$DOTFILES_DIR/modules/$name.sh" || failed="$failed $name"
+        DOTFILES_UNATTENDED=1 sh "$DOTFILES_DIR/modules/$name/setup.sh" || failed="$failed $name"
     done
     section "Done"
     if [ -n "$failed" ]; then
         log_warn "failed modules:$failed (retry with: sh setup.sh <name>)"
         return 1
     fi
+}
+
+show_todo() {
+    [ -s "$DOTFILES_TODO_FILE" ] || return 0
+    section "手作業が残っています"
+    awk '!seen[$0]++ { print "- " $0 }' "$DOTFILES_TODO_FILE"
 }
 
 # Shown last so it is not lost in the module output. Asks only when someone is
@@ -71,16 +109,22 @@ offer_reboot() {
 
 main() {
     DOTFILES_RELOGIN_FILE="$(mktemp)"
-    export DOTFILES_RELOGIN_FILE
-    trap 'rm -f "$DOTFILES_RELOGIN_FILE"' EXIT
+    DOTFILES_TODO_FILE="$(mktemp)"
+    export DOTFILES_RELOGIN_FILE DOTFILES_TODO_FILE
+    SUDO_LOOP=
+    trap 'rm -f "$DOTFILES_RELOGIN_FILE" "$DOTFILES_TODO_FILE"; [ -z "$SUDO_LOOP" ] || kill "$SUDO_LOOP" 2>/dev/null' EXIT
     status=0
-    symlink_dotfiles
-    if [ $# -gt 0 ]; then
-        run_modules "$@" || status=$?
-    else
+    ALL_MODULES=no
+    if [ $# -eq 0 ]; then
+        ALL_MODULES=yes
         # shellcheck disable=SC2086
-        run_modules $DEFAULT_MODULES || status=$?
+        set -- $DEFAULT_MODULES
     fi
+    # First, because the login steps read ~/.gitconfig.
+    symlink_dotfiles
+    ask_first "$@"
+    run_modules "$@" || status=$?
+    show_todo
     offer_reboot
     return "$status"
 }

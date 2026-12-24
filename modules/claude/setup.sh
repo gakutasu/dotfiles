@@ -7,11 +7,13 @@
 # but does not install them on a new machine by itself, so without this step
 # the plugins are enabled yet silently missing. Safe to re-run; re-running
 # updates the CLI, the marketplaces and the installed plugins.
+#
+#   sh modules/claude/setup.sh login   # only the CLI and its login
 
 set -eu
 
 MODULE_DIR="$(cd "$(dirname "$0")" && pwd)"
-DOTFILES_DIR="$(cd "$MODULE_DIR/.." && pwd)"
+DOTFILES_DIR="$(cd "$MODULE_DIR/../.." && pwd)"
 
 . "$DOTFILES_DIR/lib/common.sh"
 
@@ -38,6 +40,15 @@ install_claude() {
     ensure_apt_packages curl
     curl -fsSL https://claude.ai/install.sh | bash
     log_ok "$(claude --version)"
+}
+
+login() {
+    section "Claude Code login"
+    if claude auth status >/dev/null 2>&1; then
+        log_ok "logged in"
+    elif ! can_ask || ! claude auth login; then
+        request_todo "Claude Code にログインする: claude auth login"
+    fi
 }
 
 link_configs() {
@@ -221,6 +232,8 @@ install_managed_settings() {
 
 main() {
     install_claude
+    login
+    [ "${1:-}" != login ] || return 0
     link_configs
     install_managed_settings
     setup_memory_repo

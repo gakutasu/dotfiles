@@ -16,7 +16,7 @@ GM_xmlhttpRequest and the header X-Claude-Handoff: 1:
   POST /ask?github=a/b#1&action=draft|start  have the development PC do it instead
   GET  /claude-handoff-open.js    what the userscript runs; a new "script" in /status has open pages load it again
   GET  /claude-handoff-open.user.js  the userscript itself, a loader (no header needed)
-  GET  /tampermonkey.json         what modules/claude-handoff.sh has Tampermonkey import (no header needed)
+  GET  /tampermonkey.json         what modules/claude-handoff/setup.sh has Tampermonkey import (no header needed)
 The PCs share what they work on through GitHub (lib/handoff_link.py, sync_loop): a target another PC
 works on is labelled so, and is not started here. What the patrol knows comes from the development PC.
 Every request must carry Host 127.0.0.1:PORT or localhost:PORT (no DNS rebinding).

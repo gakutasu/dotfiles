@@ -1,0 +1,9 @@
+[Unit]
+Description=Mirror the Claude Code setup into Codex
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# One git pull or plugin update writes several of the watched files.
+ExecStartPre=/bin/sleep 5
+ExecStart=%h/.local/bin/codex-sync.sh

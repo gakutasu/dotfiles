@@ -6,11 +6,13 @@
 # the claude module, whose installed plugins it reads. Safe to re-run;
 # re-running updates the CLI and picks up skills, hooks or plugins added to
 # Claude Code since the last run.
+#
+#   sh modules/codex/setup.sh login   # only the CLI and its login
 
 set -eu
 
 MODULE_DIR="$(cd "$(dirname "$0")" && pwd)"
-DOTFILES_DIR="$(cd "$MODULE_DIR/.." && pwd)"
+DOTFILES_DIR="$(cd "$MODULE_DIR/../.." && pwd)"
 
 . "$DOTFILES_DIR/lib/common.sh"
 
@@ -49,13 +51,13 @@ sync_from_claude() {
     return "$status"
 }
 
-show_login_status() {
+login() {
     section "Codex login"
     # `codex login status` reports on stderr and exits non-zero when logged out.
     if status="$(codex login status 2>&1)"; then
         log_ok "$status"
-    else
-        log_warn "not logged in; run: codex login"
+    elif ! can_ask || ! codex login; then
+        request_todo "Codex にログインする: codex login"
     fi
 }
 
@@ -78,10 +80,11 @@ install_bwrap_profile() {
 
 main() {
     install_codex
+    login
+    [ "${1:-}" != login ] || return 0
     install_bwrap_profile
     link_configs
     sync_from_claude
-    show_login_status
 }
 
 main "$@"

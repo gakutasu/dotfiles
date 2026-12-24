@@ -312,7 +312,7 @@ def memory_dest() -> Path:
     """Folder the merged memories go to.
 
     autoMemoryDirectory of settings.json points into the memory repo, which
-    modules/claude.sh clones. Without that clone the shared project folder
+    modules/claude/setup.sh clones. Without that clone the shared project folder
     is used, as it was before the setting.
     """
     configured = read_json(DOTFILES_DIR / '.claude' / 'settings.json').get('autoMemoryDirectory')

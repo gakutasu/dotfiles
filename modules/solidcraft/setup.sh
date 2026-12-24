@@ -11,7 +11,7 @@
 set -eu
 
 MODULE_DIR="$(cd "$(dirname "$0")" && pwd)"
-DOTFILES_DIR="$(cd "$MODULE_DIR/.." && pwd)"
+DOTFILES_DIR="$(cd "$MODULE_DIR/../.." && pwd)"
 
 . "$DOTFILES_DIR/lib/common.sh"
 
@@ -177,17 +177,49 @@ print("missing" if entry is None else "same" if all(entry.get(k) == v for k, v i
 # until the app has written it: one made here would count as saved settings
 # and stop the policy's profile from being applied at the first start. A
 # running app writes its settings back over the file, so it must be closed.
+SETTINGS="${XDG_DATA_HOME:-$HOME/.local/share}/solidcraft/app.ron"
+
+# The app writes app.ron when it exits, so a new account gets one short start.
+# graphics.json is written once the window is up.
+first_start() {
+    [ ! -f "$SETTINGS" ] || return 0
+    section "Starting SolidCraft once to create its settings"
+    if [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+        log_skip "no graphical session; run again from the desktop"
+        return
+    fi
+    ready="$(dirname "$SETTINGS")/graphics.json"
+    mark="$(mktemp)"
+    "$APPIMAGE" >/dev/null 2>&1 &
+    app=$!
+    waited=0
+    while [ "$waited" -lt 60 ] && kill -0 "$app" 2>/dev/null; do
+        [ -z "$(find "$ready" -newer "$mark" 2>/dev/null)" ] || break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    rm -f "$mark"
+    sleep 3
+    kill "$app" 2>/dev/null || true
+    wait "$app" 2>/dev/null || true
+    if [ -f "$SETTINGS" ]; then
+        log_ok "$SETTINGS"
+    else
+        request_todo "SolidCraft を一度開いて閉じ、もう一度: sh ~/dotfiles/setup.sh solidcraft"
+    fi
+}
+
 set_preferences() {
     section "Setting SolidCraft preferences (designs folder, agent connection)"
     folder="$HOME/Documents/SolidCraft"
-    settings="${XDG_DATA_HOME:-$HOME/.local/share}/solidcraft/app.ron"
+    settings="$SETTINGS"
     mkdir -p "$folder"
     if [ ! -f "$settings" ]; then
-        log_skip "no $settings yet: start SolidCraft once, close it, and re-run"
+        log_skip "no $settings yet"
         return
     fi
     if ps -eo args= | grep -E '/usr/bin/solidcraft( |$)' | grep -qv -- '--cli'; then
-        log_warn "SolidCraft is running: close it and re-run to set its preferences"
+        request_todo "SolidCraft を閉じて、もう一度: sh ~/dotfiles/setup.sh solidcraft"
         return
     fi
     # The preferences are a JSON text inside one string of the RON file, so a
@@ -253,6 +285,7 @@ main() {
     install_settings_policy
     install_appimage
     register_with_desktop
+    first_start
     set_preferences
     install_claude_acp
     connect_ai_clients

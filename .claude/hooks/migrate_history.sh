@@ -3,7 +3,7 @@
 # into the shared one named in .config/environment.d/claude.conf (see
 # lib/claude_migrate.py).
 #
-#   migrate_history.sh         setup (modules/claude.sh): copy the config and
+#   migrate_history.sh         setup (modules/claude/setup.sh): copy the config and
 #                              report whether a reboot is still needed. Moves
 #                              nothing, because the shell that runs setup does
 #                              not prove what Claude Code will use.

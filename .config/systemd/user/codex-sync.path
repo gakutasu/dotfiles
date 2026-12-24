@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch the Claude Code setup and mirror it into Codex
+
+[Path]
+PathChanged=%h/dotfiles/.claude/skills
+PathChanged=%h/dotfiles/.claude/settings.json
+PathChanged=%h/.claude/plugins/installed_plugins.json
+Unit=codex-sync.service
+
+[Install]
+WantedBy=default.target
