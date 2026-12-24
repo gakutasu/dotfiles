@@ -5,9 +5,33 @@ ROS_WS=~/ros
 export _colcon_cd_root=$ROS_WS
 source $ROS_WS/install/setup.bash
 
-# roskill: force-kill all ROS-related processes
+# _ros_pids: own processes that have a ROS or Gazebo library loaded. Command
+# lines are no guide: "ros" is in "microsoft" and in any text that names a path.
+_ros_pids() {
+    grep -lE '/lib(rcl|rmw[a-z_]*|gz-sim[0-9]*[a-z-]*|ignition-gazebo[0-9]*[a-z-]*|gazebo[a-z_]*)\.so' \
+        /proc/[0-9]*/maps 2>/dev/null | cut -d/ -f3
+}
+
+# roskill: stop all ROS and Gazebo processes; -9 only for those that ignore Ctrl+C
 roskill() {
-    ps aux | grep ros | grep -v grep | awk '{ print "kill -9", $2 }' | sh
+    local pids
+    pids=$(_ros_pids)
+    if [ -z "$pids" ]; then
+        echo "No ROS or Gazebo processes."
+        return
+    fi
+    ps -o pid=,args= -p "$(echo $pids | tr ' ' ',')" | cut -c1-"${COLUMNS:-120}"
+    kill -INT $pids 2>/dev/null
+    local tries=0
+    while pids=$(_ros_pids) && [ -n "$pids" ]; do
+        if [ "$tries" -ge 15 ]; then
+            echo "Still running, killed with -9:" $pids
+            kill -KILL $pids 2>/dev/null
+            return
+        fi
+        sleep 0.2
+        tries=$((tries + 1))
+    done
 }
 
 # Find workspace root

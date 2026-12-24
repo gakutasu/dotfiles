@@ -30,4 +30,4 @@ ROS_DISTRO=<名前> sh ~/dotfiles/setup.sh ros2
 | `rosdep install` | 足りない依存を入れる |
 | `rossource` | ワークスペースを読み込む |
 | `rtop` | ROS のノード名が出る htop |
-| `roskill` | コマンド行に `ros` を含むプロセスをすべて強制終了。`microsoft` なども止まるので注意 |
+| `roskill` | ROS と Gazebo のプロセスをすべて止める。3 秒待っても残るものは強制終了 |
