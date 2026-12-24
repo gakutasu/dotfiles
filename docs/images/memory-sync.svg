@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 300" width="880" height="300" role="img" font-family="system-ui,'Noto Sans CJK JP','Noto Sans JP','Hiragino Sans','Yu Gothic UI',sans-serif">
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L8 4L0 8z" fill="#8c959f"/></marker></defs>
+<rect x=".5" y=".5" width="879" height="299" rx="14" fill="#fff" stroke="#d1d9e0"/>
+<rect x="24" y="24" width="300" height="252" rx="12" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="44" y="50" font-size="14" fill="#59636e" font-weight="600" text-anchor="start">Ubuntu PC</text>
+<rect x="410" y="24" width="190" height="252" rx="12" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="430" y="50" font-size="14" fill="#59636e" font-weight="600" text-anchor="start">GitHub</text>
+<rect x="44" y="66" width="120" height="50" rx="8" fill="#fbefff" stroke="#8250df"/>
+<text x="104" y="96" font-size="14" fill="#1f2328" font-weight="600" text-anchor="middle">Claude Code</text>
+<rect x="184" y="66" width="120" height="50" rx="8" fill="#fbefff" stroke="#8250df"/>
+<text x="244" y="96" font-size="14" fill="#1f2328" font-weight="600" text-anchor="middle">Codex</text>
+<rect x="44" y="178" width="260" height="76" rx="8" fill="#fff" stroke="#8250df"/>
+<text x="174" y="210" font-size="15" fill="#1f2328" font-weight="600" text-anchor="middle">~/ai-memory</text>
+<text x="174" y="232" font-size="12" fill="#59636e" font-weight="400" text-anchor="middle">メモリ、引き継ぎメモ</text>
+<path d="M104 120V174" fill="none" stroke="#8c959f" stroke-width="1.8" marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M244 120V174" fill="none" stroke="#8c959f" stroke-width="1.8" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="174" y="151" font-size="12" fill="#59636e" font-weight="400" text-anchor="middle">読み書き</text>
+<rect x="430" y="66" width="150" height="188" rx="8" fill="#fff" stroke="#8250df"/>
+<text x="505" y="154" font-size="15" fill="#1f2328" font-weight="600" text-anchor="middle">ai-memory</text>
+<text x="505" y="176" font-size="12" fill="#59636e" font-weight="400" text-anchor="middle">非公開リポジトリ</text>
+<rect x="690" y="178" width="166" height="76" rx="8" fill="#fff" stroke="#59636e"/>
+<text x="773" y="210" font-size="14" fill="#1f2328" font-weight="600" text-anchor="middle">ほかの PC</text>
+<text x="773" y="232" font-size="12" fill="#59636e" font-weight="400" text-anchor="middle">左と同じ構成</text>
+<rect x="690" y="66" width="166" height="76" rx="8" fill="#fff" stroke="#59636e"/>
+<text x="773" y="98" font-size="14" fill="#1f2328" font-weight="600" text-anchor="middle">Web 版</text>
+<text x="773" y="120" font-size="12" fill="#59636e" font-weight="400" text-anchor="middle">claude.ai、ChatGPT</text>
+<path d="M308 216H426" fill="none" stroke="#8c959f" stroke-width="1.8" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="367" y="206" font-size="12" fill="#59636e" font-weight="400" text-anchor="middle">自動で同期</text>
+<path d="M584 216H686" fill="none" stroke="#8c959f" stroke-width="1.8" marker-end="url(#a)" marker-start="url(#a)"/>
+<text x="645" y="206" font-size="12" fill="#59636e" font-weight="400" text-anchor="middle">自動で同期</text>
+<path d="M580 104H686" fill="none" stroke="#8c959f" stroke-width="1.8" marker-end="url(#a)"/>
+<text x="645" y="94" font-size="12" fill="#59636e" font-weight="400" text-anchor="middle">読むだけ</text>
+</svg>
