@@ -78,7 +78,7 @@ GITHUB_FIELDS = """__typename
   closingIssuesReferences(first: 5) { nodes { number repository { nameWithOwner } } }
   reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login }%s } } }
   reviews(last: 1) { nodes { author { login } submittedAt } }
-  myReviews: reviews(last: 1, author: "%s", states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) {
+  myReviews: reviews(last: 20, author: "%s", states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]) {
     nodes { state } }
   pendingReviews: reviews(first: 20, states: [PENDING]) { nodes { fullDatabaseId author { login } } }
   comments(last: 1) { nodes { author { login } createdAt } }
@@ -398,6 +398,9 @@ def github_state(item: dict, me: str, teams: frozenset = frozenset(), target: st
         by_me = lambda n: (n.get('author') or {}).get('login') == me  # noqa: E731
         # Not latestReviews: GitHub leaves me out of it once my review is requested again.
         base['reviewed'] = bool(nodes(item, 'myReviews'))
+        # An answer in a thread is a review (COMMENTED) too, and leaves the approval as it is.
+        verdicts = [n['state'] for n in nodes(item, 'myReviews') if n['state'] != 'COMMENTED']
+        approved = verdicts[-1:] == ['APPROVED']
         # BigInt, a string: REST review ids no longer fit databaseId (Int).
         base['pending_reviews'] = [str(n.get('fullDatabaseId')) for n in pending if by_me(n)]
         number = issue_number(item.get('headRefName'))
@@ -437,6 +440,8 @@ def github_state(item: dict, me: str, teams: frozenset = frozenset(), target: st
         if not base['mine']:
             if base['reviewed']:
                 base.update(final=True, theirs=True)
+                if approved:
+                    return {**base, 'state': 'waiting', 'label': 'マージ待ち', 'reason': '承認済み（マージ待ち）'}
                 return {**base, 'state': 'waiting', 'reason': 'レビュー済み（再依頼待ち）'}
             return {**base, 'state': 'skip', 'reason': 'レビュー依頼なし', 'final': True}
     assigned = base.get('assigned', False)
@@ -882,6 +887,8 @@ def status(wanted: list[str] = ()) -> dict:
         if entry.pop('theirs', False) and target not in answers and targets.get(target,
                                                                                 {}).get('state') in ('ready', 'draft'):
             targets[target].update(state='waiting', reason=f"{entry['reason']}。未投稿の下書きあり")
+            if 'label' in entry:
+                targets[target]['label'] = entry['label']
         # Waiting for the patrol is only for a review requested from me.
         if final and targets.get(target, {}).get('state') == 'queued':
             del targets[target]

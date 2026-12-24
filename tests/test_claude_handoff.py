@@ -104,7 +104,8 @@ def pr(state: str = 'OPEN',
        teams: tuple = (),
        reviewed: tuple = (),
        pending: tuple = (),
-       draft: bool = False) -> dict:
+       draft: bool = False,
+       verdicts: tuple = ('COMMENTED',)) -> dict:
     nodes = [{'requestedReviewer': {'login': u}} for u in users]
     nodes += [{'requestedReviewer': {'slug': s, 'organization': {'login': o}}} for o, s in teams]
     return {
@@ -122,8 +123,8 @@ def pr(state: str = 'OPEN',
         },
         'myReviews': {
             'nodes': [{
-                'state': 'COMMENTED'
-            } for r in reviewed if r == 'me']
+                'state': v
+            } for r in reviewed if r == 'me' for v in verdicts]
         },
         'pendingReviews': {
             'nodes': [{
@@ -191,6 +192,21 @@ class GithubState(unittest.TestCase):
         s = daemon.github_state(pr(reviewed=['me']), 'me')
         self.assertEqual(s['state'], 'waiting')
         self.assertTrue(s['final'])
+
+    def test_approved_waits_for_the_merge(self) -> None:
+        # An answer in a thread after the approval does not undo it.
+        for verdicts in (('APPROVED',), ('CHANGES_REQUESTED', 'APPROVED'), ('APPROVED', 'COMMENTED')):
+            s = daemon.github_state(pr(reviewed=['me'], verdicts=verdicts), 'me')
+            self.assertEqual((s['state'], s.get('label')), ('waiting', 'マージ待ち'))
+
+    def test_no_merge_label_without_a_standing_approval(self) -> None:
+        for verdicts in (('COMMENTED',), ('APPROVED', 'CHANGES_REQUESTED'), ('APPROVED', 'DISMISSED')):
+            s = daemon.github_state(pr(reviewed=['me'], verdicts=verdicts), 'me')
+            self.assertEqual((s['state'], s.get('label')), ('waiting', None))
+
+    def test_approved_and_requested_again_is_todo(self) -> None:
+        s = daemon.github_state(pr(users=['me'], reviewed=['me'], verdicts=('APPROVED',)), 'me')
+        self.assertEqual((s['state'], s.get('label')), ('todo', None))
 
     def test_merged_is_done(self) -> None:
         self.assertEqual(daemon.github_state(pr(state='MERGED', users=['me']), 'me')['state'], 'done')
@@ -573,6 +589,10 @@ class Status(TempHome):
         self.assertEqual(self.pending_status(item)['state'], 'draft')
         memo.write_text('---\nstatus: done\ngithub: o/r#1\n---\n')
         self.assertEqual(self.pending_status(item)['state'], 'waiting')
+
+    def test_draft_on_an_approved_one_keeps_the_merge_label(self) -> None:
+        entry = self.pending_status(pr(reviewed=['me'], pending=[6425115315], verdicts=('APPROVED',)))
+        self.assertEqual((entry['state'], entry.get('label')), ('waiting', 'マージ待ち'))
 
     def test_unknown_github_state_keeps_the_draft(self) -> None:
         target = 'o/r#1'
