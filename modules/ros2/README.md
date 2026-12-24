@@ -24,10 +24,12 @@ ROS_DISTRO=<名前> sh ~/dotfiles/setup.sh ros2
 | コマンド | 動き |
 |---|---|
 | `cb` | ワークスペース全体をビルド |
-| `cb <パッケージ>` | 指定したパッケージを、依存ごとビルド。名前は Tab で補完 |
+| `cb <パッケージ>` | 指定したパッケージを、依存ごとビルド |
 | `cbt` | 今いるパッケージを、依存ごとビルド（`package.xml` のある場所で） |
 | `rosclean [パッケージ]` | ビルド結果を消す |
 | `rosdep install` | 足りない依存を入れる |
 | `rossource` | ワークスペースを読み込む |
 | `rtop` | ROS のノード名が出る htop |
 | `roskill` | ROS と Gazebo のプロセスをすべて止める。3 秒待っても残るものは強制終了 |
+
+パッケージ名は Tab で補完できる（`cb`、`rosclean`、`colcon_cd`、`rosdep keys`）。

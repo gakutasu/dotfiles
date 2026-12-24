@@ -113,15 +113,32 @@ rosclean() {
     fi
 }
 
-# Tab completion for "cb <pkg>" and "rosclean <pkg>": packages of the current
-# workspace. Without --log-base, every Tab would add an entry to log/.
+# _ros_pkgs dir: names of the packages under dir. Without --log-base, every call
+# would add an entry to log/.
+_ros_pkgs() {
+    (cd "$1" && colcon --log-base /dev/null list -n 2>/dev/null)
+}
+
+# Tab completion for the package name after cb, rosclean and colcon_cd.
+# colcon_cd also searches its saved root.
 _ros_pkg_complete() {
     local ws
     [ "$COMP_CWORD" -eq 1 ] || return
-    ws=$(find_ros_workspace_root 2>/dev/null) || return
-    COMPREPLY=($(compgen -W "$(cd "$ws" && colcon --log-base /dev/null list -n 2>/dev/null)" -- "$2"))
+    ws=$(find_ros_workspace_root 2>/dev/null)
+    COMPREPLY=($(compgen -W "$(
+        if [ "$1" != colcon_cd ]; then
+            [ -n "$ws" ] && _ros_pkgs "$ws"
+        else
+            [ -n "$_colcon_cd_root" ] && _ros_pkgs "$_colcon_cd_root" &
+            [ -n "$ws" ] && [ "$ws" != "$_colcon_cd_root" ] && _ros_pkgs .
+            wait
+        fi
+    )" -- "$2"))
 }
-complete -F _ros_pkg_complete cb rosclean
+complete -F _ros_pkg_complete cb rosclean colcon_cd
+
+# rviz2 -d <file>
+complete -f -o plusdirs -X '!*.rviz' rviz2
 
 
 # type -P skips the function below when this file is sourced again.
@@ -141,6 +158,24 @@ rosdep() {
             ;;
     esac
 }
+
+_rosdep_complete() {
+    local ws words=
+    if [ "$COMP_CWORD" -eq 1 ]; then
+        words="check db install keys resolve search update what-needs where-defined"
+    else
+        case "${COMP_WORDS[1]}" in
+            resolve | search | what-needs | where-defined)
+                words=$("$REAL_ROSDEP" db 2>/dev/null | sed -n 's/ -> .*//p')
+                ;;
+            check | keys)
+                ws=$(find_ros_workspace_root 2>/dev/null) && words=$(_ros_pkgs "$ws")
+                ;;
+        esac
+    fi
+    COMPREPLY=($(compgen -W "$words" -- "$2"))
+}
+complete -F _rosdep_complete rosdep
 
 # _rtop_load_color: return ANSI color for a load average value
 #   yellow if > cores, red if > cores * 1.5

@@ -138,6 +138,39 @@ togif() {
     local output="${input%.mp4}.gif"
     ffmpeg -i "$input" -vf "fps=${fps},scale=${width}:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer" -loop 0 "$output"
 }
+complete -f -o plusdirs -X '!*.mp4' togif
+
+# Tab completion that these tools can print themselves, loaded on the first Tab
+# to keep the shell start fast. 124 makes bash look the completion up again.
+_load_own_completion() {
+    complete -r "$1"
+    case "$1" in
+        npm) eval "$(npm completion 2>/dev/null)" ;;
+        codex) eval "$(codex completion bash 2>/dev/null)" ;;
+    esac
+    return 124
+}
+complete -F _load_own_completion npm codex
+
+# claude prints no completion, so take the names from its help.
+_claude_complete() {
+    [ "$COMP_CWORD" -eq 1 ] || [ "${2#-}" != "$2" ] || return
+    COMPREPLY=($(compgen -W "$(claude --help 2>/dev/null |
+        sed -nE 's/^  ([a-z][a-z-]*).*/\1/p; s/^  (-[^ ]+, )?(--[a-z-]+).*/\2/p')" -- "$2"))
+}
+complete -o default -F _claude_complete claude
+
+# Module names after "./setup.sh" or "sh <dir>/setup.sh" of the dotfiles
+_setup_sh_complete() {
+    local i=0 script dir
+    [ "$1" = sh ] && i=1
+    [ "$COMP_CWORD" -gt "$i" ] || return
+    script=${COMP_WORDS[i]/#\~/$HOME}
+    dir=$(dirname "$script")
+    [ "$(basename "$script")" = setup.sh ] && [ -d "$dir/modules" ] || return
+    COMPREPLY=($(compgen -W "$(ls "$dir/modules")" -- "$2"))
+}
+complete -o default -F _setup_sh_complete setup.sh sh
 
 # ROS2
 ros2_setup_bash=$(find /opt/ros -maxdepth 2 -name setup.bash | head -n 1)
