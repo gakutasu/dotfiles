@@ -176,18 +176,15 @@
   // Two copies of this script (installed twice in Tampermonkey) replace each other's labels without end, which
   // hangs the page. The first to notice stops, and the other one starts counting afresh so that it stays.
   const ALONE = 'claude-handoff-alone';
-  let changes = new Map();
-  document.addEventListener(ALONE, () => { changes = new Map(); }, { signal });
+  const changes = new Map();
+  document.addEventListener(ALONE, () => changes.clear(), { signal });
   // Count a change of the label. Whether this copy has stopped over it.
   const contested = (label) => {
-    const now = performance.now();
-    const c = changes.get(label);
-    if (!c || now - c.since > 1000) {
-      changes.set(label, { since: now, count: 1 });
-      return false;
-    }
-    c.count += 1;
-    if (c.count <= 20) return false;
+    // No timer runs during that loop, however slow it is, while GitHub drawing a row anew lets this one run.
+    if (!changes.size) setTimeout(() => changes.clear());
+    const count = (changes.get(label) || 0) + 1;
+    changes.set(label, count);
+    if (count <= 20) return false;
     stop();
     document.dispatchEvent(new Event(ALONE));
     console.warn('Claude handoff: labels keep changing, so this copy stops. Is it installed twice in Tampermonkey?');
