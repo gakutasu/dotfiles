@@ -446,6 +446,37 @@ class Status(TempHome):
         for live['status'], state in (('waiting', 'ready'), ('busy', 'working')):
             self.assertEqual(daemon.status(['o/r#1'])['targets']['o/r#1']['state'], state)
 
+    def test_answered_session_left_open_is_no_draft(self) -> None:
+        self.patch(daemon, 'github_status', lambda wanted: {'o/r#1': {'state': 'waiting', 'kind': 'pr'}})
+        self.patch(daemon.notify_mod, 'UNTIL_USER', self.home / 'until-user')
+        for d in ('sessions', 'until-user'):
+            (self.home / d).mkdir()
+        rec = {'github': 'O/r#1', 'session': 's1', 'pid': 1, 'name': 'n', 'url': 'u', 'tmux': 't', 'cwd': '/'}
+        (self.home / 'sessions' / 'a.json').write_text(json.dumps(rec))
+        live = {'status': 'idle'}
+        self.patch(daemon.notify_mod, 'session_info', lambda pid: live)
+        memo, flag = self.home / 'memos' / 'x.md', self.home / 'until-user' / 's1'
+
+        def states() -> tuple[str, str]:
+            return daemon.status(['o/r#1'])['targets']['o/r#1']['state'], daemon.live_here()['o/r#1']['state']
+
+        self.assertEqual(states(), ('waiting', 'idle'))
+        entry = daemon.status(['o/r#1'])['targets']['o/r#1']
+        self.assertEqual((entry['url'], entry['session'], entry.get('pc')), ('u', 'n', None))
+        # It asks, or works.
+        for live['status'], state in (('waiting', 'ready'), ('busy', 'working')):
+            self.assertEqual(states(), (state, state))
+        live['status'] = 'idle'
+        # The user has not answered yet.
+        flag.write_text('0')
+        self.assertEqual(states(), ('ready', 'ready'))
+        flag.unlink()
+        # The draft is still open.
+        memo.write_text('---\nstatus: open\ngithub: o/r#1\n---\n')
+        self.assertEqual(states(), ('ready', 'ready'))
+        memo.write_text('---\nstatus: done\ngithub: o/r#1\n---\n')
+        self.assertEqual(states(), ('waiting', 'idle'))
+
     def test_session_of_an_issue_shows_at_its_pull_request(self) -> None:
         github = {
             'o/r#1': {'state': 'pr', 'kind': 'issue', 'label': 'PR 作成済み（#7）', 'link': 'l'},

@@ -612,9 +612,15 @@ def patrol_log_working(path: pathlib.Path) -> dict:
     return working
 
 
+def settled(rec: dict, live: dict, memos: dict) -> bool:
+    """Whether the user has answered the session and no draft is left: it is only still open."""
+    return live.get('status') == 'idle' and rec['github'].lower() not in memos \
+        and not notify_mod.until_user_path(rec.get('session') or '-').exists() and not notify_mod.working(rec)
+
+
 def live_here() -> dict:
     """{target: entry} of what this PC works on, for the other PCs. idle: open, with nothing going on."""
-    found = {}
+    found, memos = {}, open_memos()
 
     def put(target: str | None, rec: dict, live: dict, tmux: bool) -> None:
         doing = live.get('status')
@@ -626,7 +632,7 @@ def live_here() -> dict:
         rec = load_json(f, {})
         live = live_session(rec) if isinstance(rec, dict) else None
         if live:
-            put(rec.get('github'), rec, live, tmux=True)
+            put(rec.get('github'), rec, live, tmux=bool(rec.get('github')) and not settled(rec, live, memos))
     for rec in remembered_sessions():
         live = notify_mod.live_session(rec['session'])
         if live:
@@ -763,12 +769,16 @@ def status(wanted: list[str] = ()) -> dict:
         if key and key.lower() not in targets:
             targets[key.lower()] = {'state': state, **extra}
 
+    memos, still_open = open_memos(), {}
     for f in STATE.glob('*.json'):
         rec = load_json(f, {})
         if not isinstance(rec, dict) or not rec.get('github'):
             continue
         live = live_session(rec)
         if not live:
+            continue
+        if settled(rec, live, memos):
+            still_open[rec['github'].lower()] = rec
             continue
         busy = live.get('status') in ('busy', 'shell')
         doing = '下書きを読んでいる' if rec.get('memo') else '下書きを作っている'
@@ -808,7 +818,7 @@ def status(wanted: list[str] = ()) -> dict:
         issue = next((i for i in issues if i in direct), None)
         if issue:
             put(target, **direct[issue], via=issue)
-    for target, memo in open_memos().items():
+    for target, memo in memos.items():
         put(target, 'draft', draft=memo.name, start=True)
     for target, rec in patrol_data('pending').items():
         # Submitted on GitHub: the record stays until patrol closes the draft.
@@ -895,6 +905,10 @@ def status(wanted: list[str] = ()) -> dict:
         issues = (entry['via'],) if 'via' in entry else () if entry.get('start') else issues_of.get(target, ())
         return next((t for t in (target, *issues) if t in sessions), None)
 
+    for target, rec in still_open.items():
+        entry = targets.get(target)
+        if entry and entry['state'] not in SETTLED and 'session' not in entry:
+            entry.update(session=rec.get('name'), url=rec.get('url'), open='セッションが開いている')
     for target, entry in targets.items():
         at = source(target, entry, elsewhere)
         other = elsewhere.get(at)
