@@ -1,4 +1,4 @@
-"""Paths and tunables of the memory sync (docs: README, "メモリと引き継ぎメモの共有")."""
+"""Paths and tunables of the memory sync (docs: docs/design.md, "メモリと引き継ぎメモの共有")."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass

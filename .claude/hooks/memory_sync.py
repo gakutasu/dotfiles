@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Hooks that share memory and handoff notes across machines and harnesses.
 
-They go through the git repository ~/ai-memory (see lib/memsync and the README).
+They go through the git repository ~/ai-memory (see lib/memsync and docs/design.md).
 Claude Code runs them from settings.json; lib/codex_sync.py mirrors them to
 Codex with --harness=codex.
 

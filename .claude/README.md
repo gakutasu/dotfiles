@@ -46,7 +46,7 @@ flowchart LR
 | 離席中の自走 | 対話のセッション | ユーザーがいない間、頼まれた作業を進める | `skills/away/` |
 | ワーカー | VS Code の外（systemd） | 離席中の作業を別のセッションで並列に進める | `.local/bin/claude-away-worker.sh` |
 | Codex | 各 PC | 相談役（読むだけ）。設定は Claude から写す | `skills/codex-consult/`、`lib/codex_sync.py` |
-| ai-memory | GitHub と各 PC の `~/ai-memory` | メモリと引き継ぎメモを PC 間で共有する | `../README.md` の「メモリと引き継ぎメモの共有」 |
+| ai-memory | GitHub と各 PC の `~/ai-memory` | メモリと引き継ぎメモを PC 間で共有する | `../docs/design.md` の「メモリと引き継ぎメモの共有」 |
 | タスクボード | claude.ai の Artifact | ユーザーのタスクの一覧。朝に見る | `rules/task-board.md` |
 | routine | claude.ai のクラウド | 平日 8〜22 時の毎時、GitHub と Slack の変化をボードに写す | `rules/task-board.md` |
 
