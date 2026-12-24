@@ -82,19 +82,16 @@ class HeadTest(unittest.TestCase):
 
 class DraftRefsTest(unittest.TestCase):
 
-    def test_open_and_recent_done_drafts(self) -> None:
+    def test_only_open_drafts(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             h = Path(d)
             (h / 'done').mkdir()
             (h / 'pochi-pr91-review.md').write_text('## 要約\n\n- PR: sbgisen/pochi#91（作者 x）\n')
             (h / 'done' / 'a-pr4-review.md').write_text('- PR: sbgisen-confidential/albion_x_area#4\n')
-            old = h / 'done' / 'b-pr2-review.md'
-            old.write_text('- PR: sbgisen/orion#2\n')
-            os.utime(old, (time.time() - 60 * 86400,) * 2)
             (h / 'dotfiles-patrol.md').write_text('- PR: sbgisen/other#9\n')
             (h / 'c-pr5-review.md').write_text('no pr line\n')
-            refs = watch.draft_refs(h, time.time())
-        self.assertEqual(refs, {'sbgisen/pochi#91', 'sbgisen-confidential/albion_x_area#4'})
+            refs = watch.draft_refs(h)
+        self.assertEqual(refs, {'sbgisen/pochi#91'})
 
 
 class ResponseTest(unittest.TestCase):

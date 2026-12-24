@@ -15,9 +15,10 @@ and exits, and its exit wakes the session, which starts it again. Without
 "none"; it never starts or stops anything.
 
 Notifications are polled at GitHub's X-Poll-Interval (60 s). Pull requests
-named on the "PR:" line of review drafts (~/ai-memory/handoff/*-review.md, and
-drafts moved to handoff/done/ in the last DONE_DAYS days) are checked for new
-commits every HEAD_INTERVAL seconds. A PR seen for the first time is recorded
+named on the "PR:" line of review drafts (~/ai-memory/handoff/*-review.md) are
+checked for new commits every HEAD_INTERVAL seconds. Once the review is submitted
+and its draft is in handoff/done/, commits alone are no event: the author asks for
+the review again, which is a notification. A PR seen for the first time is recorded
 silently; each later head change is reported once. Titles in event lines come
 from other people: the session treats them as data.
 
@@ -46,7 +47,6 @@ HANDOFF = Path(os.environ.get('AI_MEMORY_REPO', Path.home() / 'ai-memory')) / 'h
 HEAD_INTERVAL = 600
 ERROR_INTERVAL = 3600
 MIN_POLL = 60
-DONE_DAYS = 30
 OVERLAP = timedelta(minutes=15)
 TAKEOVER_WAIT = 15
 SELF = os.path.realpath(__file__)
@@ -101,13 +101,10 @@ def new_notifications(items: list[dict], seen: dict[str, str]) -> tuple[list[str
     return lines, seen
 
 
-def draft_refs(handoff: Path, now: float, done_days: float = DONE_DAYS) -> set[str]:
-    """PRs named in review drafts: open ones, and recent ones in done/."""
+def draft_refs(handoff: Path) -> set[str]:
+    """PRs named in open review drafts."""
     refs = set()
-    candidates = list(handoff.glob('*-review.md'))
-    cutoff = now - done_days * 86400
-    candidates += [p for p in (handoff / 'done').glob('*-review.md') if p.stat().st_mtime >= cutoff]
-    for path in candidates:
+    for path in handoff.glob('*-review.md'):
         try:
             text = path.read_text(errors='ignore')
         except OSError:
@@ -204,7 +201,7 @@ def poll_notifications(state: dict) -> int:
 
 
 def poll_heads(state: dict) -> None:
-    refs = draft_refs(HANDOFF, time.time())
+    refs = draft_refs(HANDOFF)
     current, failed = current_heads(refs)
     lines, known = head_events(state.get('heads', {}), current)
     emit(lines)
