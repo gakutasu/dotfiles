@@ -53,6 +53,9 @@ def pull(**changes: object) -> dict:
     """Return a pull request of "author", reviewed by me at 4, with changes over it."""
     pr = {
         '__typename': 'PullRequest',
+        'assignees': {
+            'nodes': []
+        },
         'createdAt': at(0),
         'url': 'pull/1',
         'body': '',
@@ -159,13 +162,13 @@ class Turn(unittest.TestCase):
         lines = self.lines(pr)
         self.assertEqual(lines, [
             f'TURN replies o/r#1 5 replies:{at(10)}', '  to u4: "text"', '  u5 author: "which one?"',
-            '  u6 author: "done"', '  u8 other: "hey @me"', '  u9 author: "@me ok?"', '  to u5: "text"',
-            '  u10 author: "so?"'
+            '  to u4: "text"', '  u6 author: "done"', '  u8 other: "hey @me"', '  u9 author: "@me ok?"',
+            '  to u5: "text"', '  u10 author: "so?"'
         ])
-        self.assertEqual(len(self.lines(pr, None, {'replies': at(6)})), 5)
+        self.assertEqual(len(self.lines(pr, None, {'replies': at(6)})), 6)
         self.assertTrue(self.lines(pr, None, {'replies': at(10)})[0].startswith('WAIT'))
         # The work on a request covers the answers before it.
-        self.assertEqual(len(self.lines(pr, None, {'request': at(7), 'head': NEW})), 5)
+        self.assertEqual(len(self.lines(pr, None, {'request': at(7), 'head': NEW})), 6)
 
     def test_answers_to_my_comment_anywhere(self) -> None:
         talk = [said('other', 4), said('me', 5, 'may I?'), said('ci', 6, kind='Bot'), said('other', 7, 'sure')]
@@ -189,7 +192,48 @@ class Turn(unittest.TestCase):
         mine['reviewThreads']['nodes'][0]['isResolved'] = True
         self.assertEqual(self.lines(mine)[1:], ['  u8 other: "see below"'])
 
+    def test_one_answer_in_a_thread_leaves_the_others_open(self) -> None:
+        # GitHub keeps an answer in a thread as a review without a text.
+        empty = said('me', 7, '', state='COMMENTED')
+        threads = [[said('other', 5, '@me why?')], [said('other', 6, '@me how?'), said('me', 7)]]
+        for who in ('me', 'author'):
+            pr = pull(author={'login': who}, asked=[], reviews=[empty], threads=threads)
+            self.assertEqual(self.lines(pr)[1:], ['  u5 other: "@me why?"'])
+        # A review of my own pull request does not cover them either.
+        own = pull(author={'login': 'me'}, reviews=[said('me', 7, state='COMMENTED')], threads=threads)
+        self.assertEqual(self.lines(own)[1:], ['  u5 other: "@me why?"'])
+
+    def test_handing_out_the_first_review_keeps_the_question(self) -> None:
+        talk = [said('me', 3, 'may I?'), said('author', 5, 'why?')]
+        pr = pull(requests=[asked(0)], asked=[asked(6)], reviews=[], comments=talk)
+        self.assertEqual(self.lines(pr, None, {'request': at(6), 'head': NEW})[-1], '  u5 author: "why?"')
+
+    def test_talk_of_others_after_my_comment(self) -> None:
+        talk = [said('me', 5), said('author', 6, '@other can you test it?')]
+        self.assertEqual(self.lines(issue('author', *talk)), [])
+        # My review counts as what the author answers.
+        pr = pull(reviews=[said('me', 4, 'may I?', state='COMMENTED')], comments=[said('author', 5, 'sure')])
+        self.assertEqual(self.lines(pr)[1:], ['  to u4: "may I?"', '  u5 author: "sure"'])
+
+    def test_answer_with_a_draft_is_not_asked_for_again(self) -> None:
+        pr = pull(comments=[said('author', 5, 'ok?'), said('author', 6, 'and?')])
+        draft = {'review': False, 'open': False, 'heads': [], 'written': 0, 'answers': {'u5'}}
+        self.assertEqual(self.lines(pr, draft)[2:], ['  u6 author: "and?"'])
+
+    def test_session_is_the_one_of_what_was_answered(self) -> None:
+        threads = [[said('me', 4), said('author', 6, 'ok?')], [said('me', 5)]]
+        seen = []
+        list(turn.turn('o/r#1', pull(threads=threads), 'me', set(), None, {}, NOW, lambda said: seen.extend(said)))
+        self.assertEqual([c['url'] for c in seen], ['u4'])
+
+    def test_comment_i_have_yet_to_submit(self) -> None:
+        pr = turn.fetched(pull(threads=[[said('author', 5, '@me ok?'), said('me', 6, createdAt=None)]]))
+        self.assertEqual(self.lines(pr)[1:], ['  u5 author: "@me ok?"'])
+
     def test_issue_that_names_me(self) -> None:
+        for reviews, found in (([], 1), ([said('me', 4, state='APPROVED')], 0)):
+            pr = pull(body='@me ok?', createdAt=at(1), reviews=reviews, asked=[])
+            self.assertEqual(sum('ok?' in line for line in self.lines(pr)), found)
         self.assertEqual(self.lines(issue('author', body='@me ok?'))[1:], ['  u1 author: "@me ok?"'])
         self.assertEqual(self.lines(issue('author', body='@me ok?', assigned='me')), [])
 
@@ -230,7 +274,9 @@ class Turn(unittest.TestCase):
         pr = pull(requests=[asked(0)], asked=[asked(6)])
         known = {'request': at(6), 'head': NEW, 'request_at': NOW - 7 * HOUR, 'request_tries': 1}
         self.assertIn('rerequest', self.lines(pr, written(False, NEW), known)[0])
-        self.assertTrue(self.lines(pr, written(True, NEW, 17), known)[0].startswith('WAIT'))
+        # Written before the session was done, or after.
+        for hour in (15, 17):
+            self.assertTrue(self.lines(pr, written(True, NEW, hour), known)[0].startswith('WAIT'))
         self.assertTrue(self.lines(pr, None, {**known, 'request_at': NOW - HOUR})[0].startswith('WAIT'))
         self.assertTrue(self.lines(pr, None, {**known, 'request_at': None})[0].startswith('WAIT'))
         self.assertTrue(self.lines(pr, None, {**known, 'request_tries': 3})[0].startswith('TURN failed o/r#1 '))
@@ -308,15 +354,31 @@ class State(unittest.TestCase):
 
     def test_session_that_wrote_my_comment(self) -> None:
         first, second = (said('me', hour, url=f'https://x/1#issuecomment-{hour}00') for hour in (5, 7))
-        pr = pull(reviews=[], comments=[first, said('other', 6), second])
-        self.assertIsNone(turn.posted_by(pr, 'me'))
+        self.assertIsNone(turn.posted_by([first, second]))
         self.session('o/a#1', ('2026-12-24T05:00:03.100Z', 'posted 500'), (at(9), 'issuecomment-700'))
         self.session('o/b#1', (at(8), 'read issuecomment-500'), ('2026-12-24T07:00:02Z', 'number 17001'))
         # Who only reads it later did not write it, and a longer number is another comment.
-        self.assertEqual(turn.posted_by(pr, 'me'), 'o/a#1')
+        self.assertEqual(turn.posted_by([first, second]), 'o/a#1')
         self.session('o/c#1', ('2026-12-24T07:00:02Z', '{"id":700}'))
-        self.assertEqual(turn.posted_by(pr, 'me'), 'o/c#1')
-        self.assertIsNone(turn.posted_by(pr, 'other-one'))
+        self.session('o/d#1', ('2026-12-24T07:01:00Z', 'read 700'))
+        self.assertEqual(turn.posted_by([first, second]), 'o/c#1')
+        self.assertEqual(turn.posted_by([first]), 'o/a#1')
+        self.assertIsNone(turn.posted_by([]))
+
+    def test_review_requests_survive_another_search_that_fails(self) -> None:
+        answers = {'user': '{"login": "me"}', 'user/teams?per_page=100': '[]'}
+
+        def search(query: str) -> set[str]:
+            if 'requested' not in query:
+                raise RuntimeError('no')
+            return {'o/r#1'}
+
+        out = io.StringIO()
+        with mock.patch.object(turn, 'gh', answers.get), mock.patch.object(turn, 'search', search), \
+                mock.patch.object(turn, 'fetch', lambda ref: pull(requests=[asked(0)], reviews=[])), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(turn.check(), 0)
+        self.assertEqual([line.split()[0] for line in out.getvalue().splitlines()], ['ERROR'] * 4 + ['TURN'])
 
     def test_commented(self) -> None:
         nodes = [{'issue': {'number': n, 'updatedAt': at(n), 'repository': {'nameWithOwner': 'O/R'}}} for n in (3, 5)]
@@ -326,7 +388,7 @@ class State(unittest.TestCase):
 
     def test_drafts(self) -> None:
         folder = self.home / 'handoff'
-        text = '---\nstatus: {}\ngithub: O/r#{}\n---\n- PR: O/r#{}（作者 x、head `{}`）\n'
+        text = '---\nstatus: {}\ngithub: O/r#{}\n---\n- PR: O/r#{}（作者 x、head `{}`）\n返信先: https://x/3#issuecomment-1\n'
         for name, *values in (('a-review.md', 'open', 1, 1, NEW), ('done/b-review.md', 'done', 2, 2, OLD[:7]),
                               ('c-reply.md', 'open', 3, 9, OLD)):
             (folder / name).write_text(text.format(*values))
@@ -337,19 +399,22 @@ class State(unittest.TestCase):
                     'review': True,
                     'open': True,
                     'heads': [NEW],
-                    'written': 50
+                    'written': 50,
+                    'answers': set()
                 },
                 'o/r#2': {
                     'review': True,
                     'open': False,
                     'heads': [OLD[:7]],
-                    'written': 50
+                    'written': 50,
+                    'answers': set()
                 },
                 'o/r#3': {
                     'review': False,
                     'open': False,
                     'heads': [],
-                    'written': 50
+                    'written': 50,
+                    'answers': {'https://x/3#issuecomment-1'}
                 }
             })
 
@@ -370,6 +435,7 @@ class State(unittest.TestCase):
         with mock.patch.object(turn, 'gh', answers.get), mock.patch.object(turn, 'fetch', fetch), \
                 mock.patch.object(turn, 'search', lambda q: {'o/r#1'} if 'requested' in q else {'o/r#2'}), \
                 mock.patch.object(turn, 'commented', lambda since: {'o/r#4'}), \
+                mock.patch.object(turn.time, 'time', lambda: NOW), \
                 contextlib.redirect_stdout(out):
             self.assertEqual(turn.check(), 0)
         self.assertEqual([line.split()[:2] for line in out.getvalue().splitlines()],

@@ -685,10 +685,13 @@ def place_for(repo: str,
     before: the session that the request goes on in, if any.
     """
     with target_lock(f'clone-{repo}'):
+        # An answer to a stranger is drafted without trusting what is in a clone of theirs.
+        if kind == 'reply' and not allowed(repo):
+            return reply_place(repo, before) or Place(HOME)
         place = fix_place(repo, target) if kind == 'fix' else locate(repo, target)
         if place.clone_to:
             clone_repo(repo, place.clone_to)
-    if kind == 'reply' and place.why in ('needs-clone', 'not-allowed'):
+    if kind == 'reply' and place.why == 'needs-clone':
         place = reply_place(repo, before) or place
     if place.why in ('needs-clone', 'not-allowed'):
         print(f'claude-handoff-notify: needs-clone {repo}' +
@@ -1253,9 +1256,13 @@ def taken(session: str, timeout: float = 15) -> bool:
     return False
 
 
-def hand_over(key: str, rec: dict, prompt: str, dry_run: bool) -> None:
-    """Leave the request to a running session; the user is told when it is idle and does not take it."""
-    remember(key, rec)
+def hand_over(key: str, rec: dict, prompt: str, dry_run: bool, keep: bool = False) -> None:
+    """Leave the request to a running session; the user is told when it is idle and does not take it.
+
+    keep: the target has a session of its own, which stays the one for its other requests.
+    """
+    if not keep:
+        remember(key, rec)
     session, name = rec['session'], rec['name']
     told = (INBOX / session).exists()
     put_request(session, prompt, sys.argv[1:], dry_run)
@@ -1415,7 +1422,9 @@ def main() -> None:
     ap.add_argument('--kind', choices=[*KINDS, 'pr', 'issue'], help='what to draft (pr/issue: old names)')
     ap.add_argument('--mine', action='store_true', help='with --kind pr: the pull request is mine (reply)')
     ap.add_argument('--label', help='text inside 【】 (default: the folder the session opens in)')
-    ap.add_argument('--session-of', metavar='TARGET', help='without a session of its own, go on with that of TARGET')
+    ap.add_argument('--session-of',
+                    metavar='TARGET',
+                    help='without a session of its own (with --kind reply: also with one), go on with that of TARGET')
     ap.add_argument('--take', action='store_true', help='take the target over from a PC that has been silent')
     ap.add_argument('--dry-run', action='store_true', help='start the session but do not notify')
     ap.add_argument('--gc', action='store_true', help='remove sessions of finished or old memos')
@@ -1452,6 +1461,10 @@ def main() -> None:
     else:
         ap.error('MEMO or --task is required')
 
+    # An answer goes to the session that wrote what it answers, next to one that the target may have itself.
+    wrote = remembered(args.session_of) if args.session_of and kind == 'reply' else None
+    if wrote:
+        tmux_name = f"{tmux_name}_{wrote['session'][:8]}"
     claimed = False
     try:
         if not args.dry_run and not TOPIC_FILE.exists():
@@ -1466,8 +1479,7 @@ def main() -> None:
         cwd = workdir(meta) if meta else None
         if cwd is None and github:
             repo = github.split('#')[0]
-            known = remembered(github) or args.session_of and remembered(args.session_of) or None
-            place = place_for(repo, github, url, args.dry_run, kind, known)
+            place = place_for(repo, github, url, args.dry_run, kind, wrote or remembered(github))
             cwd, add_dirs = place.cwd, place.add_dirs
             if kind == 'fix':
                 mounts = home_mounts()
@@ -1481,20 +1493,21 @@ def main() -> None:
             sys.exit(f'claude-handoff-notify: {cwd} is on the robot side; no session')
         key = github or tmux_name
         with target_lock(key):
-            before = remembered(key) or args.session_of and remembered(args.session_of)
+            own = remembered(key)
+            before = wrote or own or args.session_of and remembered(args.session_of)
             name = before['name'] if before else f'【{args.label or folder_label(cwd)}】{heading}'
             # A fix moves the target's session from the user's workspace to the one made for it.
             if before and kind != 'fix' and local_dir(pathlib.Path(before['cwd']), mounts):
                 cwd = pathlib.Path(before['cwd'])
-            running = existing(github, tmux_name)
-            if not running and before and args.session_of:
+            running = existing(None if wrote else github, tmux_name)
+            if not running and before and args.session_of and not wrote:
                 running = existing(args.session_of, safe_name(args.session_of.lower()))
             if not running and before and open_elsewhere(before['session']):
                 # A second process on the same session would split its transcript.
                 running = before
             if running:
                 claimed = False
-                hand_over(key, running, prompt, args.dry_run)
+                hand_over(key, running, prompt, args.dry_run, keep=bool(wrote and own))
                 return
             why = trust_folders([cwd, *add_dirs], mounts)
             if why:
@@ -1542,7 +1555,8 @@ def main() -> None:
                 'started': time.time(),
             }
             write_json(record_file, saved)
-            remember(key, saved)
+            if not (wrote and own):
+                remember(key, saved)
             # From here on the claim goes with the session.
             claimed = False
             if github:

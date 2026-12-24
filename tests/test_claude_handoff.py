@@ -1811,6 +1811,40 @@ class NotifyMain(TempHome):
         self.start('--task', 'o/r#8', '--kind', 'pr', '--mine', '--session-of', 'o/r#2')
         self.assertIsNone(self.arg('--resume'))
 
+    def test_answer_goes_to_the_session_that_wrote_the_comment(self) -> None:
+        self.workspace()
+        sessions = []
+        for target in ('o/r#1', 'o/r#2'):
+            self.start('--task', target, '--kind', 'review')
+            sessions.append(self.arg('--session-id'))
+            self.transcript_of(sessions[-1])
+        self.start('--task', 'o/r#1', '--kind', 'reply', '--session-of', 'o/r#2')
+        self.assertEqual(self.arg('--resume'), sessions[1])
+        # Running, it gets the request, and nothing is stopped for that.
+        live = {'sessionId': sessions[1], 'entrypoint': 'claude-vscode', 'status': 'busy', 'pid': 1}
+        self.patch(notify, 'live_session', lambda s: live if s == sessions[1] else None)
+        self.start('--task', 'o/r#1', '--kind', 'reply', '--session-of', 'o/r#2')
+        self.assertEqual((self.tmux, (notify.INBOX / sessions[1]).exists()), ([], True))
+        # The other requests stay with the session that the target has itself.
+        self.start('--task', 'o/r#1', '--kind', 'follow')
+        self.assertEqual(self.arg('--resume'), sessions[0])
+
+    def test_answer_in_a_repository_without_a_clone(self) -> None:
+        self.workspace()
+        self.start('--task', 'o/r#1', '--kind', 'review')
+        first, folder = self.arg('--session-id'), self.opened(self.tmux[0])[0]
+        self.transcript_of(first)
+        self.start('--task', 'stranger/x#7', '--kind', 'reply', '--session-of', 'o/r#1')
+        self.assertEqual((self.arg('--resume'), self.opened(self.tmux[0])[0]), (first, folder))
+        # What is in a clone of a stranger is not trusted for an answer.
+        git_clone(self.home / 'work' / 'x', 'https://github.com/stranger/x.git')
+        self.start('--task', 'stranger/x#8', '--kind', 'reply')
+        self.assertEqual((self.arg('--resume'), self.opened(self.tmux[0])[0]), (None, self.home))
+        self.assertEqual(self.cloned, [])
+        with self.assertRaises(SystemExit) as raised:
+            self.start('--task', 'stranger/y#9', '--kind', 'review')
+        self.assertEqual(raised.exception.code, notify.NEEDS_CLONE)
+
     def test_session_whose_transcript_is_gone_is_not_resumed(self) -> None:
         self.workspace()
         self.start('--task', 'o/r#1', '--kind', 'review')
