@@ -113,6 +113,16 @@ rosclean() {
     fi
 }
 
+# Tab completion for "cb <pkg>" and "rosclean <pkg>": packages of the current
+# workspace. Without --log-base, every Tab would add an entry to log/.
+_ros_pkg_complete() {
+    local ws
+    [ "$COMP_CWORD" -eq 1 ] || return
+    ws=$(find_ros_workspace_root 2>/dev/null) || return
+    COMPREPLY=($(compgen -W "$(cd "$ws" && colcon --log-base /dev/null list -n 2>/dev/null)" -- "$2"))
+}
+complete -F _ros_pkg_complete cb rosclean
+
 
 REAL_ROSDEP="$(command -v rosdep)"
 rosdep() {
