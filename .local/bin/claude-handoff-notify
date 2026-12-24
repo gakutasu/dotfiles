@@ -794,10 +794,14 @@ def transcript(session: str, cwd: pathlib.Path) -> pathlib.Path | None:
 
 
 # How the transcript records background work (Bash run_in_background, a command moved to the background,
-# an async agent, Monitor) starting, and ending: a <task-notification> with a final status, or TaskStop.
+# an async agent or one resumed by SendMessage, Monitor) starting, and ending: a <task-notification> with a final
+# status, one of a Monitor that expired, which has no status, or TaskStop.
 BG_STARTED = re.compile(r'Command running in background with ID: (\w+)|moved to the background \(ID: (\w+)\)'
-                        r'|Async agent launched[^\n]*\nagentId: (\w+)|Monitor started \(task (\w+)')
-BG_ENDED = re.compile(r'<task-id>(\w+)</task-id>.*?<status>(?:completed|failed|killed|stopped)</status>', re.S)
+                        r'|Async agent launched[^\n]*\nagentId: (\w+)|Monitor started \(task (\w+)'
+                        r'|"resumedAgentId":\s*"(\w+)"')
+BG_ENDED = re.compile(
+    r'<task-id>(\w+)</task-id>(?:(?!</task-notification>).)*?'
+    r'(?:<status>(?:completed|failed|killed|stopped)</status>|<event>\[Monitor expired after )', re.S)
 BG_STOPPED = re.compile(r'Successfully stopped task: (\w+)')
 
 
@@ -830,11 +834,16 @@ def read_transcript(path: pathlib.Path | None, since: float = 0) -> Transcript:
             content = message.get('content')
         except (ValueError, AttributeError):
             continue
+        # A copy of earlier messages.
+        if entry.get('type') == 'api-request-blob':
+            continue
         if since and entry_time(entry) < since:
             continue
         # The end of background work comes as a message, or within a turn that is still going on as an attachment.
+        # What the user types meanwhile is an attachment too, of another mode.
         queued = entry.get('attachment')
-        queued = queued.get('prompt') if isinstance(queued, dict) and queued.get('type') == 'queued_command' else None
+        ended = isinstance(queued, dict) and queued.get('commandMode') == 'task-notification'
+        queued = queued.get('prompt') if ended else None
         for text in (block_text(content) if message.get('role') == 'user' else '', block_text(queued)):
             if '<task-notification>' in text:
                 running -= set(BG_ENDED.findall(text))

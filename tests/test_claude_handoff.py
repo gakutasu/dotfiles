@@ -470,12 +470,22 @@ class Status(TempHome):
         # The user has not answered yet.
         flag.write_text('0')
         self.assertEqual(states(), ('ready', 'ready'))
-        flag.unlink()
+        # The hook marks the answer; the flag stays until the next --gc.
+        flag.with_name('s1.released').write_text('0')
+        self.assertEqual(states(), ('waiting', 'idle'))
         # The draft is still open.
         memo.write_text('---\nstatus: open\ngithub: o/r#1\n---\n')
         self.assertEqual(states(), ('ready', 'ready'))
         memo.write_text('---\nstatus: done\ngithub: o/r#1\n---\n')
         self.assertEqual(states(), ('waiting', 'idle'))
+        # The patrol noted its start, not its end.
+        started = {'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'started': {'target': 'o/r#1'}}
+        (self.home / 'patrol' / 'log.jsonl').write_text(json.dumps(started) + '\n')
+        self.assertEqual(states(), ('waiting', 'idle'))
+        # Without GitHub the way to the session stays.
+        self.patch(daemon, 'github_status', lambda wanted: {})
+        entry = daemon.status(['o/r#1'])['targets']['o/r#1']
+        self.assertEqual((entry['label'], entry['url']), ('セッションあり', 'u'))
 
     def test_session_of_an_issue_shows_at_its_pull_request(self) -> None:
         github = {
@@ -1170,15 +1180,37 @@ class Questions(TempHome):
 
     def test_background_work_that_ends_within_a_turn(self) -> None:
         f = self.home / 't.jsonl'
+
+        def left(*lines: str) -> set:
+            f.write_text('\n'.join(lines))
+            return set(notify.read_transcript(f).background)
+
+        def queued(prompt: str, mode: str = 'task-notification') -> str:
+            attachment = {'type': 'queued_command', 'commandMode': mode, 'prompt': prompt}
+            return json.dumps({'type': 'attachment', 'attachment': attachment})
+
+        def note(task: str, rest: str) -> str:
+            return f'<task-notification>\n<task-id>{task}</task-id>\n{rest}\n</task-notification>'
+
         started = self.result('Command running in background with ID: b1. Output is being written to: /tmp/x')
-        text = json.loads(self.notification('b1', 'completed'))['message']['content']
-        for prompt in (text, [{'type': 'text', 'text': text}] if isinstance(text, str) else text):
-            queued = {'type': 'attachment', 'attachment': {'type': 'queued_command', 'prompt': prompt}}
-            f.write_text('\n'.join([started, json.dumps(queued)]))
-            self.assertEqual(notify.read_transcript(f).background, frozenset())
-        other = {'type': 'attachment', 'attachment': {'type': 'file', 'prompt': None}}
-        f.write_text('\n'.join([started, json.dumps(other)]))
-        self.assertEqual(notify.read_transcript(f).background, {'b1'})
+        done = note('b1', '<status>completed</status>')
+        self.assertEqual(left(started, queued(done)), set())
+        # The user quotes one.
+        self.assertEqual(left(started, queued(done, mode='prompt')), {'b1'})
+        # The status is that of the next one.
+        both = note('b1', '<event>x</event>') + '\n' + note('b2', '<status>completed</status>')
+        self.assertEqual(left(started, queued(both)), {'b1'})
+        # A copy of what came before.
+        self.assertEqual(left(started, queued(done), json.dumps({
+            **json.loads(started), 'type': 'api-request-blob'
+        })), set())
+        # A Monitor that ran out, and one that tells of something.
+        for event, still in (('[Monitor expired after 30m with no events delivered.]', set()), ('expired', {'b1'})):
+            self.assertEqual(left(started, queued(note('b1', f'<event>{event}</event>'))), still)
+        # An agent goes on after its end.
+        resumed = self.result('{"success":true,"message":"Resuming agent b1","resumedAgentId":"b1"}')
+        self.assertEqual(left(started, queued(done), resumed), {'b1'})
+        self.assertEqual(left(started, queued(done), resumed, queued(done)), set())
 
     def test_background_work_of_an_earlier_process_does_not_count(self) -> None:
         result = {'type': 'tool_result', 'content': 'Command running in background with ID: b1'}

@@ -614,8 +614,12 @@ def patrol_log_working(path: pathlib.Path) -> dict:
 
 def settled(rec: dict, live: dict, memos: dict) -> bool:
     """Whether the user has answered the session and no draft is left: it is only still open."""
-    return live.get('status') == 'idle' and rec['github'].lower() not in memos \
-        and not notify_mod.until_user_path(rec.get('session') or '-').exists() and not notify_mod.working(rec)
+    if live.get('status') != 'idle' or rec['github'].lower() in memos:
+        return False
+    # The flag itself goes later, with the next --gc.
+    flag = notify_mod.until_user_path(rec.get('session') or '-')
+    answered = not flag.exists() or flag.with_name(flag.name + '.released').exists()
+    return answered and not notify_mod.working(rec)
 
 
 def live_here() -> dict:
@@ -805,7 +809,7 @@ def status(wanted: list[str] = ()) -> dict:
 
     now = time.time()
     for target, ts in patrol_log_working(PATROL / 'log.jsonl').items():
-        if now - ts < WORKING_MAX:
+        if now - ts < WORKING_MAX and target.lower() not in still_open:
             put(target, 'working', reason='パトロールが作成中')
 
     elsewhere = live_elsewhere()
@@ -906,8 +910,9 @@ def status(wanted: list[str] = ()) -> dict:
         return next((t for t in (target, *issues) if t in sessions), None)
 
     for target, rec in still_open.items():
-        entry = targets.get(target)
-        if entry and entry['state'] not in SETTLED and 'session' not in entry:
+        # GitHub did not tell its state.
+        entry = targets.setdefault(target, {'state': 'waiting', 'label': 'セッションあり'})
+        if entry['state'] not in SETTLED and 'session' not in entry:
             entry.update(session=rec.get('name'), url=rec.get('url'), open='セッションが開いている')
     for target, entry in targets.items():
         at = source(target, entry, elsewhere)
