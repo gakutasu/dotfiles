@@ -3,24 +3,29 @@
 # ROS2 default workspace path
 ROS_WS=~/ros
 export _colcon_cd_root=$ROS_WS
-# The workspace loads /opt/ros by itself, so load that only without a workspace.
-if [ -f "$ROS_WS/install/setup.bash" ]; then
-    source "$ROS_WS/install/setup.bash"
-else
+# A built workspace loads /opt/ros by itself.
+[ -f "$ROS_WS/install/setup.bash" ] && source "$ROS_WS/install/setup.bash"
+if ! type -P ros2 >/dev/null; then
     ros2_setup_bash=$(find /opt/ros -maxdepth 2 -name setup.bash 2>/dev/null | head -n 1)
-    [ -n "$ros2_setup_bash" ] && source "$ros2_setup_bash"
+    if [ -n "$ros2_setup_bash" ]; then
+        source "$ros2_setup_bash"
+        # Again, to put the workspace before /opt/ros.
+        [ -f "$ROS_WS/install/local_setup.bash" ] && source "$ROS_WS/install/local_setup.bash"
+    fi
 fi
 
-# _ros_pids: own processes that have a ROS or Gazebo library loaded. Command
-# lines are no guide: "ros" is in "microsoft" and in any text that names a path.
+# _ros_pids [pid...]: own processes (or those of the given) that run code from a
+# ROS or Gazebo library. Command lines are no guide: "ros" is in "microsoft" and
+# in any text that names a path.
 _ros_pids() {
-    grep -lE '/lib(rcl|rmw[a-z_]*|gz-sim[0-9]*[a-z-]*|ignition-gazebo[0-9]*[a-z-]*|gazebo[a-z_]*)\.so' \
-        /proc/[0-9]*/maps 2>/dev/null | cut -d/ -f3
+    [ $# -gt 0 ] || set -- '[0-9]*'
+    grep -lE ' r-xp .*/lib(rcl|rmw[a-z_]*|gz-sim[0-9]*[a-z-]*|ignition-gazebo[0-9]*[a-z-]*|gazebo[a-z_]*)\.so[.0-9]*( \(deleted\))?$' \
+        $(printf '/proc/%s/maps ' "$@") 2>/dev/null | cut -d/ -f3
 }
 
 # roskill: stop all ROS and Gazebo processes; -9 only for those that ignore Ctrl+C
 roskill() {
-    local pids
+    local pids tries=0
     pids=$(_ros_pids)
     if [ -z "$pids" ]; then
         echo "No ROS or Gazebo processes."
@@ -28,8 +33,8 @@ roskill() {
     fi
     ps -o pid=,args= -p "$(echo $pids | tr ' ' ',')" | cut -c1-"${COLUMNS:-120}"
     kill -INT $pids 2>/dev/null
-    local tries=0
-    while pids=$(_ros_pids) && [ -n "$pids" ]; do
+    # Only the processes that got Ctrl+C, not one that started in the meantime.
+    while pids=$(_ros_pids $pids) && [ -n "$pids" ]; do
         if [ "$tries" -ge 15 ]; then
             echo "Still running, killed with -9:" $pids
             kill -KILL $pids 2>/dev/null
@@ -119,32 +124,49 @@ rosclean() {
     fi
 }
 
-# _ros_pkgs dir: names of the packages under dir. Without --log-base, every call
-# would add an entry to log/.
+# _ros_pkgs dir: names of the packages under dir, the same as "colcon list -n" for
+# ROS packages. colcon runs the setup.py of plain Python packages to get their
+# name, and a Tab must not run code.
 _ros_pkgs() {
-    (cd "$1" && colcon --log-base /dev/null list -n 2>/dev/null)
+    find -L "$1" \( -path "$1/build" -o -path "$1/install" -o -path "$1/log" -o -name '.?*' \) -prune -o \
+        \( -name package.xml -o -name COLCON_IGNORE -o -name AMENT_IGNORE -o -name CATKIN_IGNORE \) -print 2>/dev/null |
+        awk '{ dir = $0; sub("/[^/]*$", "", dir) }
+            /IGNORE$/ { skip[dir]; next }
+            { pkg[dir] }
+            END {
+                for (p in pkg) {
+                    ok = !(p in skip)
+                    for (d = p; ok && sub("/[^/]*$", "", d);) ok = !(d in skip || d in pkg)
+                    if (ok) printf "%s/package.xml%c", p, 0
+                }
+            }' |
+        xargs -0r grep -hom1 '<name>[^<]*' | sed 's/.*>[[:space:]]*//; s/[[:space:]]*$//'
 }
 
 # Tab completion for the package name after cb, rosclean and colcon_cd.
-# colcon_cd also searches its saved root.
+# colcon_cd searches its saved root and the current directory.
 _ros_pkg_complete() {
     local ws
     [ "$COMP_CWORD" -eq 1 ] || return
     ws=$(find_ros_workspace_root 2>/dev/null)
-    COMPREPLY=($(compgen -W "$(
-        if [ "$1" != colcon_cd ]; then
-            [ -n "$ws" ] && _ros_pkgs "$ws"
-        else
-            [ -n "$_colcon_cd_root" ] && _ros_pkgs "$_colcon_cd_root" &
-            [ -n "$ws" ] && [ "$ws" != "$_colcon_cd_root" ] && _ros_pkgs .
-            wait
-        fi
-    )" -- "$2"))
+    if [ "$1" != colcon_cd ]; then
+        [ -n "$ws" ] && _complete_lines "$2" < <(_ros_pkgs "$ws")
+    else
+        _complete_lines "$2" < <(
+            [ -n "$_colcon_cd_root" ] && _ros_pkgs "$_colcon_cd_root"
+            [ -n "$ws" ] && _ros_pkgs "$PWD"
+        )
+    fi
 }
 complete -F _ros_pkg_complete cb rosclean colcon_cd
 
-# rviz2 -d <file>
-complete -f -o plusdirs -X '!*.rviz' rviz2
+# Only .rviz files after "rviz2 -d"
+_rviz2_complete() {
+    case "$3" in
+        -d | --display-config) _filedir rviz ;;
+    esac
+}
+complete -o default -F _rviz2_complete rviz2
 
 
 # type -P skips the function below when this file is sourced again.
@@ -166,22 +188,22 @@ rosdep() {
 }
 
 _rosdep_complete() {
-    local ws words=
+    local ws
     if [ "$COMP_CWORD" -eq 1 ]; then
-        words="check db install keys resolve search update what-needs where-defined"
-    else
-        case "${COMP_WORDS[1]}" in
-            resolve | search | what-needs | where-defined)
-                words=$("$REAL_ROSDEP" db 2>/dev/null | sed -n 's/ -> .*//p')
-                ;;
-            check | keys)
-                ws=$(find_ros_workspace_root 2>/dev/null) && words=$(_ros_pkgs "$ws")
-                ;;
-        esac
+        _complete_lines "$2" < <(printf '%s\n' check db fix-permissions init install keys resolve search update what-needs where-defined)
+        return
     fi
-    COMPREPLY=($(compgen -W "$words" -- "$2"))
+    case "${COMP_WORDS[1]}" in
+        resolve | search | what-needs | where-defined)
+            _complete_lines "$2" < <("$REAL_ROSDEP" db 2>/dev/null | sed -nE 's/^([^ ]+) -> .*/\1/p')
+            ;;
+        check | keys)
+            [[ " ${COMP_WORDS[*]} " == *" --from-paths "* ]] && return
+            ws=$(find_ros_workspace_root 2>/dev/null) && _complete_lines "$2" < <(_ros_pkgs "$ws")
+            ;;
+    esac
 }
-complete -F _rosdep_complete rosdep
+complete -o default -F _rosdep_complete rosdep
 
 # _rtop_load_color: return ANSI color for a load average value
 #   yellow if > cores, red if > cores * 1.5

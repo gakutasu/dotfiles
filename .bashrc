@@ -140,11 +140,22 @@ togif() {
 }
 complete -f -o plusdirs -X '!*.mp4' togif
 
+# _complete_lines <typed>: offer the lines of stdin as Tab completion. Not
+# "compgen -W", which runs a $(command) that is part of a name.
+_complete_lines() {
+    local line
+    COMPREPLY=()
+    while IFS= read -r line; do
+        [[ $line == "$1"* && $line != *[!A-Za-z0-9_.+-]* ]] && COMPREPLY+=("$line")
+    done
+}
+
 # Tab completion that these tools can print themselves, loaded on the first Tab
 # to keep the shell start fast. 124 makes bash look the completion up again.
 _load_own_completion() {
-    complete -r "$1"
-    case "$1" in
+    local name=${1##*/}
+    complete -r "$name"
+    case "$name" in
         npm) eval "$(npm completion 2>/dev/null)" ;;
         codex) eval "$(codex completion bash 2>/dev/null)" ;;
     esac
@@ -155,20 +166,32 @@ complete -F _load_own_completion npm codex
 # claude prints no completion, so take the names from its help.
 _claude_complete() {
     [ "$COMP_CWORD" -eq 1 ] || [ "${2#-}" != "$2" ] || return
-    COMPREPLY=($(compgen -W "$(claude --help 2>/dev/null |
-        sed -nE 's/^  ([a-z][a-z-]*).*/\1/p; s/^  (-[^ ]+, )?(--[a-z-]+).*/\2/p')" -- "$2"))
+    _complete_lines "$2" < <(claude --help 2>/dev/null | awk '
+        /^[A-Z][a-z]*:/ { commands = /^Commands/ }
+        commands && /^  [a-z]/ { gsub(/\|/, "\n", $1); print $1 }
+        /^  -/ { for (i = 1; $i ~ /^-/; i++) { sub(/,$/, "", $i); if ($i ~ /^--/) print $i } }')
 }
 complete -o default -F _claude_complete claude
 
 # Module names after "./setup.sh" or "sh <dir>/setup.sh" of the dotfiles
 _setup_sh_complete() {
-    local i=0 script dir
-    [ "$1" = sh ] && i=1
-    [ "$COMP_CWORD" -gt "$i" ] || return
+    local i=0 script dir=. module
+    [ "${1##*/}" = sh ] && i=1
     script=${COMP_WORDS[i]/#\~/$HOME}
-    dir=$(dirname "$script")
-    [ "$(basename "$script")" = setup.sh ] && [ -d "$dir/modules" ] || return
-    COMPREPLY=($(compgen -W "$(ls "$dir/modules")" -- "$2"))
+    if [ "$COMP_CWORD" -gt "$i" ] && [ "${script##*/}" = setup.sh ]; then
+        [[ $script == */* ]] && dir=${script%/*}
+        _complete_lines "$2" < <(for module in "$dir"/modules/*/setup.sh; do
+            module=${module%/setup.sh}
+            echo "${module##*/}"
+        done)
+    elif [ "$i" -eq 1 ]; then
+        # The file of bash-completion takes over "sh" when it is loaded.
+        if ! declare -F _sh >/dev/null; then
+            source /usr/share/bash-completion/completions/sh 2>/dev/null || return
+            complete -o default -F _setup_sh_complete sh
+        fi
+        _sh "$@"
+    fi
 }
 complete -o default -F _setup_sh_complete setup.sh sh
 
@@ -179,8 +202,16 @@ complete -o default -F _setup_sh_complete setup.sh sh
 register-python-argcomplete() {
     local tool cache stamp saved out
     tool=$(type -P register-python-argcomplete) || return
+    case "$tool" in
+        /usr/bin/* | /bin/*) ;;
+        *)
+            # From a venv or pip: its library is somewhere else, so do not cache.
+            "$tool" "$@"
+            return
+            ;;
+    esac
     cache=~/.cache/argcomplete/${*//\//_}
-    stamp="# $(stat -Lc %Z.%Y.%s "$tool" /usr/lib/python3/dist-packages/argcomplete/shell_integration.py 2>/dev/null | tr '\n' ' ')"
+    stamp="# $(stat -Lc %i.%.Z.%s "$tool" /usr/lib/python3/dist-packages/argcomplete/shell_integration.py 2>/dev/null | tr '\n' ' ')"
     if [ -f "$cache" ]; then
         saved=$(<"$cache")
         if [ "${saved%%$'\n'*}" = "$stamp" ]; then
