@@ -1807,7 +1807,7 @@ class NotifyMain(TempHome):
             self.assertEqual((self.tmux, self.sent), ([], []))
             box = json.loads((notify.INBOX / session).read_text())
             self.assertIn('「follow」', box['prompt'])
-            self.assertEqual(box['argv'], ['--task', 'o/r#1', '--kind', 'follow'])
+            self.assertEqual([r['argv'] for r in box['requests']], [['--task', 'o/r#1', '--kind', 'follow']])
         # The user may be at work in it: the mode changes when the request is taken.
         self.assertTrue(flag.exists())
         self.took = False
@@ -1818,16 +1818,37 @@ class NotifyMain(TempHome):
         self.assertEqual((self.tmux, self.sent[0][0]), ([], name))
         self.assertTrue((notify.INBOX / session).exists())
 
-    def test_resumed_session_drops_what_was_left_for_it(self) -> None:
+    def test_requests_left_for_a_session_add_up(self) -> None:
         self.workspace()
         self.start('--task', 'o/r#1', '--kind', 'review')
         session = self.arg('--session-id')
         self.transcript_of(session)
-        notify.put_request(session, 'old', [])
+        box = notify.INBOX / session
+        box.parent.mkdir(parents=True, exist_ok=True)
+        # As written before a box held several.
+        box.write_text(json.dumps({'prompt': notify.AGAIN + 'first', 'argv': ['--task', 'o/r#1']}))
+        for prompt in ('second', 'second'):
+            notify.put_request(session, prompt, ['--memo', prompt])
+        prompt = json.loads(box.read_text())['prompt']
+        self.assertEqual([prompt.count(t) for t in (notify.AGAIN, 'first', 'second')], [1, 1, 1])
+        self.patch(notify, 'live_session', lambda s: None)
+        self.patch(notify, 'LOG', self.home / 'notify.log')
+        with mock.patch.object(notify.subprocess, 'Popen') as popen:
+            notify.start_left_requests()
+        self.assertEqual([c.args[0][1:] for c in popen.call_args_list], [['--task', 'o/r#1'], ['--memo', 'second']])
+
+    def test_resumed_session_gets_what_was_left_for_it(self) -> None:
+        self.workspace()
+        self.start('--task', 'o/r#1', '--kind', 'review')
+        session = self.arg('--session-id')
+        self.transcript_of(session)
+        notify.put_request(session, 'left before', [])
         notify.MOVED.mkdir()
         (notify.MOVED / session).write_text('question')
         self.start('--task', 'o/r#1', '--kind', 'follow')
         self.assertEqual(self.arg('--resume'), session)
+        self.assertIn('left before', self.tmux[-1][-1])
+        self.assertIn('「follow」', self.tmux[-1][-1])
         self.assertEqual([*notify.INBOX.iterdir(), *notify.MOVED.iterdir()], [])
 
     def test_session_started_before_targets_is_found(self) -> None:
@@ -2110,7 +2131,7 @@ class Reask(TempHome):
             self.assertIsNone(p.poll())
             self.assertFalse(self.flag('.seen').exists() and entrypoint == 'claude-vscode')
             self.status('idle')
-            self.assertEqual((p.communicate(timeout=8)[1], p.returncode), ('follow it\n', 2))
+            self.assertEqual((p.communicate(timeout=8)[1], p.returncode), (notify.AGAIN + 'follow it\n', 2))
             self.assertTrue(self.flag('.seen').exists())
             self.assertEqual(list(notify.INBOX.iterdir()), [])
             self.claude.kill()

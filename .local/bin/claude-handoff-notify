@@ -125,6 +125,7 @@ TITLES = {
 }
 AGAIN = ('ユーザーからの新しい依頼（claude-handoff-notify が渡した）。このセッションで前に扱った対象の続き。'
          '前のやり取りを踏まえ、変わった所を確かめてから進める。\n')
+JOINT = '\n\nもう 1 件の依頼（どちらも行う）:\n'
 ASK = ('下書きができたら、draft-session.md の「見せ方」のとおりに、'
        'PR か issue の概要、著者が伝えたいこと、必要な判断、'
        '投稿する本文の全文をチャットに出し、続けて、承認するか直すかを AskUserQuestion で聞いて。'
@@ -1201,9 +1202,27 @@ def leave_away(session: str) -> None:
 
 
 def put_request(session: str, prompt: str, argv: list[str], dry_run: bool = False) -> None:
-    """Leave the prompt for handoff_reask.py. argv: what --gc runs when the session ends before taking it."""
+    """Leave the prompt for handoff_reask.py, after those not taken yet.
+
+    argv: what --gc runs when the session ends before taking it.
+    """
     INBOX.mkdir(parents=True, exist_ok=True)
-    write_json(INBOX / session, {'prompt': prompt, 'argv': argv, 'dry_run': dry_run})
+    left = left_requests(session)
+    requests = [r for r in left if r['prompt'] != prompt] + [{'prompt': prompt, 'argv': argv}]
+    write_json(INBOX / session, {
+        'prompt': AGAIN + JOINT.join(r['prompt'] for r in requests),
+        'requests': requests,
+        'dry_run': dry_run
+    })
+
+
+def left_requests(session: str) -> list[dict]:
+    """Return the requests that the session has not taken: [{'prompt', 'argv'}]."""
+    box = load_record(INBOX / session) or {}
+    if 'requests' in box:
+        return box['requests']
+    # One left before a box held several.
+    return [{'prompt': box['prompt'].removeprefix(AGAIN), 'argv': box['argv']}] if box.get('argv') else []
 
 
 def taken(session: str, timeout: float = 15) -> bool:
@@ -1220,7 +1239,7 @@ def hand_over(key: str, rec: dict, prompt: str, dry_run: bool) -> None:
     remember(key, rec)
     session, name = rec['session'], rec['name']
     told = (INBOX / session).exists()
-    put_request(session, AGAIN + prompt, sys.argv[1:], dry_run)
+    put_request(session, prompt, sys.argv[1:], dry_run)
     if (live_session(session) or {}).get('status') != 'idle':
         print(f'{name} is busy or waits for an answer; it gets the request after that')
     elif taken(session):
@@ -1306,9 +1325,9 @@ def start_left_requests() -> None:
     for box in INBOX.glob('[!.]*'):
         if live_session(box.name):
             continue
-        request = load_record(box) or {}
+        requests = [r for r in left_requests(box.name) if r['argv']]
         box.unlink(missing_ok=True)
-        if request.get('argv'):
+        for request in requests:
             with LOG.open('a') as out:
                 subprocess.Popen([__file__, *request['argv']],
                                  stdin=subprocess.DEVNULL,
@@ -1465,7 +1484,8 @@ def main() -> None:
                          '信頼の設定に失敗し、セッションは起動していない。~/.claude/.claude.json を確かめる')
                 raise SystemExit(f'claude-handoff-notify: could not mark {cwd} trusted; no session')
             session = before['session'] if before else str(uuid.uuid4())
-            # This request stands in for what was left for the session.
+            # The session gets what was left for it along with this request.
+            prompts = [r['prompt'] for r in left_requests(session) if r['prompt'] != prompt] + [prompt]
             for left in (INBOX, MOVED):
                 (left / session).unlink(missing_ok=True)
             back_to_away(session)
@@ -1474,7 +1494,7 @@ def main() -> None:
             cmd = [
                 'env', '-i', *session_env(), claude, '--name', name, '--resume' if before else '--session-id', session,
                 *model_args(), *(a for d in add_dirs for a in ('--add-dir', str(d))), '--permission-mode', 'auto',
-                (AGAIN if before else '') + prompt
+                (AGAIN if before else '') + JOINT.join(prompts)
             ]
             try:
                 subprocess.run(
