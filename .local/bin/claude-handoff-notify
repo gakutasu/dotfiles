@@ -21,7 +21,8 @@ ROS package in src; not a Python venv) of a clone in
 ~/<ws>/src (up to three levels down), else ~/work/<repo>, else ~/<repo> or ~/Documents/<repo>.
 The robot side (*_robot, mounts, links to either) is left out at every step.
 With none, and the owner in ALLOWED_OWNERS, a repository that is not a ROS one is cloned to
-~/work/<repo>. No session starts for a ROS one, nor for another owner: it sends "ws に clone
+~/work/<repo>. No session starts for a ROS one, nor for another owner (but --kind reply needs no
+clone: it opens in the folder of the session it goes on in, or in HOME for another owner): it sends "ws に clone
 が要る" (or "clone が無い（許可外の owner）"), prints "claude-handoff-notify: needs-clone
 OWNER/REPO" and exits with NEEDS_CLONE. When GitHub cannot tell whether it is a ROS one, it
 prints "claude-handoff-notify: unknown OWNER/REPO" and exits with UNKNOWN, without a message.
@@ -665,12 +666,30 @@ def send(title: str, url: str, message: str) -> None:
         log(f'could not send "{title}": {e!r}')
 
 
-def place_for(repo: str, target: str, title_url: str, dry_run: bool, kind: str | None = None) -> Place:
-    """Where to open; clones what is missing (not a ROS repository, unless for a fix). Exits when none can open."""
+def reply_place(repo: str, before: dict | None) -> Place | None:
+    """Where to draft an answer without a clone: the folder of the session that goes on, else HOME for a stranger's."""
+    cwd = pathlib.Path(before['cwd']) if before and before.get('cwd') else None
+    if cwd and local_dir(cwd, home_mounts()):
+        return Place(cwd)
+    return None if allowed(repo) else Place(HOME)
+
+
+def place_for(repo: str,
+              target: str,
+              title_url: str,
+              dry_run: bool,
+              kind: str | None = None,
+              before: dict | None = None) -> Place:
+    """Where to open; clones what is missing (not a ROS repository, unless for a fix). Exits when none can open.
+
+    before: the session that the request goes on in, if any.
+    """
     with target_lock(f'clone-{repo}'):
         place = fix_place(repo, target) if kind == 'fix' else locate(repo, target)
         if place.clone_to:
             clone_repo(repo, place.clone_to)
+    if kind == 'reply' and place.why in ('needs-clone', 'not-allowed'):
+        place = reply_place(repo, before) or place
     if place.why in ('needs-clone', 'not-allowed'):
         print(f'claude-handoff-notify: needs-clone {repo}' +
               (' (owner not allowed)' if place.why == 'not-allowed' else ''))
@@ -1447,7 +1466,8 @@ def main() -> None:
         cwd = workdir(meta) if meta else None
         if cwd is None and github:
             repo = github.split('#')[0]
-            place = place_for(repo, github, url, args.dry_run, kind)
+            known = remembered(github) or args.session_of and remembered(args.session_of) or None
+            place = place_for(repo, github, url, args.dry_run, kind, known)
             cwd, add_dirs = place.cwd, place.add_dirs
             if kind == 'fix':
                 mounts = home_mounts()

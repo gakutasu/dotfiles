@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Tell whose turn it is on other people's pull requests that I review.
+"""Tell whose turn it is: on other people's pull requests that I review, and wherever somebody answered me.
 
-  turn.py                     look at every open one, and print what is mine to do
+  turn.py                     look at all of them, and print what is mine to do
   turn.py asked <ref> <key>   the work of that line was handed to a session. The line comes back when no draft was
                               written RETRY hours later
   turn.py done <ref> <key>    it needs nothing, or a session has dealt with it
@@ -10,8 +10,11 @@ Lines (the last word of a TURN line is its key):
   TURN review <ref> <key>              review requested, none of mine submitted yet, no draft
   TURN follow <ref> rerequest <key>    review requested again since my last one
   TURN follow <ref> head <key>         new commits under a draft that I have yet to submit
-  TURN replies <ref> <n> <key>         answers to my review, each on a line of its own below:
-    <url> <author>: <text as JSON>
+  TURN replies <ref> <n> <key>         answers to me in any pull request or issue, whoever opened it, also a closed
+                                       one. Below it:
+    session-of <target>                the session that wrote my part, unless it is the one of <ref>
+    to <url>: <text as JSON>           what I had said before the answers that follow
+    <url> <author>: <text as JSON>     each answer
   TURN failed <ref> <key>              handed out TRIES times, and no draft came of it
   WAIT <ref> <why>                     the author's turn. New commits alone do not change that: the author asks
                                        for the review again when done
@@ -35,6 +38,8 @@ import time
 
 STATE = Path.home() / '.claude' / 'patrol' / 'turn.json'
 INBOX = Path.home() / '.claude' / 'handoff' / 'inbox'
+TARGETS = Path.home() / '.claude' / 'handoff' / 'targets'
+PROJECTS = Path.home() / '.claude' / 'projects'
 HANDOFF = Path(os.environ.get('AI_MEMORY_REPO', Path.home() / 'ai-memory')) / 'handoff'
 REF = re.compile(r'[\w.-]+/[\w.-]+#\d+')
 PR_LINE = re.compile(r'PR:\s*\S*?([\w.-]+/[\w.-]+#\d+)(.*)')
@@ -45,20 +50,33 @@ DAYS = 14
 RETRY = 6
 TRIES = 3
 TEXT_MAX = 6000
+MINE_MAX = 600
+# A session sees the address of its comment this soon after GitHub dates it; later ones have only read it.
+POSTED = 120
 CUT = '…[cut]'
 WHO = '__typename ... on User { login } ... on Team { slug organization { login } }'
 QUERY = """query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    state isDraft headRefOid author { login }
-    reviewRequests(first: 50) { nodes { requestedReviewer { %s } } }
-    timelineItems(last: 50, itemTypes: [REVIEW_REQUESTED_EVENT]) {
-      nodes { ... on ReviewRequestedEvent { createdAt requestedReviewer { %s } } } }
-    reviews(last: 100) { nodes { state submittedAt body url author { __typename login } } }
-    comments(last: 50) { nodes { createdAt body url author { __typename login } } }
-    reviewThreads(last: 100) { nodes {
-      first: comments(first: 1) { nodes { author { login } } }
-      comments(last: 30) { nodes { createdAt body url author { __typename login } } } } }
+  repository(owner: $owner, name: $name) { issueOrPullRequest(number: $number) {
+    __typename
+    ... on Issue {
+      createdAt body url author { __typename login } assignees(first: 20) { nodes { login } }
+      comments(last: 50) { nodes { createdAt body url author { __typename login } } } }
+    ... on PullRequest {
+      state isDraft headRefOid createdAt body url author { __typename login }
+      reviewRequests(first: 50) { nodes { requestedReviewer { %s } } }
+      timelineItems(last: 50, itemTypes: [REVIEW_REQUESTED_EVENT]) {
+        nodes { ... on ReviewRequestedEvent { createdAt requestedReviewer { %s } } } }
+      reviews(last: 100) { nodes { state submittedAt body url author { __typename login } } }
+      comments(last: 50) { nodes { createdAt body url author { __typename login } } }
+      reviewThreads(last: 100) { nodes {
+        isResolved
+        first: comments(first: 1) { nodes { author { login } } }
+        comments(last: 30) { nodes { createdAt body url author { __typename login } } } } } }
   } } }""" % (WHO, WHO)
+
+# The search does not know a comment of mine in a repository of others right away.
+COMMENTED = """query { viewer { issueComments(first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+  nodes { issue { number updatedAt repository { nameWithOwner } } } } } }"""
 
 
 def gh(*args: str) -> str:
@@ -73,12 +91,19 @@ def fetch(ref: str) -> dict:
     repo, _, number = ref.partition('#')
     owner, _, name = repo.partition('/')
     out = gh('graphql', '-f', f'query={QUERY}', '-f', f'owner={owner}', '-f', f'name={name}', '-F', f'number={number}')
-    return json.loads(out)['data']['repository']['pullRequest']
+    return json.loads(out)['data']['repository']['issueOrPullRequest']
 
 
 def search(query: str) -> set[str]:
-    out = gh('-X', 'GET', 'search/issues', '-f', f'q=is:pr is:open -author:@me {query}', '-f', 'per_page=100')
+    out = gh('-X', 'GET', 'search/issues', '-f', f'q={query}', '-f', 'per_page=100')
     return {f"{i['repository_url'].split('/repos/')[1]}#{i['number']}".lower() for i in json.loads(out)['items']}
+
+
+def commented(since: str) -> set[str]:
+    """Where my latest comments are, if anything happened there after since."""
+    nodes = json.loads(gh('graphql', '-f', f'query={COMMENTED}'))['data']['viewer']['issueComments']['nodes']
+    issues = [n['issue'] for n in nodes if n['issue']['updatedAt'] >= since]
+    return {f"{i['repository']['nameWithOwner']}#{i['number']}".lower() for i in issues}
 
 
 def drafts() -> dict[str, dict]:
@@ -117,28 +142,75 @@ def reviewer(node: dict) -> str:
     return f"{who['organization']['login']}/{who['slug']}".lower() if 'slug' in who else who.get('login') or ''
 
 
+def stamp(text: str | None) -> float:
+    return datetime.fromisoformat(text.replace('Z', '+00:00')).timestamp() if text else 0
+
+
+def quote(body: str, most: int) -> str:
+    text = ' '.join(body.split())
+    return json.dumps(text if len(text) <= most else text[:most] + CUT, ensure_ascii=False)
+
+
 def iso(at: float) -> str:
     return datetime.fromtimestamp(at, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def replies(pr: dict, me: str, since: str) -> list[dict]:
-    """Return what others answered to my review after since and I have not answered yet."""
+def posts(pr: dict) -> list[dict]:
+    """Everything said outside the threads on the diff: comments and texts of reviews."""
+    return [*pr['comments']['nodes'], *({**r, 'createdAt': r['submittedAt'] or ''} for r in pr['reviews']['nodes'])]
+
+
+def replies(pr: dict, me: str, since: str, reviewed: bool) -> list[tuple[dict, dict | None]]:
+    """Return what others answered to me after since and I have not answered yet, each with what I had said before."""
     to_me = re.compile(rf'@{re.escape(me)}(?![\w-])')
+    own = login(pr) == me
     found = []
     for thread in pr['reviewThreads']['nodes']:
         comments = thread['comments']['nodes']
-        answered = max((c['createdAt'] for c in comments if login(c) == me), default='')
-        joined = answered or login(next(iter(thread['first']['nodes']), None)) == me
-        found += [c for c in comments if c['createdAt'] > answered and (joined or to_me.search(c['body']))]
+        mine = [c for c in comments if login(c) == me]
+        answered = max((c['createdAt'] for c in mine), default='')
+        joined = own or answered or login(next(iter(thread['first']['nodes']), None)) == me
+        if own and thread.get('isResolved'):
+            continue
+        found += [(c, mine[-1] if mine else None)
+                  for c in comments
+                  if c['createdAt'] > answered and (joined or to_me.search(c['body']))]
     said = [c for c in pr['comments']['nodes'] if login(c) == me]
-    for c in [*pr['comments']['nodes'], *({**r, 'createdAt': r['submittedAt'] or ''} for r in pr['reviews']['nodes'])]:
+    # An issue may address me from its first line. One assigned to me is work of its own.
+    opening = [pr] if pr['__typename'] == 'Issue' and me not in [a['login'] for a in pr['assignees']['nodes']] else []
+    for c in [*opening, *posts(pr)]:
         # A comment that starts with somebody else's name is no answer to this one.
         starts = ((re.match(r'\s*@([\w-]+)', s['body']), s['createdAt']) for s in said)
         answered = max((at for m, at in starts if not m or m[1] == login(c)), default='')
-        if c['body'].strip() and c['createdAt'] > answered and (login(c) == login(pr) or to_me.search(c['body'])):
-            found.append(c)
-    return sorted((c for c in found if login(c) != me and human(c) and c['createdAt'] > since),
-                  key=lambda c: c['createdAt'])
+        before = [s for s in said if s['createdAt'] < c['createdAt']]
+        concerns = own or before or reviewed and login(c) == login(pr) or to_me.search(c['body'])
+        if c['body'].strip() and c['createdAt'] > answered and concerns:
+            found.append((c, before[-1] if before else None))
+    return sorted(((c, mine) for c, mine in found if login(c) != me and human(c) and c['createdAt'] > since),
+                  key=lambda pair: pair[0]['createdAt'])
+
+
+def posted_by(pr: dict, me: str) -> str | None:
+    """Return the target of the session that wrote the latest of what I said there, if one did."""
+    said = [pr, *posts(pr), *(c for t in pr['reviewThreads']['nodes'] for c in t['comments']['nodes'])]
+    # The number of a comment is enough: a session may have asked GitHub for that only.
+    marks = {re.sub(r'.*#\D*', '', c['url']): stamp(c['createdAt']) for c in said if login(c) == me and c['createdAt']}
+    if not marks:
+        return None
+    pattern = re.compile(rf"(?<!\d)(?:{'|'.join(map(re.escape, marks))})(?!\d)")
+    best, target = 0.0, None
+    for path in TARGETS.glob('*.json'):
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            rec = json.loads(path.read_text())
+            for transcript in PROJECTS.glob(f"*/{rec['session']}.jsonl"):
+                if transcript.stat().st_mtime < min(marks.values()):
+                    continue
+                with transcript.open(errors='ignore') as lines:
+                    for line in lines:
+                        for mark in {m for m in pattern.findall(line) if marks[m] > best}:
+                            if abs(stamp(json.loads(line).get('timestamp')) - marks[mark]) <= POSTED:
+                                best, target = marks[mark], rec['key']
+    return target
 
 
 def lost(known: dict, what: str, draft: dict | None, now: float) -> bool:
@@ -147,10 +219,14 @@ def lost(known: dict, what: str, draft: dict | None, now: float) -> bool:
     return bool(at) and now - at > RETRY * 3600 and (draft or {}).get('written', 0) <= at
 
 
+def fetched(node: dict) -> dict:
+    """Give an issue the parts of a pull request, all empty."""
+    nodes = ('reviewRequests', 'timelineItems', 'reviews', 'comments', 'reviewThreads', 'assignees')
+    return {'state': None, 'isDraft': False, 'headRefOid': '', **{n: {'nodes': []} for n in nodes}, **node}
+
+
 def turn(ref: str, pr: dict, me: str, teams: set[str], draft: dict | None, known: dict, now: float) -> Iterator[str]:
-    """Lines for one pull request. known: what "asked" and "done" have remembered of it."""
-    if pr['state'] != 'OPEN' or login(pr) == me:
-        return
+    """Lines for one pull request or issue. known: what "asked" and "done" have remembered of it."""
     head = pr['headRefOid']
     review = draft if draft and draft['review'] else None
     pending = {reviewer(n) for n in pr['reviewRequests']['nodes']} & {me, *teams}
@@ -173,7 +249,10 @@ def turn(ref: str, pr: dict, me: str, teams: set[str], draft: dict | None, known
     moved = not any(head.startswith(s) for s in seen)
     work = why = None
 
-    if pr['isDraft']:
+    to_review = pr['state'] == 'OPEN' and login(pr) != me
+    if not to_review:
+        pass
+    elif pr['isDraft']:
         why = 'draft'
     elif requested and fresh and (last or not waits):
         work = f'follow {ref} rerequest' if last or review else f'review {ref}'
@@ -191,16 +270,18 @@ def turn(ref: str, pr: dict, me: str, teams: set[str], draft: dict | None, known
     gone = lost(known, 'replies', draft, now)
     before = known.get('replies_from' if gone else 'replies') or ''
     # The work on a request covers the answers before it.
-    found = replies(pr, me, max(iso(now - DAYS * 86400), last, given or '', before)) if last else []
+    found = replies(pr, me, max(iso(now - DAYS * 86400), last, given or '', before), bool(last))
     if found and gone and known.get('replies_tries', 0) >= TRIES:
-        yield f"TURN failed {ref} replies:{found[-1]['createdAt']}"
+        yield f"TURN failed {ref} replies:{found[-1][0]['createdAt']}"
     elif found:
-        yield f"TURN replies {ref} {len(found)} replies:{found[-1]['createdAt']}"
-        for c in found:
-            text = ' '.join(c['body'].split())
-            text = text if len(text) <= TEXT_MAX else text[:TEXT_MAX] + CUT
-            yield f"  {c['url']} {login(c)}: {json.dumps(text, ensure_ascii=False)}"
-    elif not work:
+        yield f"TURN replies {ref} {len(found)} replies:{found[-1][0]['createdAt']}"
+        shown = None
+        for c, mine in found:
+            if mine and mine is not shown:
+                yield f"  to {mine['url']}: {quote(mine['body'], MINE_MAX)}"
+            shown = mine
+            yield f"  {c['url']} {login(c)}: {quote(c['body'], TEXT_MAX)}"
+    elif not work and to_review and (pending or last or draft):
         yield f'WAIT {ref} {why}'
 
 
@@ -272,7 +353,10 @@ def check() -> int:
         teams = {
             f"{t['organization']['login']}/{t['slug']}".lower() for t in json.loads(gh('user/teams?per_page=100'))
         }
-        refs = search('review-requested:@me') | search(f'reviewed-by:@me updated:>={iso(now - DAYS * 86400)}')
+        since = iso(now - DAYS * 86400)
+        refs = search('is:pr is:open -author:@me review-requested:@me') | commented(since)
+        for query in ('is:pr reviewed-by:@me', 'is:pr involves:@me', 'is:issue involves:@me'):
+            refs |= search(f'{query} updated:>={since}')
         refs |= {ref for ref, draft in found.items() if draft['open']}
     except (RuntimeError, subprocess.SubprocessError, OSError, ValueError, KeyError) as e:
         print(f'ERROR - {e}')
@@ -280,7 +364,13 @@ def check() -> int:
 
     def lines(ref: str) -> list[str]:
         try:
-            return list(turn(ref, fetch(ref), me, teams, found.get(ref), state.get(ref, {}), now))
+            pr = fetched(fetch(ref))
+            out = list(turn(ref, pr, me, teams, found.get(ref), state.get(ref, {}), now))
+            at = next((i for i, line in enumerate(out) if line.startswith('TURN replies')), None)
+            target = posted_by(pr, me) if at is not None else None
+            if target and target.lower() != ref:
+                out.insert(at + 1, f'  session-of {target}')
+            return out
         except (RuntimeError, subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as e:
             return [f'ERROR {ref} {type(e).__name__}: {str(e)[:200]}']
 
