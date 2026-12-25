@@ -85,6 +85,7 @@ flowchart TD
 |---|---|---|
 | `bash_guard.py` | ツールを使う前 | 実機側でのビルドと worktree を常に拒否する。離席モードでは、さらに下の表のものを拒否する |
 | `memory_sync.py` | 開始、指示、編集、終了 | `~/ai-memory` を取り込み、送り出す。増えたメモを文脈に差し込む |
+| `reask_on_message.py` | 質問（AskUserQuestion）を出している間 | ほかのセッションから連絡が届いたら、質問を一度閉じる。セッションは連絡を読んで聞き直す |
 | `session_title_prefix.py` | 指示、終了 | セッション名の先頭に作業フォルダを付ける |
 | `migrate_history.sh` | 開始 | 古いフォルダ別の履歴を共通フォルダへ移す |
 | `statusline.py` | 常に | ステータス行にモデル、文脈、利用率を出す |
