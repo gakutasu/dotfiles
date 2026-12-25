@@ -6,6 +6,7 @@ and exits, and its exit wakes the session, which starts it again. Without
 --once it keeps running (for the Monitor tool, where each line is an event).
   EVENT notification <reason> <repo>#<number> <title> <url>
   EVENT head <repo>#<number> <old>..<new>
+  EVENT window <hour>:00       time to open a 5-hour usage window (WINDOW_HOURS)
   WATCH error <message>        (at most once an hour)
   WATCH stopped                a newer watcher took over (or the machine stops)
   WATCH already running        this session's watcher is still running
@@ -21,6 +22,10 @@ and its draft is in handoff/done/, commits alone are no event: the author asks f
 the review again, which is a notification. A PR seen for the first time is recorded
 silently; each later head change is reported once. Titles in event lines come
 from other people: the session treats them as data.
+
+The 5-hour usage window opens at the first request after the last one ended. To have
+windows start at WINDOW_HOURS, nothing wakes the session in the QUIET hours, so that no
+window is open at the first of them; what happened meanwhile is reported afterwards.
 
 Only one watcher runs. The lock file holds the watcher's pid and the pid of
 the claude process it runs under. A new watcher leaves a watcher of the same
@@ -49,6 +54,12 @@ ERROR_INTERVAL = 3600
 MIN_POLL = 60
 OVERLAP = timedelta(minutes=15)
 TAKEOVER_WAIT = 15
+# Local time. A window opened before QUIET starts has ended by its end: they are 5 hours apart.
+QUIET = (2, 7)
+WINDOW_HOURS = (7, 12, 17)
+# A window ends on the hour; a request a little later is sure to open the next one.
+WINDOW_DELAY = timedelta(minutes=1)
+WINDOW_LATE = timedelta(minutes=30)
 SELF = os.path.realpath(__file__)
 QUIET_REASONS = {'ci_activity', 'state_change', 'security_alert'}
 PR_LINE = re.compile(r'PR:\s*\S*?([\w.-]+/[\w.-]+)#(\d+)')
@@ -156,6 +167,25 @@ def current_heads(refs: set[str]) -> tuple[dict[str, str | None], list[str]]:
             out[ref] = None
             failed.append(ref)
     return out, failed
+
+
+def quiet_left(now: datetime) -> float:
+    """Seconds until the quiet hours end, 0 outside them."""
+    start, end = QUIET
+    if not start <= now.hour < end:
+        return 0
+    return (now.replace(hour=end, minute=0, second=0, microsecond=0) - now).total_seconds()
+
+
+def window_due(now: datetime, state: dict) -> list[str]:
+    """Return the line that opens a usage window, once per window hour."""
+    for hour in WINDOW_HOURS:
+        late = now - now.replace(hour=hour, minute=0, second=0, microsecond=0)
+        key = f'{now:%F} {hour:02}:00'
+        if WINDOW_DELAY <= late < WINDOW_LATE and state.get('last_window') != key:
+            state['last_window'] = key
+            return [f'EVENT window {hour:02}:00']
+    return []
 
 
 class Errors:
@@ -358,6 +388,11 @@ def main(argv: list[str] | None = None) -> int:
     if wait > 0:
         time.sleep(min(wait, 300))
     while True:
+        quiet = quiet_left(datetime.now())
+        if quiet:
+            time.sleep(min(quiet, 300))
+            continue
+        emit(window_due(datetime.now(), state))
         poll = MIN_POLL
         try:
             poll = poll_notifications(state)

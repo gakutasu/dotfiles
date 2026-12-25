@@ -1,3 +1,5 @@
+from datetime import datetime
+from datetime import timedelta
 import importlib.util
 import os
 from pathlib import Path
@@ -7,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location(
     'patrol_watch',
@@ -87,7 +90,7 @@ class DraftRefsTest(unittest.TestCase):
             h = Path(d)
             (h / 'done').mkdir()
             (h / 'pochi-pr91-review.md').write_text('## 要約\n\n- PR: sbgisen/pochi#91（作者 x）\n')
-            (h / 'done' / 'a-pr4-review.md').write_text('- PR: sbgisen-confidential/albion_x_area#4\n')
+            (h / 'done' / 'a-pr4-review.md').write_text('- PR: a/b#4\n')
             (h / 'dotfiles-patrol.md').write_text('- PR: sbgisen/other#9\n')
             (h / 'c-pr5-review.md').write_text('no pr line\n')
             refs = watch.draft_refs(h)
@@ -190,6 +193,38 @@ class LockTest(unittest.TestCase):
             self.assertEqual(Path(f'/proc/{owner}/comm').read_text().strip(), 'claude')
 
 
+class WindowTest(unittest.TestCase):
+
+    def test_quiet_until_the_first_window(self) -> None:
+        for clock, left in (((1, 59), 0), ((2, 0), 5 * 3600), ((6, 59), 60), ((7, 0), 0), ((23, 0), 0)):
+            self.assertEqual(watch.quiet_left(datetime(2026, 12, 28, *clock)), left)
+
+    def test_each_window_is_opened_once(self) -> None:
+        state: dict = {}
+        opened = []
+        for minute in range(24 * 60):
+            now = datetime(2026, 12, 28) + timedelta(minutes=minute)
+            opened += [f'{now:%H:%M} {line}' for line in watch.window_due(now, state)]
+        self.assertEqual(opened, ['07:01 EVENT window 07:00', '12:01 EVENT window 12:00', '17:01 EVENT window 17:00'])
+        self.assertTrue(watch.window_due(datetime(2026, 12, 29, 7, 1), state))
+
+    def test_a_window_hour_long_past_is_skipped(self) -> None:
+        self.assertEqual(watch.window_due(datetime(2026, 12, 28, 8, 0), {}), [])
+
+    def test_nothing_is_polled_in_the_quiet_hours(self) -> None:
+        order = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.multiple(watch, STATE_DIR=Path(tmp), STATE_FILE=Path(tmp) / 'watch.json',
+                                    LOCK_FILE=Path(tmp) / 'watch.lock', poll_heads=lambda state: None,
+                                    quiet_left=mock.Mock(side_effect=[3600, 60, 0]),
+                                    window_due=lambda now, state: ['EVENT window 07:00'],
+                                    poll_notifications=lambda state: order.append('poll') or 60), \
+                mock.patch.object(watch.time, 'sleep', side_effect=order.append), \
+                mock.patch.object(watch.OUT, 'count', 0), mock.patch.object(signal, 'signal'):
+            self.assertEqual(watch.main(['--once']), 0)
+        self.assertEqual(order, [300, 60, 'poll'])
+
+
 class OnceTest(unittest.TestCase):
 
     def test_once_exits_after_the_first_poll_with_events(self) -> None:
@@ -212,7 +247,9 @@ class OnceTest(unittest.TestCase):
             watch.poll_heads = lambda state: None
             watch.OUT.count = 0
             try:
-                self.assertEqual(watch.main(['--once']), 0)
+                with mock.patch.object(watch, 'quiet_left', return_value=0), \
+                        mock.patch.object(watch, 'window_due', return_value=[]):
+                    self.assertEqual(watch.main(['--once']), 0)
                 self.assertEqual(len(calls), 2)
                 self.assertIn('next_poll', watch.load(watch.STATE_FILE, {}))
             finally:
