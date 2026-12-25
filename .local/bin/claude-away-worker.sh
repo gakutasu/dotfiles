@@ -28,6 +28,9 @@ esac
 [ -d "$workdir" ] || { echo "no such dir: $workdir" >&2; exit 2; }
 [ -f "$prompt" ] || { echo "no such file: $prompt" >&2; exit 2; }
 
+# Empty when the rules cannot be read: the worker then runs at the default effort.
+effort=$(python3 "$(dirname "$(readlink -f "$0")")/../../lib/model_routing.py" work || true)
+
 dir="$HOME/.claude/away/workers"
 mkdir -p "$dir"
 rm -f "$dir/$name.done"
@@ -43,7 +46,7 @@ systemd-run --user --collect --wait --unit="claude-worker-$name" \
     --setenv=GIT_TERMINAL_PROMPT=0 \
     --setenv=LANG="${LANG:-C.UTF-8}" \
     --setenv=PATH="$HOME/.local/bin:$PATH" \
-    /bin/sh -c 'claude -p --model opus --permission-mode auto --name "worker-$0" <"$1" >"$2.out" 2>"$2.err"; echo $? >"$2.done"' \
-    "$name" "$dir/$name.prompt" "$dir/$name" || echo "systemd-run failed: $?"
+    /bin/sh -c 'claude -p --model opus ${3:+--effort "$3"} --permission-mode auto --name "worker-$0" <"$1" >"$2.out" 2>"$2.err"; echo $? >"$2.done"' \
+    "$name" "$dir/$name.prompt" "$dir/$name" "$effort" || echo "systemd-run failed: $?"
 echo "worker $name ended: exit $(cat "$dir/$name.done" 2>/dev/null || echo unknown)"
 echo "report: $dir/$name.out"

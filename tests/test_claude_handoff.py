@@ -1132,7 +1132,11 @@ class Kinds(unittest.TestCase):
 class Models(unittest.TestCase):
 
     def test_always_opus(self) -> None:
-        self.assertEqual(notify.model_args(), ['--model', 'opus', '--effort', 'high'])
+        with mock.patch.object(notify.model_routing, 'effort', return_value='xhigh') as effort:
+            self.assertEqual(notify.model_args(), ['--model', 'opus', '--effort', 'xhigh'])
+        effort.assert_called_once_with('work')
+        with mock.patch.object(notify.model_routing, 'effort', return_value=None):
+            self.assertEqual(notify.model_args(), ['--model', 'opus'])
         self.assertFalse(hasattr(notify, 'FABLE_LIMIT'))
 
 

@@ -2,7 +2,7 @@
 
 パトロール（`SKILL.md`）が `claude-handoff-notify --task <owner>/<repo>#<番号> --kind <kind>` で起動するセッションの手順。最初の指示は「<対象と URL>。進め方は ~/.claude/skills/patrol/draft-session.md の「<kind>」の節に従う。」の形で届く。下書きを作り、判断材料と投稿する本文を見せて、承認か直しかを聞く。
 
-- モデルはスクリプトが決める（Opus、effort high）
+- モデルはスクリプトが決める（Opus。effort は `model-routing.md` の `work`）
 - 作業フォルダもスクリプトが選ぶ。`fix` は、issue ごとに作る専用の ws `~/work/auto/<repo>-<番号>`（小文字）。`reply` で許可外の owner のリポは、元のコメントを書いたセッションのフォルダか、ホーム（clone があっても使わない）。ほかの `kind` は同じ決め方: origin が対象のリポの clone のある ws（`~/<ws>`）、無ければ `~/work/<repo>`。どこにも無ければ、許可した owner の ROS でないリポだけ、スクリプトが `~/work/<repo>` に clone する。ほかの ws にも clone があれば `--add-dir` で足してある。`~/work/auto` の外の clone は、どれもユーザーの作業用のもの
 - `--add-dir` で足したフォルダは書き込みもできるが、読むだけにする。直すのは作業フォルダの clone だけ
 

@@ -39,7 +39,7 @@ When another PC has it, it prints "claude-handoff-notify: claimed OWNER/REPO#N H
 CLAIMED; when GitHub does not answer, "claude-handoff-notify: unknown OWNER/REPO#N" and UNKNOWN.
 claude-handoff-open gives the claim up once the session has ended.
 
-The session runs on Opus with effort high (rules/model-routing.md, 2026-12-23: no Fable).
+The session runs on Opus (2026-12-23: no Fable) with the `work` effort of rules/model-routing.md.
 
 The session starts in away mode until the user answers: before launching, this
 writes ~/.cache/claude-bash-guard/until-user/<session uuid>; bash_guard writes
@@ -71,6 +71,7 @@ import uuid
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent.parent / 'lib'))
 import handoff_link as link  # noqa: E402
+import model_routing  # noqa: E402
 
 HOME = pathlib.Path.home()
 STATE = HOME / '.claude' / 'handoff' / 'sessions'
@@ -803,8 +804,9 @@ def workdir(meta: dict, mounts: list[pathlib.Path] | None = None) -> pathlib.Pat
 
 
 def model_args() -> list[str]:
-    """Return Opus with high effort: rules/model-routing.md stopped using Fable on 2026-12-23."""
-    return ['--model', 'opus', '--effort', 'high']
+    """Return Opus (no Fable since 2026-12-23) with the effort that rules/model-routing.md gives to work."""
+    effort = model_routing.effort('work')
+    return ['--model', 'opus', *(['--effort', effort] if effort else [])]
 
 
 def transcript(session: str, cwd: pathlib.Path) -> pathlib.Path | None:
