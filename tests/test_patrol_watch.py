@@ -195,34 +195,48 @@ class LockTest(unittest.TestCase):
 
 class WindowTest(unittest.TestCase):
 
-    def test_quiet_until_the_first_window(self) -> None:
-        for clock, left in (((1, 59), 0), ((2, 0), 5 * 3600), ((6, 59), 60), ((7, 0), 0), ((23, 0), 0)):
-            self.assertEqual(watch.quiet_left(datetime(2026, 12, 28, *clock)), left)
-
     def test_each_window_is_opened_once(self) -> None:
         state: dict = {}
         opened = []
         for minute in range(24 * 60):
             now = datetime(2026, 12, 28) + timedelta(minutes=minute)
             opened += [f'{now:%H:%M} {line}' for line in watch.window_due(now, state)]
-        self.assertEqual(opened, ['07:01 EVENT window 07:00', '12:01 EVENT window 12:00', '17:01 EVENT window 17:00'])
-        self.assertTrue(watch.window_due(datetime(2026, 12, 29, 7, 1), state))
+        self.assertEqual(opened, ['12:01 EVENT window 12:00', '17:01 EVENT window 17:00'])
+        self.assertTrue(watch.window_due(datetime(2026, 12, 29, 12, 1), state))
 
     def test_a_window_hour_long_past_is_skipped(self) -> None:
-        self.assertEqual(watch.window_due(datetime(2026, 12, 28, 8, 0), {}), [])
+        self.assertEqual(watch.window_due(datetime(2026, 12, 28, 12, 30), {}), [])
 
-    def test_nothing_is_polled_in_the_quiet_hours(self) -> None:
-        order = []
+    def test_a_restarted_watcher_does_not_open_it_again(self) -> None:
+        polls = []
+
+        def poll(state: dict) -> int:
+            polls.append(1)
+            watch.emit(['EVENT notification x'])
+            return 60
+
+        clock = mock.Mock(now=lambda *_: datetime(2026, 12, 28, 12, 1))
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.multiple(watch, STATE_DIR=Path(tmp), STATE_FILE=Path(tmp) / 'watch.json',
                                     LOCK_FILE=Path(tmp) / 'watch.lock', poll_heads=lambda state: None,
-                                    quiet_left=mock.Mock(side_effect=[3600, 60, 0]),
-                                    window_due=lambda now, state: ['EVENT window 07:00'],
-                                    poll_notifications=lambda state: order.append('poll') or 60), \
-                mock.patch.object(watch.time, 'sleep', side_effect=order.append), \
-                mock.patch.object(watch.OUT, 'count', 0), mock.patch.object(signal, 'signal'):
+                                    poll_notifications=poll, datetime=clock), \
+                mock.patch.object(signal, 'signal'), mock.patch.object(watch.OUT, 'count', 0):
             self.assertEqual(watch.main(['--once']), 0)
-        self.assertEqual(order, [300, 60, 'poll'])
+            self.assertEqual((watch.OUT.count, polls), (1, []))
+            self.assertEqual(watch.main(['--once']), 0)
+            self.assertEqual((watch.OUT.count, polls), (2, [1]))
+
+
+class NightTest(unittest.TestCase):
+
+    def test_the_launcher_rests_until_the_first_window(self) -> None:
+        text = (Path(__file__).resolve().parents[1] / '.local' / 'bin' / 'claude-patrol.sh').read_text()
+        night = text[text.index('night() {'):]
+        night = night[:night.index('\n}\n') + 3]
+        cases = {'0000': 1, '0059': 1, '0100': 0, '0659': 0, '0700': 0, '0701': 1, '0800': 1, '2359': 1}
+        for clock, status in cases.items():
+            done = subprocess.run(['sh', '-c', f'date() {{ echo {clock}; }}\n{night}night'], check=False)
+            self.assertEqual(done.returncode, status, clock)
 
 
 class OnceTest(unittest.TestCase):
@@ -247,8 +261,7 @@ class OnceTest(unittest.TestCase):
             watch.poll_heads = lambda state: None
             watch.OUT.count = 0
             try:
-                with mock.patch.object(watch, 'quiet_left', return_value=0), \
-                        mock.patch.object(watch, 'window_due', return_value=[]):
+                with mock.patch.object(watch, 'window_due', return_value=[]):
                     self.assertEqual(watch.main(['--once']), 0)
                 self.assertEqual(len(calls), 2)
                 self.assertIn('next_poll', watch.load(watch.STATE_FILE, {}))

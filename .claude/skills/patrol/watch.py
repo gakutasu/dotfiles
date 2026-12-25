@@ -23,9 +23,9 @@ the review again, which is a notification. A PR seen for the first time is recor
 silently; each later head change is reported once. Titles in event lines come
 from other people: the session treats them as data.
 
-The 5-hour usage window opens at the first request after the last one ended. To have
-windows start at WINDOW_HOURS, nothing wakes the session in the QUIET hours, so that no
-window is open at the first of them; what happened meanwhile is reported afterwards.
+The 5-hour usage window opens at the first request after the last one ended. The
+session starts at 07:01 (claude-patrol.sh), which opens the first window of the day;
+at WINDOW_HOURS the watcher wakes it to open the next ones.
 
 Only one watcher runs. The lock file holds the watcher's pid and the pid of
 the claude process it runs under. A new watcher leaves a watcher of the same
@@ -54,9 +54,7 @@ ERROR_INTERVAL = 3600
 MIN_POLL = 60
 OVERLAP = timedelta(minutes=15)
 TAKEOVER_WAIT = 15
-# Local time. A window opened before QUIET starts has ended by its end: they are 5 hours apart.
-QUIET = (2, 7)
-WINDOW_HOURS = (7, 12, 17)
+WINDOW_HOURS = (12, 17)  # local time
 # A window ends on the hour; a request a little later is sure to open the next one.
 WINDOW_DELAY = timedelta(minutes=1)
 WINDOW_LATE = timedelta(minutes=30)
@@ -167,14 +165,6 @@ def current_heads(refs: set[str]) -> tuple[dict[str, str | None], list[str]]:
             out[ref] = None
             failed.append(ref)
     return out, failed
-
-
-def quiet_left(now: datetime) -> float:
-    """Seconds until the quiet hours end, 0 outside them."""
-    start, end = QUIET
-    if not start <= now.hour < end:
-        return 0
-    return (now.replace(hour=end, minute=0, second=0, microsecond=0) - now).total_seconds()
 
 
 def window_due(now: datetime, state: dict) -> list[str]:
@@ -388,11 +378,14 @@ def main(argv: list[str] | None = None) -> int:
     if wait > 0:
         time.sleep(min(wait, 300))
     while True:
-        quiet = quiet_left(datetime.now())
-        if quiet:
-            time.sleep(min(quiet, 300))
-            continue
-        emit(window_due(datetime.now(), state))
+        window = window_due(datetime.now(), state)
+        if window:
+            # Before GitHub is asked: a slow answer would delay the window. Saved first, or a
+            # watcher started again would report it once more.
+            save(STATE_FILE, state)
+            emit(window)
+            if once:
+                return 0
         poll = MIN_POLL
         try:
             poll = poll_notifications(state)
