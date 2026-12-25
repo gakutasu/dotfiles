@@ -7,8 +7,10 @@ bytes run: they go to pkexec as an argument, so no file can change in between.
 
 Usage: claude-root-run [--host SSH_HOST] --title TITLE --summary TEXT SCRIPT
 
-Exit status: that of the script, 124 dialog timed out, 125 could not start or
-authenticate, 130 cancelled. The arguments show up in ps: put no secret in the script.
+Exit status: that of the script, 124 dialog timed out, 125 could not start, authenticate
+or stay connected, 130 cancelled. A script may return these too, so the last line on stderr
+tells whether it ran. Its stdout and stderr come out together on stdout. Its text shows up
+in ps and in the auth log: put no secret in it.
 """
 
 import argparse
@@ -18,52 +20,87 @@ import os
 from pathlib import Path
 import pty
 import re
+import secrets
+import select
 import shlex
 import socket
 import subprocess
 import sys
 import time
-import unicodedata
 
 TIMED_OUT, FAILED, CANCELLED = 124, 125, 130
 ATTEMPTS = 3
+AUTH_TIMEOUT = 60
+# pkttyagent prints the prompt first, then turns echo off and drops pending input.
+ECHO_OFF_DELAY = 1
 # One command-line argument holds at most 128 KiB, and base64 adds a third.
 MAX_SCRIPT = 64 * 1024
-PROMPT = re.compile(rb'AUTHENTICATING FOR.*Password: ?$', re.S)
-AUTHENTICATED = b'AUTHENTICATION COMPLETE'
+SHEBANGS = ('#!/bin/bash', '#!/usr/bin/bash', '#!/usr/bin/env bash', '#!/bin/sh')
+# Printable by their category, yet drawn as nothing or as a space.
+BLANK = set('\u034f\u115f\u1160\u2800\u3164\uffa0') | {chr(c) for c in range(0xfe00, 0xfe10)}
+PROMPT = re.compile(
+    rb'AUTHENTICATING FOR.*(?:[Pp]assword|\xe3\x83\x91\xe3\x82\xb9\xe3\x83\xaf\xe3\x83\xbc\xe3\x83\x89)[^\r\n]*: ?$',
+    re.DOTALL)
+IDENTITY = re.compile(rb'Authenticating as: (?:[^\r\n]*\()?([^\r\n()]+)\)?\r?\n')
+CHOICE = b'Choose identity to authenticate as'
 REJECTED = b'AUTHENTICATION FAILED'
-# The pipe keeps progress bars out of the output, and no stdin means no hidden prompt.
-RUNNER = 'set -o pipefail; bash <(printf %s "$1" | base64 -d) </dev/null 2>&1 | cat'
+# Root's side. The marks around the output carry a token of this call: only they tell whether the
+# script ran, since polkit may skip the authentication or ask elsewhere. The script is decoded in
+# full before it starts. The pipe keeps progress bars out, and no stdin means no hidden prompt.
+# The pause lets pkttyagent finish its last line before the first mark.
+RUNNER = """set -o pipefail
+script=$(printf %s "$2" | base64 -d) && [ -n "$script" ] || exit 125
+stty -onlcr <&1 2>/dev/null
+sleep 0.2
+printf '%s start\\n' "$1"
+bash -c "$script" claude-root-run </dev/null 2>&1 | cat
+printf '\\n%s end %d\\n' "$1" "${PIPESTATUS[0]}"
+"""
+# The user's side. pkexec has no working text agent of its own over ssh, so pkttyagent runs beside
+# it; it closes the notify fd once registered. Without it pkexec would ask elsewhere, or not at all.
+SHELL = """exec 9< <(LC_ALL=C exec pkttyagent --process $$ --notify-fd 1)
+agent=$!
+read -r -t 10 -u 9
+[ $? -le 128 ] && sleep 0.2 && kill -0 $agent 2>/dev/null || { echo 'pkttyagent が動かない'; exit 125; }
+pkexec /bin/bash -c %s claude-root-run %s %s
+rc=$?
+kill $agent 2>/dev/null
+exit $rc
+"""
 
 
 def read_script(path: str) -> str:
     text = Path(path).read_bytes().decode('utf-8')
     if len(text.encode()) > MAX_SCRIPT:
         raise ValueError('スクリプトが大きすぎる（上限 %d バイト）' % MAX_SCRIPT)
-    hidden = {c for c in text if c not in '\n\t' and unicodedata.category(c) in ('Cc', 'Cf')}
+    first = text.split('\n', 1)[0].rstrip()
+    if first.startswith('#!') and first not in SHEBANGS:
+        raise ValueError('bash で実行するので、この 1 行目は使えない: %s' % first)
+    hidden = {c for c in text if c not in '\n\t' and (not c.isprintable() or c in BLANK)}
     if hidden:
-        raise ValueError('画面に見えない文字がある: %s' % ', '.join(sorted('U+%04X' % ord(c) for c in hidden)))
+        raise ValueError('画面で見分けられない文字がある: %s' % ', '.join(sorted('U+%04X' % ord(c) for c in hidden)))
     return text
 
 
-def command_line(script: str, host: str | None) -> list[str]:
+def command_line(script: str, host: str | None, token: str) -> list[str]:
     encoded = base64.b64encode(script.encode()).decode()
-    # pkexec has no working text agent of its own over ssh, so pkttyagent runs beside it.
-    shell = 'pkttyagent --process $$ & agent=$!; sleep 1; ' \
-            'pkexec /bin/bash -c %s claude-root-run %s; rc=$?; ' \
-            'kill $agent 2>/dev/null; exit $rc' % (shlex.quote(RUNNER), encoded)
-    if host:
-        return [
-            'ssh', '-tt', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '--', host,
-            'bash -c %s' % shlex.quote(shell)
-        ]
-    return ['bash', '-c', shell]
+    shell = SHELL % (shlex.quote(RUNNER), token, encoded)
+    if host is None:
+        return ['bash', '-c', shell]
+    # -e none: a password that starts with ~ would be an escape sequence otherwise.
+    return [
+        'ssh', '-tt', '-e', 'none', '-o', 'BatchMode=yes', '-o', 'LogLevel=ERROR', '-o', 'ServerAliveInterval=15',
+        '--', host,
+        'bash -c %s' % shlex.quote(shell)
+    ]
 
 
 def target(host: str | None) -> tuple[str, str]:
     """Return (user, place) for the dialog, after checking that the host answers."""
-    if not host:
+    if host is None:
         return getpass.getuser(), '%s（この PC）' % socket.gethostname()
+    if not host.strip():
+        raise ValueError('--host が空')
     out = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '--', host, 'whoami; hostname'],
                          capture_output=True,
                          text=True,
@@ -104,8 +141,20 @@ def ask(title: str, summary: str, script: str, user: str, place: str, error: str
     label(title, '<span size="x-large" weight="bold">%s</span>')
     label('実行する場所: %s' % place, '<b>%s</b>')
     label('何をするか', '<b>%s</b>')
-    label(summary)
-    label('実行するコマンド（全文、root で実行）', '<b>%s</b>')
+    # Scrolls when long, so that it cannot push the commands out of sight.
+    text = Gtk.Label(label=summary,
+                     xalign=0,
+                     yalign=0,
+                     wrap=True,
+                     wrap_mode=Pango.WrapMode.WORD_CHAR,
+                     max_width_chars=80)
+    summary_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                        propagate_natural_height=True,
+                                        max_content_height=150,
+                                        overlay_scrolling=False)
+    summary_scroll.add(text)
+    box.pack_start(summary_scroll, False, False, 0)
+    label('実行するコマンド（全 %d 行、root で実行）' % len(script.splitlines()), '<b>%s</b>')
     view = Gtk.TextView(editable=False,
                         cursor_visible=False,
                         monospace=True,
@@ -115,7 +164,7 @@ def ask(title: str, summary: str, script: str, user: str, place: str, error: str
                         top_margin=6,
                         bottom_margin=6)
     view.get_buffer().set_text(script)
-    scroll = Gtk.ScrolledWindow(shadow_type=Gtk.ShadowType.IN, overlay_scrolling=False)
+    scroll = Gtk.ScrolledWindow(shadow_type=Gtk.ShadowType.IN, overlay_scrolling=False, min_content_height=240)
     scroll.add(view)
     box.pack_start(scroll, True, True, 0)
     if error:
@@ -142,49 +191,122 @@ def ask(title: str, summary: str, script: str, user: str, place: str, error: str
     return TIMED_OUT if response == TIMED_OUT else CANCELLED
 
 
-def emit(data: bytes) -> None:
-    sys.stdout.buffer.write(data.replace(b'\r\n', b'\n'))
-    sys.stdout.buffer.flush()
+class Output:
+    """The script's output. Keeps draining when the reader has gone: stopping would kill the script halfway."""
+
+    def __init__(self) -> None:
+        self.open = True
+
+    def write(self, data: bytes) -> None:
+        if not self.open:
+            return
+        try:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+        except BrokenPipeError:
+            self.open = False
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
 
 
-def run(command: list[str], password: str) -> int | None:
-    """Run command on a terminal and answer its password prompt. Return None on a wrong password."""
-    secret = password.encode()
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.execvp(command[0], command)
-    # Held back until authentication ends: only then is it known not to carry the password.
-    held, sent, authenticated = b'', False, False
+class NotRunError(Exception):
+    """The script did not start."""
+
+
+class RejectedError(NotRunError):
+    """The password was wrong."""
+
+
+class UnknownError(Exception):
+    """The connection ended at a point where the script may have run in part."""
+
+
+def authenticate(fd: int, password: str, user: str, start: bytes) -> bytes | None:
+    """Answer the password prompt. Return what follows the start mark, None if it never came.
+
+    Nothing read here is printed once the password has been sent: an echo could hold it.
+    """
+    held, sent, deadline = b'', False, time.monotonic() + AUTH_TIMEOUT
     while True:
+        if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+            if sent:
+                raise UnknownError('認証の後、%d 秒応答が無い' % AUTH_TIMEOUT)
+            raise NotRunError('認証が始まらない: %s' % held.decode(errors='replace').strip())
         try:
             data = os.read(fd, 4096)
         except OSError:
-            break
+            data = b''
+        held += data
+        mark = re.search(re.escape(start) + rb'\r?\n', held)
+        if mark:
+            return held[mark.end():]
+        if REJECTED in held:
+            raise RejectedError
+        if not data:
+            if sent:
+                return None
+            raise NotRunError('認証の前に終わった: %s' % held.decode(errors='replace').strip())
+        if sent:
+            continue
+        if CHOICE in held:
+            raise NotRunError('管理者が複数いて、誰のパスワードかを選べない')
+        if PROMPT.search(held):
+            identity = IDENTITY.search(held)
+            if identity and identity[1].decode(errors='replace') != user:
+                raise NotRunError('%s ではなく %s のパスワードが要る' % (user, identity[1].decode(errors='replace')))
+            time.sleep(ECHO_OFF_DELAY)
+            os.write(fd, password.encode() + b'\n')
+            sent = True
+
+
+def forward(fd: int, rest: bytes, end: bytes, output: Output) -> int | None:
+    """Pass the script's output on up to the end mark. Return the script's exit status, None without the mark."""
+    mark = re.compile(rb'\r?\n' + re.escape(end) + rb' (\d+)\r?\n')
+    keep = len(end) + 10
+    status = None
+    while True:
+        if status is None:
+            found = mark.search(rest)
+            if found:
+                output.write(rest[:found.start()])
+                status = int(found[1])
+            elif len(rest) > keep:
+                output.write(rest[:-keep])
+                rest = rest[-keep:]
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            data = b''
         if not data:
             break
-        if authenticated:
-            emit(data)
-            continue
-        held += data
-        if AUTHENTICATED in held:
-            authenticated = True
-            rest = held.split(AUTHENTICATED, 1)[1]
-            emit(rest.split(b'\n', 1)[1] if b'\n' in rest else b'')
-        elif REJECTED in held:
-            break
-        elif not sent and PROMPT.search(held):
-            # pkttyagent prints the prompt first, then turns echo off and drops pending input.
-            time.sleep(1)
-            os.write(fd, secret + b'\n')
-            sent = True
-    os.close(fd)
-    status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
-    if authenticated:
+        rest += data
+    if status is None:
+        output.write(rest)
+    return status
+
+
+def run(script: str, host: str | None, password: str, user: str) -> int:
+    """Run the script as root and return its exit status."""
+    token = 'claude-root-run:' + secrets.token_hex(16)
+    command = command_line(script, host, token)
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvp(command[0], command)
+    waited = None
+    try:
+        rest = authenticate(fd, password, user, token.encode() + b' start')
+        if rest is None:
+            waited = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+            if waited < 0 or waited == 255:
+                raise UnknownError('認証の後に接続が切れた')
+            raise NotRunError('認証の後、始まらなかった（pkexec の終了コード %d）' % waited)
+        status = forward(fd, rest, token.encode() + b' end', Output())
+        if status is None:
+            raise UnknownError('実行の途中で接続が切れた')
         return status
-    if REJECTED in held:
-        return None
-    emit(held.replace(secret, b'***'))
-    return FAILED
+    finally:
+        os.close(fd)
+        if waited is None:
+            os.waitpid(pid, 0)
 
 
 def main() -> int:
@@ -199,22 +321,32 @@ def main() -> int:
         script = read_script(args.script)
         user, place = target(args.host)
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
-        print('claude-root-run: %s' % e, file=sys.stderr)
+        print('claude-root-run: 何も実行していない（%s）' % e, file=sys.stderr)
         return FAILED
+
+    def not_run(reason: str) -> None:
+        print('claude-root-run: 何も実行していない（%s）' % reason, file=sys.stderr)
 
     error = ''
     for _ in range(ATTEMPTS):
         answer = ask(args.title, args.summary, script, user, place, error, args.timeout)
         if isinstance(answer, int):
-            reason = {TIMED_OUT: '時間切れ', CANCELLED: 'ユーザーが取りやめた'}.get(answer, 'ダイアログを出せない')
-            print('claude-root-run: %s。何も実行していない' % reason, file=sys.stderr)
+            not_run({TIMED_OUT: '時間切れ', CANCELLED: 'ユーザーが取りやめた'}.get(answer, 'ダイアログを出せない'))
             return answer
-        status = run(command_line(script, args.host), answer)
-        if status is not None:
-            print('claude-root-run: 終了コード %d' % status, file=sys.stderr)
-            return status
-        error = 'パスワードが違う。もう一度入力'
-    print('claude-root-run: 認証に %d 回失敗。何も実行していない' % ATTEMPTS, file=sys.stderr)
+        try:
+            status = run(script, args.host, answer, user)
+        except RejectedError:
+            error = 'パスワードが違う。もう一度入力'
+            continue
+        except NotRunError as e:
+            not_run(str(e))
+            return FAILED
+        except UnknownError as e:
+            print('claude-root-run: どこまで実行したか不明（%s）。実行先の状態を確かめる' % e, file=sys.stderr)
+            return FAILED
+        print('claude-root-run: 実行した（スクリプトの終了コード %d）' % status, file=sys.stderr)
+        return status
+    not_run('認証に %d 回失敗' % ATTEMPTS)
     return FAILED
 
 
