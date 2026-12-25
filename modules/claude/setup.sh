@@ -57,6 +57,8 @@ link_configs() {
     for item in CLAUDE.md settings.json skills rules agents hooks; do
         link "$CLAUDE_DOTFILES_DIR/$item" "$CLAUDE_HOME/$item"
     done
+    mkdir -p "$HOME/.local/bin"
+    link "$DOTFILES_DIR/.local/bin/claude-root-run" "$HOME/.local/bin/claude-root-run"
     # Read at login, so it takes effect from the next session.
     mkdir -p "$HOME/.config/environment.d"
     link "$DOTFILES_DIR/.config/environment.d/claude.conf" "$HOME/.config/environment.d/claude.conf"

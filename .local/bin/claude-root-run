@@ -1,0 +1,222 @@
+#!/usr/bin/python3
+"""Run a script as root after the user approves it in a password dialog.
+
+The dialog shows where it runs, what it does and the whole script; the password is the
+approval. Nothing runs when the dialog is closed or times out. The bytes shown are the
+bytes run: they go to pkexec as an argument, so no file can change in between.
+
+Usage: claude-root-run [--host SSH_HOST] --title TITLE --summary TEXT SCRIPT
+
+Exit status: that of the script, 124 dialog timed out, 125 could not start or
+authenticate, 130 cancelled. The arguments show up in ps: put no secret in the script.
+"""
+
+import argparse
+import base64
+import getpass
+import os
+from pathlib import Path
+import pty
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+import unicodedata
+
+TIMED_OUT, FAILED, CANCELLED = 124, 125, 130
+ATTEMPTS = 3
+# One command-line argument holds at most 128 KiB, and base64 adds a third.
+MAX_SCRIPT = 64 * 1024
+PROMPT = re.compile(rb'AUTHENTICATING FOR.*Password: ?$', re.S)
+AUTHENTICATED = b'AUTHENTICATION COMPLETE'
+REJECTED = b'AUTHENTICATION FAILED'
+# The pipe keeps progress bars out of the output, and no stdin means no hidden prompt.
+RUNNER = 'set -o pipefail; bash <(printf %s "$1" | base64 -d) </dev/null 2>&1 | cat'
+
+
+def read_script(path: str) -> str:
+    text = Path(path).read_bytes().decode('utf-8')
+    if len(text.encode()) > MAX_SCRIPT:
+        raise ValueError('スクリプトが大きすぎる（上限 %d バイト）' % MAX_SCRIPT)
+    hidden = {c for c in text if c not in '\n\t' and unicodedata.category(c) in ('Cc', 'Cf')}
+    if hidden:
+        raise ValueError('画面に見えない文字がある: %s' % ', '.join(sorted('U+%04X' % ord(c) for c in hidden)))
+    return text
+
+
+def command_line(script: str, host: str | None) -> list[str]:
+    encoded = base64.b64encode(script.encode()).decode()
+    # pkexec has no working text agent of its own over ssh, so pkttyagent runs beside it.
+    shell = 'pkttyagent --process $$ & agent=$!; sleep 1; ' \
+            'pkexec /bin/bash -c %s claude-root-run %s; rc=$?; ' \
+            'kill $agent 2>/dev/null; exit $rc' % (shlex.quote(RUNNER), encoded)
+    if host:
+        return [
+            'ssh', '-tt', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=15', '--', host,
+            'bash -c %s' % shlex.quote(shell)
+        ]
+    return ['bash', '-c', shell]
+
+
+def target(host: str | None) -> tuple[str, str]:
+    """Return (user, place) for the dialog, after checking that the host answers."""
+    if not host:
+        return getpass.getuser(), '%s（この PC）' % socket.gethostname()
+    out = subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '--', host, 'whoami; hostname'],
+                         capture_output=True,
+                         text=True,
+                         timeout=30)
+    if out.returncode or len(out.stdout.split()) < 2:
+        raise OSError('%s に ssh できない: %s' % (host, out.stderr.strip()))
+    user, name = out.stdout.split()[-2:]
+    return user, name if name == host else '%s（ssh %s）' % (name, host)
+
+
+def ask(title: str, summary: str, script: str, user: str, place: str, error: str, timeout: int) -> str | int:
+    """Show the dialog. Return the password, or an exit status."""
+    import gi
+    gi.require_version('Gtk', '3.0')
+    from gi.repository import GLib
+    from gi.repository import Gtk
+    from gi.repository import Pango
+    if not Gtk.init_check()[0]:
+        return FAILED
+
+    dialog = Gtk.Dialog(title='root 権限の承認 — %s' % place)
+    dialog.set_default_size(760, 620)
+    dialog.set_position(Gtk.WindowPosition.CENTER)
+    dialog.set_keep_above(True)
+    dialog.set_urgency_hint(True)
+    dialog.add_button('やめる', Gtk.ResponseType.CANCEL)
+    dialog.add_button('承認して実行', Gtk.ResponseType.OK).get_style_context().add_class('suggested-action')
+    dialog.set_default_response(Gtk.ResponseType.OK)
+    box = dialog.get_content_area()
+    box.set_spacing(8)
+    box.set_border_width(14)
+
+    def label(text: str, markup: str = '%s') -> None:
+        widget = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=80)
+        widget.set_markup(markup % GLib.markup_escape_text(text))
+        box.pack_start(widget, False, False, 0)
+
+    label(title, '<span size="x-large" weight="bold">%s</span>')
+    label('実行する場所: %s' % place, '<b>%s</b>')
+    label('何をするか', '<b>%s</b>')
+    label(summary)
+    label('実行するコマンド（全文、root で実行）', '<b>%s</b>')
+    view = Gtk.TextView(editable=False,
+                        cursor_visible=False,
+                        monospace=True,
+                        wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                        left_margin=8,
+                        right_margin=8,
+                        top_margin=6,
+                        bottom_margin=6)
+    view.get_buffer().set_text(script)
+    scroll = Gtk.ScrolledWindow(shadow_type=Gtk.ShadowType.IN, overlay_scrolling=False)
+    scroll.add(view)
+    box.pack_start(scroll, True, True, 0)
+    if error:
+        label(error, '<span foreground="#c01c28" weight="bold">%s</span>')
+    label('%s のパスワード（入力して実行すると承認になる）' % user)
+    entry = Gtk.Entry(visibility=False, input_purpose=Gtk.InputPurpose.PASSWORD, activates_default=True)
+    box.pack_start(entry, False, False, 0)
+    dialog.show_all()
+    entry.grab_focus()
+
+    timer = GLib.timeout_add_seconds(timeout, lambda: dialog.response(TIMED_OUT))
+    while True:
+        response = dialog.run()
+        if response != Gtk.ResponseType.OK or entry.get_text():
+            break
+    if response != TIMED_OUT:
+        GLib.source_remove(timer)
+    password = entry.get_text()
+    dialog.destroy()
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+    if response == Gtk.ResponseType.OK:
+        return password
+    return TIMED_OUT if response == TIMED_OUT else CANCELLED
+
+
+def emit(data: bytes) -> None:
+    sys.stdout.buffer.write(data.replace(b'\r\n', b'\n'))
+    sys.stdout.buffer.flush()
+
+
+def run(command: list[str], password: str) -> int | None:
+    """Run command on a terminal and answer its password prompt. Return None on a wrong password."""
+    secret = password.encode()
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvp(command[0], command)
+    # Held back until authentication ends: only then is it known not to carry the password.
+    held, sent, authenticated = b'', False, False
+    while True:
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        if authenticated:
+            emit(data)
+            continue
+        held += data
+        if AUTHENTICATED in held:
+            authenticated = True
+            rest = held.split(AUTHENTICATED, 1)[1]
+            emit(rest.split(b'\n', 1)[1] if b'\n' in rest else b'')
+        elif REJECTED in held:
+            break
+        elif not sent and PROMPT.search(held):
+            # pkttyagent prints the prompt first, then turns echo off and drops pending input.
+            time.sleep(1)
+            os.write(fd, secret + b'\n')
+            sent = True
+    os.close(fd)
+    status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    if authenticated:
+        return status
+    if REJECTED in held:
+        return None
+    emit(held.replace(secret, b'***'))
+    return FAILED
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description='Run a script as root after approval in a password dialog.')
+    parser.add_argument('--host', help='ssh host; this PC when omitted')
+    parser.add_argument('--title', required=True)
+    parser.add_argument('--summary', required=True, help='what it does, for the user, in Japanese')
+    parser.add_argument('--timeout', type=int, default=300, help='seconds the dialog stays open')
+    parser.add_argument('script')
+    args = parser.parse_args()
+    try:
+        script = read_script(args.script)
+        user, place = target(args.host)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+        print('claude-root-run: %s' % e, file=sys.stderr)
+        return FAILED
+
+    error = ''
+    for _ in range(ATTEMPTS):
+        answer = ask(args.title, args.summary, script, user, place, error, args.timeout)
+        if isinstance(answer, int):
+            reason = {TIMED_OUT: '時間切れ', CANCELLED: 'ユーザーが取りやめた'}.get(answer, 'ダイアログを出せない')
+            print('claude-root-run: %s。何も実行していない' % reason, file=sys.stderr)
+            return answer
+        status = run(command_line(script, args.host), answer)
+        if status is not None:
+            print('claude-root-run: 終了コード %d' % status, file=sys.stderr)
+            return status
+        error = 'パスワードが違う。もう一度入力'
+    print('claude-root-run: 認証に %d 回失敗。何も実行していない' % ATTEMPTS, file=sys.stderr)
+    return FAILED
+
+
+if __name__ == '__main__':
+    sys.exit(main())

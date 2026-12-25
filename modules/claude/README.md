@@ -5,7 +5,7 @@ Claude Code。AI の構成の全体は [.claude/README.md](../../.claude/README.
 | 順 | すること |
 |---|---|
 | 1 | CLI を入れる（入っていれば更新）。未ログインならログイン |
-| 2 | `.claude/` の設定を `~/.claude/` にリンク |
+| 2 | `.claude/` の設定を `~/.claude/` に、`claude-root-run`（root の承認ダイアログ）を `~/.local/bin/` にリンク |
 | 3 | PC 全体の既定（モデルなど）を `/etc/claude-code/` に置く |
 | 4 | メモリのリポジトリを `~/ai-memory` に clone（[仕組み](../../lib/memsync/README.md)） |
 | 5 | 履歴とメモリの共通化を準備 |

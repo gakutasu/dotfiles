@@ -95,7 +95,7 @@ flowchart TD
 |---|---|---|
 | 入り方 | — | `: bash_guard away-on`（パトロールは最初から固定） |
 | push、書き込む `gh` | 承認して実行 | 拒否 |
-| root（`pkexec`、`sudo`） | 承認して実行 | 拒否 |
+| root（`claude-root-run`） | ダイアログで承認して実行 | 使わない（`sudo`、`pkexec` は拒否） |
 | ssh | 自由 | 開発 PC、GitHub、localhost だけ |
 | 実機側 | 読み書き（ビルドは不可） | 読むだけ |
 | GET と HEAD 以外の curl / wget | 実行 | 拒否 |
