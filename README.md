@@ -62,12 +62,13 @@ sh ~/dotfiles/setup.sh vscode ros2
 | 両方の PC | `vscode-pets-default-patch` | VS Code にベガとポポを出す | 別のペットになることがある |
 | 開発 PC | `claude-patrol` | GitHub を見回り、下書きを作る（1〜7 時は休み） | 下書きが自動で出ない |
 | 開発 PC | `sync_mute` ※ | スピーカーとマイクのミュートをそろえる | 別々になる |
+| ノート PC | `sshfs-stop-before-sleep` | スリープの直前に sshfs を終了 | スリープに失敗し、固まることがある |
 | ノート PC | `resume-watchdog` ※ | スリープからの復帰の失敗を記録 | 記録が残らない |
 | クラウド | タスクボード同期 | 平日 8〜22 時に毎時、ボードを更新 | ボードが古くなる |
 
 - ※ は、このリポジトリの外で入れたもの
 - 増やす時、止める時は、この表も直す
-- PC の分を見る: `systemctl --user list-units --type=service,path,timer`（`resume-watchdog` は `--user` なし）
+- PC の分を見る: `systemctl --user list-units --type=service,path,timer`（`resume-watchdog` は `--user` なし。`sshfs-stop-before-sleep` は `systemctl status` で見る）
 - クラウドの分を見る: https://claude.ai/code/routines
 
 ## 仕組みを知りたい時

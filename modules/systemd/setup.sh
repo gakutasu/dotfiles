@@ -53,6 +53,32 @@ raise_inotify_watches() {
     fi
 }
 
+# Laptops only: a PC without a lid does not suspend here.
+install_sleep_settings() {
+    section "Installing lid and sleep settings (requires sudo)"
+    if [ ! -d /proc/acpi/button/lid ]; then
+        log_ok "no lid; skipped"
+        return
+    fi
+    lid="systemd/logind.conf.d/50-lid.conf"
+    sshfs="systemd/system/sshfs-stop-before-sleep.service"
+    if cmp -s "$DOTFILES_DIR/etc/$lid" "/etc/$lid" && cmp -s "$DOTFILES_DIR/etc/$sshfs" "/etc/$sshfs" &&
+        systemctl is-enabled --quiet sshfs-stop-before-sleep.service; then
+        log_ok "lid and sleep settings (up to date)"
+        return
+    fi
+    # Reload, not restart: restarting logind can end the desktop session.
+    if sudo install -D -m 644 "$DOTFILES_DIR/etc/$lid" "/etc/$lid" &&
+        sudo install -D -m 644 "$DOTFILES_DIR/etc/$sshfs" "/etc/$sshfs" &&
+        sudo systemctl daemon-reload &&
+        sudo systemctl enable --quiet sshfs-stop-before-sleep.service &&
+        sudo systemctl reload systemd-logind; then
+        log_ok "lid and sleep settings installed"
+    else
+        log_warn "lid and sleep settings not installed"
+    fi
+}
+
 enable_units() {
     section "Enabling timers and path units"
     for unit in "$UNIT_SRC"/*.timer "$UNIT_SRC"/*.path; do
@@ -79,6 +105,7 @@ main() {
     link_scripts
     link_units
     raise_inotify_watches
+    install_sleep_settings
     enable_units
     apply_vscode_pets_patch
 }

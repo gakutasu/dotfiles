@@ -1,0 +1,18 @@
+# Wi-Fi goes down before processes are frozen, so any access to an sshfs mount
+# then hangs in D state and the kernel gives up on suspending. Ending sshfs
+# releases them; sshfs-auto.timer mounts again after resume.
+[Unit]
+Description=Stop sshfs before sleep
+Before=sleep.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=5
+ExecStart=-/usr/bin/pkill -x sshfs
+# With a request pending, sshfs ignores SIGTERM.
+ExecStart=-/usr/bin/timeout 1 /bin/sh -c 'while pgrep -x sshfs >/dev/null; do sleep 0.1; done'
+ExecStart=-/usr/bin/pkill -KILL -x sshfs
+ExecStart=-/usr/bin/umount -l -a -t fuse.sshfs
+
+[Install]
+WantedBy=sleep.target
