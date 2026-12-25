@@ -51,6 +51,25 @@ sh ~/dotfiles/setup.sh vscode ros2
 |  | [claude-handoff](modules/claude-handoff/README.md) | 下書きの通知、GitHub の札 |
 |  | [codex](modules/codex/README.md) | Codex。Claude Code の設定を写す |
 
+## 裏で動いているもの
+
+| 場所 | 名前 | すること | 止めると |
+|---|---|---|---|
+| 両方の PC | `sshfs-auto` | つながるロボットを自動でマウント | 手でマウントする |
+| 両方の PC | `codex-sync` | Claude Code の設定を Codex に写す | Codex の設定が古くなる |
+| 両方の PC | `claude-settings-relink` | Claude Code の設定のリンクを戻す | 設定の変更が残らないことがある |
+| 両方の PC | `claude-handoff-open` | 通知のリンクを VS Code で開く | リンクが開かない |
+| 両方の PC | `vscode-pets-default-patch` | VS Code にベガとポポを出す | 別のペットになることがある |
+| 開発 PC | `claude-patrol` | GitHub を見回り、下書きを作る | 下書きが自動で出ない |
+| 開発 PC | `sync_mute` ※ | スピーカーとマイクのミュートをそろえる | 別々になる |
+| ノート PC | `resume-watchdog` ※ | スリープからの復帰の失敗を記録 | 記録が残らない |
+| クラウド | タスクボード同期 | 平日 8〜22 時に毎時、ボードを更新 | ボードが古くなる |
+
+- ※ は、このリポジトリの外で入れたもの
+- 増やす時、止める時は、この表も直す
+- PC の分を見る: `systemctl --user list-units --type=service,path,timer`（`resume-watchdog` は `--user` なし）
+- クラウドの分を見る: https://claude.ai/code/routines
+
 ## 仕組みを知りたい時
 
 | 文書 | 中身 |
