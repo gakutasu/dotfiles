@@ -32,6 +32,8 @@
 - `~/dotfiles` を push したら、続けてもう一方の PC でも pull する。承認は要らない。`~/.secrets` も同じ（Claude の解釈）
   - ノート PC から: `ssh gakutasu-sb 'git -C ~/dotfiles pull --ff-only'`
   - リンクや導入の手順（`modules/*/setup.sh`）が変わった時は、その部分も実行する
+- `~/dotfiles` を使う作業の前に `git fetch` し、GitHub が先に進んでいたら、聞かずに `git pull --ff-only` する（2026-12-26 ユーザーの指示）
+- 自動で pull するタイマーは作らない。常駐の仕組み（タイマー、サービス、フック、定期実行）は、増やす前に聞く。理由: 数が多く、ユーザーが把握しきれていない（2026-12-26 ユーザーの指摘）
 - つながらない時（VPN が切れている、電源が入っていない）は、1 回試してあきらめ、報告に「未反映」と書く
 - `--ff-only` で進まない時は、相手の PC の変更を捨てたり、退避したりせずに報告する
 - 次の未コミットの差は、PC ごとの設定なのでそろえない（Claude の解釈）: `ros2_alias.sh` の `ROS_WS`、`cyclonedds.xml` の `Interfaces`
