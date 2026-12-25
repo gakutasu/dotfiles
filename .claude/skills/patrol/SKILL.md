@@ -122,7 +122,7 @@ description: 開発 PC に常駐するパトロールのセッションの手順
    - 起動しなかった回は `started` を null にし、`skipped` に理由を短く書く（`usage` / `draft_limit` / `nothing_new` / `busy` / `dry_run` / `failed_twice` のどれかと、補足）
    - `claude-handoff-notify` が終わった回は `finished` に `{"target", "result": "ok" か "failed", "minutes"}` を書く
 
-何もしなかった回は、1 行だけ答えて終わる（利用枠を使わないため）。
+何もしなかった回は、1 行だけ答えて終わる（利用枠の消費を抑えるため）。
 
 ### 保留中のレビューを見る
 
