@@ -42,7 +42,7 @@ flowchart LR
 | もの | どこで動くか | 役割 | 詳しく |
 |---|---|---|---|
 | 対話のセッション | 各 PC の VS Code | ユーザーと一緒に作業する | `CLAUDE.md`、`rules/` |
-| パトロール | 開発 PC（systemd → tmux） | GitHub を見回り、下書きを裏のセッションに割り振る | `skills/patrol/` |
+| パトロール | 開発 PC（systemd → tmux） | GitHub を見回り、下書きを裏のセッションに割り振る。期日の来た作業も始める | `skills/patrol/` |
 | 離席中の自走 | 対話のセッション | ユーザーがいない間、頼まれた作業を進める | `skills/away/` |
 | ワーカー | VS Code の外（systemd） | 離席中の作業を別のセッションで並列に進める | `.local/bin/claude-away-worker.sh` |
 | Codex | 各 PC | 相談役（読むだけ）。設定は Claude から写す | `skills/codex-consult/`、`lib/codex_sync.py` |
@@ -73,7 +73,7 @@ flowchart TD
 | 月曜 7:40 | 週次の見直し（パラメータの調整、週報） |
 | 1〜7 時 | 休み。セッションを終わらせる |
 
-パトロールは見回り、割り振り、結果の通知だけ。下書きと保留中のレビューは裏のセッション（`skills/patrol/draft-session.md`）。投稿（レビューの Submit、PR の作成）は、ユーザーが見て決める。
+パトロールは見回り、割り振り、結果の記録（メモ、タスクボード）と通知だけ。下書きと保留中のレビューは裏のセッション（`skills/patrol/draft-session.md`）。投稿（レビューの Submit、PR の作成）は、ユーザーが見て決める。
 
 - パラメータ（間隔、上限）と週報は、運用メモ `~/ai-memory/handoff/dotfiles-patrol.md` にある。パトロールの動きを追う時は、ここを最初に読む
 - `claude-patrol.service` は `setup.sh` では有効にならない。常に電源の入っている 1 台（開発 PC）でだけ、手で `systemctl --user enable --now claude-patrol` する
@@ -86,6 +86,7 @@ flowchart TD
 |---|---|---|
 | `bash_guard.py` | ツールを使う前 | 実機側でのビルドと worktree を常に拒否する。離席モードでは、さらに下の表のものを拒否する |
 | `memory_sync.py` | 開始、指示、編集、終了 | `~/ai-memory` を取り込み、送り出す。増えたメモを文脈に差し込む |
+| `readme_check.py` | `git push` の前 | Haiku が README と差分を見比べる（約 1 分）。食い違いと確認の失敗は 1 回だけ止め、元のセッションが確かめて直す。コミットと同じコマンドの push と、変数で場所を書いた push は、書き直すまで止める。パトロールの裏のセッションの push は対象外 |
 | `skill_redirect.py` | スキルを呼ぶ前 | brainstorming を断り、設計の相談ならグリリングを呼ぶよう伝える（離席モードでは、どちらも使わない） |
 | `reask_on_message.py` | 質問（AskUserQuestion）を出している間 | ほかのセッションから連絡が届いたら、質問を一度閉じる。セッションは連絡を読んで聞き直す |
 | `session_title_prefix.py` | 指示、終了 | セッション名の先頭に作業フォルダを付ける |
@@ -97,7 +98,7 @@ flowchart TD
 | | ふだん | 離席モード |
 |---|---|---|
 | 入り方 | — | `: bash_guard away-on`（パトロールは最初から固定） |
-| push、書き込む `gh` | 承認して実行 | 拒否 |
+| push、書き込む `gh` | 承認して実行（例外は `CLAUDE.md`） | 拒否 |
 | root（`claude-root-run`） | ダイアログで承認して実行 | 使わない（`sudo`、`pkexec` は拒否） |
 | ssh | 自由 | 開発 PC、GitHub、localhost だけ |
 | 実機側 | 読み書き（ビルドは不可） | 読むだけ |

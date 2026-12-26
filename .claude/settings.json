@@ -82,6 +82,16 @@
         ]
       },
       {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -f ~/.claude/hooks/readme_check.py ] && python3 ~/.claude/hooks/readme_check.py || true",
+            "timeout": 180
+          }
+        ]
+      },
+      {
         "matcher": "Skill",
         "hooks": [
           {
