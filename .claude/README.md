@@ -73,7 +73,7 @@ flowchart TD
 | 月曜 7:40 | 週次の見直し（パラメータの調整、週報） |
 | 1〜7 時 | 休み。セッションを終わらせる |
 
-パトロールは見回り、割り振り、結果の記録（メモ、タスクボード）と通知だけ。下書きと保留中のレビューは裏のセッション（`skills/patrol/draft-session.md`）。投稿（レビューの Submit、PR の作成）は、ユーザーが見て決める。
+パトロールは、見回り、作業の割り振り、結果の記録（メモ、タスクボード）と通知を行う。期日の来た作業はサブエージェントに任せる。下書きと保留中のレビューは裏のセッション（`skills/patrol/draft-session.md`）。投稿（レビューの Submit、PR の作成）は、ユーザーが見て決める。
 
 - パラメータ（間隔、上限）と週報は、運用メモ `~/ai-memory/handoff/dotfiles-patrol.md` にある。パトロールの動きを追う時は、ここを最初に読む
 - `claude-patrol.service` は `setup.sh` では有効にならない。常に電源の入っている 1 台（開発 PC）でだけ、手で `systemctl --user enable --now claude-patrol` する
@@ -86,7 +86,7 @@ flowchart TD
 |---|---|---|
 | `bash_guard.py` | ツールを使う前 | 実機側でのビルドと worktree を常に拒否する。離席モードでは、さらに下の表のものを拒否する |
 | `memory_sync.py` | 開始、指示、編集、終了 | `~/ai-memory` を取り込み、送り出す。増えたメモを文脈に差し込む |
-| `readme_check.py` | `git push` の前 | Haiku が README と差分を見比べる（約 1 分）。食い違いと確認の失敗は 1 回だけ止め、元のセッションが確かめて直す。コミットと同じコマンドの push と、変数で場所を書いた push は、書き直すまで止める。パトロールの裏のセッションの push は対象外 |
+| `readme_check.py` | `git push` の前 | Haiku が README と差分を見比べる（約 1 分）。食い違いと確認の失敗は 1 回だけ止め、元のセッションが確かめて直す。コミットと同じコマンドの push と、変数で場所を書いた push は、書き直すまで止める。パトロールの裏のセッションは `fix_ws.py` の中から push するので、確かめられない |
 | `skill_redirect.py` | スキルを呼ぶ前 | brainstorming を断り、設計の相談ならグリリングを呼ぶよう伝える（離席モードでは、どちらも使わない） |
 | `reask_on_message.py` | 質問（AskUserQuestion）を出している間 | ほかのセッションから連絡が届いたら、質問を一度閉じる。セッションは連絡を読んで聞き直す |
 | `session_title_prefix.py` | 指示、終了 | セッション名の先頭に作業フォルダを付ける |
