@@ -63,7 +63,7 @@ description: 開発 PC に常駐するパトロールのセッションの手順
 
 0. **監視役を確かめる**: 予約の見回りでは、監視役を `--check` で確かめる（1 の「監視役」）
 1. **利用率を読む**: `python3 ~/.claude/hooks/usage.py`。`policy` を覚えておく。`policy` の値が null（利用率が読めない）の時は、新しい作業を始めない。3 回続いたら、タスクボードに書く
-2. **動いている作業を見る**: 最初に `claude-handoff-notify --gc` を実行し、終わった裏のセッション（下書きが done、3 日より古い、tmux が落ちた）を片付ける。失敗しても続ける。そのうえで、このセッションが起動した `claude-handoff-notify`（Bash のバックグラウンド）がまだ動いていれば、新しい裏のセッションは起動しない（6 と「保留中のレビューを見る」は行う）。`claude-handoff-notify` が終わった知らせを受けた時も、6 のあとに見回りを 1 回行う（動いている間に届いた知らせを拾うため）
+2. **動いている作業を見る**: 最初に `claude-handoff-notify --gc` を実行し、終わった裏のセッション（下書きが done、起動から 14 日を過ぎた、tmux が落ちた）を片付ける。失敗しても続ける。そのうえで、このセッションが起動した `claude-handoff-notify`（Bash のバックグラウンド）がまだ動いていれば、新しい裏のセッションは起動しない（6 と「保留中のレビューを見る」は行う）。`claude-handoff-notify` が終わった知らせを受けた時も、6 のあとに見回りを 1 回行う（動いている間に届いた知らせを拾うため）
 3. **新着を集める**（どれも読み取り。時刻は `date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%SZ` で出し、自分で計算しない）
    - 通知: `gh api "notifications?all=true&participating=true&since=<時刻>&per_page=50"`
    - レビュー依頼（題名と `updatedAt` を見るため。何を頼むかは次の `turn.py` で決める）: `gh search prs --review-requested=@me --state=open --json repository,number,title,url,updatedAt,isDraft,author --limit 50`
