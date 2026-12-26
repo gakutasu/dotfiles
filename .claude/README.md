@@ -124,6 +124,7 @@ flowchart TD
 | `pr-review` | ほかの人の PR のレビュー |
 | `pr`、`issue`、`commit` | PR、issue、コミットを作る |
 | `codex-consult` | Codex に相談する |
+| `doc-style` | 人に渡す PDF、スライド、Web を作り、渡す前に確かめる |
 
 ## モデルの使い分け
 
