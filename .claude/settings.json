@@ -198,7 +198,6 @@
   },
   "enabledPlugins": {
     "codex@openai-codex": true,
-    "dig@kuu-marketplace": true,
     "genshijin@genshijin": true,
     "superpowers@superpowers-marketplace": true
   },
