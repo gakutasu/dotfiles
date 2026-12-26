@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Have VS Code open every link in the system browser, in all profiles.
+"""Have VS Code open links in the system browser and keep Claude Code chats short, in all profiles.
 
 Usage: vscode_settings.py [settings.json]   (default: the settings of the default profile)
 
@@ -18,6 +18,8 @@ FILE = CONFIG / 'Code' / 'User' / 'settings.json'
 # The GitHub extension opens issues and pull requests inside VS Code without this.
 PULL_LINKS = 'githubPullRequests.openPullLinks'
 OPENERS = 'workbench.externalUriOpeners'
+# Each is a start value: one that is there already, on or off, stays.
+CHAT = ('claudeCode.newLook', 'claudeCode.focusView')
 SHARED = 'workbench.settings.applyToAllProfiles'
 # White space and line ends as VS Code's own parser takes them.
 SPACE = r' \t\v\f\xa0\u1680\u2000-\u200b\u202f\u205f\u3000\ufeff\r\n\u2028\u2029'
@@ -85,7 +87,10 @@ def step(text: str) -> str:
     doc = Json(text)
     have, spans = doc.value, doc.members()
     top = next(m.start() for m in doc.tokens)
-    for key, value in ((PULL_LINKS, False), (OPENERS, {'*': 'default'}), (SHARED, [PULL_LINKS, OPENERS])):
+    wanted = ((PULL_LINKS, False), (OPENERS, {
+        '*': 'default'
+    }), *((key, True) for key in CHAT), (SHARED, [PULL_LINKS, OPENERS, *CHAT]))
+    for key, value in wanted:
         if key not in have:
             return put_first(text, top, f'\n  {json.dumps(key)}: {json.dumps(value)}', bool(have))
         _, start, end, _ = spans[key]

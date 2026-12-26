@@ -38,7 +38,8 @@ class VscodeSettings(unittest.TestCase):
         new = value(out)
         self.assertIs(new[vs.PULL_LINKS], False)
         self.assertEqual(next(iter(new[vs.OPENERS].items())), ('*', 'default'))
-        self.assertLessEqual({vs.PULL_LINKS, vs.OPENERS}, set(new[vs.SHARED]))
+        self.assertLessEqual({vs.PULL_LINKS, vs.OPENERS, *vs.CHAT}, set(new[vs.SHARED]))
+        self.assertLessEqual(set(vs.CHAT), set(new))
         self.assertEqual(vs.update(out), out)
         return new
 
@@ -49,7 +50,9 @@ class VscodeSettings(unittest.TestCase):
         self.assertIn('b', new[vs.SHARED])
         # Without what was added, it is the old text.
         for added in ('\n  "githubPullRequests.openPullLinks": false,', '\n    "*": "default",',
-                      '\n    "githubPullRequests.openPullLinks",\n    "workbench.externalUriOpeners",'):
+                      '\n  "claudeCode.newLook": true,', '\n  "claudeCode.focusView": true,',
+                      '\n    "githubPullRequests.openPullLinks",\n    "workbench.externalUriOpeners",'
+                      '\n    "claudeCode.newLook",\n    "claudeCode.focusView",'):
             self.assertEqual(out.count(added), 1, added)
             out = out.replace(added, '')
         self.assertEqual(out, SETTINGS)
@@ -71,6 +74,10 @@ class VscodeSettings(unittest.TestCase):
         for openers in ('{"a.com": "b", "*": "c"}', '{"a.com": "b", "*": "default",}', '{"*": "c"}', '{}', 'null'):
             new = self.check('{"workbench.externalUriOpeners": %s}' % openers)
             self.assertEqual(new[vs.OPENERS].get('a.com'), 'b' if 'a.com' in openers else None)
+
+    def test_chat_settings_of_the_person_stay(self) -> None:
+        self.assertIs(self.check('{}')['claudeCode.focusView'], True)
+        self.assertIs(self.check('{"claudeCode.focusView": false}')['claudeCode.focusView'], False)
 
     def test_white_space_is_that_of_vscode(self) -> None:
         for space in '\v\f\xa0\u1680\u2000\u200b\u202f\u205f\u3000\ufeff\u2028':
