@@ -69,11 +69,11 @@ flowchart TD
 | 変化があった時 | 監視役がパトロールを起こす。パトロールは裏のセッションに下書きを頼む |
 | 毎時（既定は 13 分） | 予約の見回り。取りこぼしを拾う |
 | 7 時、12 時、17 時 | 5 時間の利用枠を始める。7 時は新しいセッションで始まる |
-| 平日 7:20 | 朝のまとめをボードに書く |
+| 平日 7:20 | 朝のまとめをボードに書く。期日（`patrol_due`）の来た作業をサブエージェントに任せ、結果を通知する |
 | 月曜 7:40 | 週次の見直し（パラメータの調整、週報） |
 | 1〜7 時 | 休み。セッションを終わらせる |
 
-パトロールは見回りと割り振りだけ。下書きと保留中のレビューは裏のセッション（`skills/patrol/draft-session.md`）。投稿（レビューの Submit、PR の作成）は、ユーザーが見て決める。
+パトロールは見回り、割り振り、結果の通知だけ。下書きと保留中のレビューは裏のセッション（`skills/patrol/draft-session.md`）。投稿（レビューの Submit、PR の作成）は、ユーザーが見て決める。
 
 - パラメータ（間隔、上限）と週報は、運用メモ `~/ai-memory/handoff/dotfiles-patrol.md` にある。パトロールの動きを追う時は、ここを最初に読む
 - `claude-patrol.service` は `setup.sh` では有効にならない。常に電源の入っている 1 台（開発 PC）でだけ、手で `systemctl --user enable --now claude-patrol` する
@@ -86,7 +86,7 @@ flowchart TD
 |---|---|---|
 | `bash_guard.py` | ツールを使う前 | 実機側でのビルドと worktree を常に拒否する。離席モードでは、さらに下の表のものを拒否する |
 | `memory_sync.py` | 開始、指示、編集、終了 | `~/ai-memory` を取り込み、送り出す。増えたメモを文脈に差し込む |
-| `skill_redirect.py` | スキルを呼ぶ前 | brainstorming を断り、代わりにグリリングを呼ぶよう伝える |
+| `skill_redirect.py` | スキルを呼ぶ前 | brainstorming を断り、設計の相談ならグリリングを呼ぶよう伝える（離席モードでは、どちらも使わない） |
 | `reask_on_message.py` | 質問（AskUserQuestion）を出している間 | ほかのセッションから連絡が届いたら、質問を一度閉じる。セッションは連絡を読んで聞き直す |
 | `session_title_prefix.py` | 指示、終了 | セッション名の先頭に作業フォルダを付ける |
 | `migrate_history.sh` | 開始 | 古いフォルダ別の履歴を共通フォルダへ移す |
@@ -127,7 +127,7 @@ flowchart TD
 | `away` | 「外出するから自走しといて」など |
 | `pr-review` | ほかの人の PR のレビュー |
 | `issue`、`commit` | issue、コミットを作る |
-| `pr` | `/pr` と打った時だけ（PR は `rules/github-posts.md` で書く。試用中） |
+| `pr` | `/pr` と打った時と、パトロールの裏のセッションだけ（ふだんの PR は `rules/github-posts.md` で書く。試用中） |
 | `codex-consult` | Codex に相談する |
 | `doc-style` | 人に渡す PDF、スライド、Web を作り、渡す前に確かめる |
 
