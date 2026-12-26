@@ -22,7 +22,7 @@ except ImportError:
     measure = None
 
 PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><style>
-@page {{ size: A4; margin: 15mm }} body {{ margin: 0; font: 16px "BIZ UDPGothic", "DejaVu Sans" }}
+@page {{ size: A4; margin: 15mm }} body {{ margin: 0; font: 16px "DejaVu Sans" }}
 </style><p style="color:#222">Readable text</p>{extra}"""
 
 
@@ -83,7 +83,7 @@ class JudgeTest(unittest.TestCase):
         for url in ('file:///home/a.pdf', 'http://localhost:8765/', 'http://127.0.0.1/a', 'http://192.168.3.100/',
                     'http://nas/x'):
             self.assertTrue(measure.is_local(url), url)
-        self.assertFalse(measure.is_local('https://design.digital.go.jp/dads/'))
+        self.assertFalse(measure.is_local('https://example.com/'))
 
     def test_a_background_close_to_the_text_is_a_question(self) -> None:
         page = self.page(back='#000000', color=(255, 255, 255))
@@ -140,12 +140,39 @@ class CommandTest(unittest.TestCase):
 
     def test_web(self) -> None:
         self.assertEqual(self.run_on('web', '')[0], 0)
+        fine = '<button style="height:24px;width:24px;padding:0">Go</button><p style="font-size:13px">note</p>'
+        code, out = self.run_on('web', fine + '<div style="width:320px">wide</div>')
+        self.assertEqual(code, 0, out)
+        self.assertIn('補足の字か: 13px', out)
         code, out = self.run_on(
-            'web', '<button style="height:30px;width:80px">Go</button><p style="font-size:11px">tiny</p>'
-            '<div style="width:900px">wide</div><img src="none.png">')
+            'web', '<button style="height:20px;width:80px">Go</button><p style="font-size:12.9px">tiny</p>'
+            '<div style="width:322px">wide</div><img src="none.png">')
         self.assertEqual(code, 1)
-        for part in ('80×30px「Go」', '11px が 1 か所', '横にはみ出す: 中身の幅 900px', 'none.png'):
+        for part in ('80×20px「Go」', '12.9px が 1 か所', '横にはみ出す: 中身の幅 322px', 'none.png'):
             self.assertIn(part, out)
+
+    def test_places_to_press(self) -> None:
+        code, out = self.run_on(
+            'web', """<p>A sentence with <a href="https://example.com/">a link</a> in it.</p>
+            <p style="line-height:24px"><a href="https://example.com/">Line</a></p>
+            <p style="line-height:14px;font-size:13px"><a href="https://example.com/">Menu</a></p>
+            <button style="width:23px;height:40px;padding:0">b</button><button disabled>Off</button>
+            <input id="i" type="checkbox" style="width:30px;height:10px" aria-label="Both">
+            <label for="i" style="display:block;width:10px;height:30px;overflow:hidden">x</label>""")
+        self.assertEqual(code, 1)
+        for part in ('px「Menu」', '23×40px「b」', '30×10px「Both」', '「Off」（押せない部品）'):
+            self.assertIn(part, out)
+        for part in ('「a link」', '「Line」', 'px「Off」'):
+            self.assertNotIn(part, out)
+
+    def test_dark_look(self) -> None:
+        self.assertNotIn('暗い表示', self.run_on('web', '')[1])
+        code, out = self.run_on(
+            'web', '<style>@media(prefers-color-scheme:dark){body{background:#000}}</style><p>also here</p>')
+        self.assertEqual(code, 1)
+        light, dark = out.split('、暗い表示')
+        self.assertNotIn('文字が薄い', light)
+        self.assertIn('文字が薄い', dark)
 
     def test_a_control_without_a_size_does_not_crash(self) -> None:
         self.assertEqual(self.run_on('web', '<button style="width:0;padding:0;border:0"></button>')[0], 0)
@@ -198,7 +225,8 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertRegex(out, r'9\.\dpt が 1 か所「tiny」')
         self.assertIn('「faint」', out)
-        self.assertTrue((self.dir / 'v/view-01-01.png').exists())
+        for name in ('view-01-01.png', 'page-01.png'):
+            self.assertTrue((self.dir / 'v' / name).exists())
 
     def test_nothing_to_measure_is_not_a_pass(self) -> None:
         self.assertEqual(self.run_on('web', '<style>p{display:none}</style>')[0], 2)

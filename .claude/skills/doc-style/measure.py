@@ -4,9 +4,9 @@
   measure.py pdf    <file.pdf>              A4 and other printed matter
   measure.py slides <file.pdf>              slides exported to PDF
   measure.py slides <url|file.html> -n 15   HTML slides that open slide k at #k
-  measure.py web    <url|file.html>         a page, at 1280 and 390 px
+  measure.py web    <url|file.html>         a page, at 1280 and 320 px, and in the dark
 
-  --views DIR   also writes each page as seen in grey and with P and D type colour vision
+  --views DIR   also writes each page, and how it is seen in grey and with P and D type colour vision
   --no-links    does not open the external links
 
 Exit code: 0 nothing is against the rules, 1 something is, 2 it could not be measured.
@@ -36,13 +36,13 @@ from numpy.typing import ArrayLike
 from PIL import Image
 
 HERE = Path(__file__).resolve().parent
-# kind: (unit, not below this, below this only for notes and lists)
-SIZES = {'pdf': ('pt', 12, 12), 'slides': ('pt', 12, 24), 'web': ('px', 14, 16)}
+# kind: (unit, not below this, below this only for notes)
+SIZES = {'pdf': ('pt', 12, 12), 'slides': ('pt', 12, 24), 'web': ('px', 13, 16)}
 SLIDE_HEIGHT_PT = 540  # 7.5 in, the height of both a 16:9 and a 4:3 slide in PowerPoint
-TARGET_PX = 44
+TARGET_PX = 24
 CONTRAST = 4.5
 ZOOM = 3  # pdftohtml rounds to whole numbers and goes no further than 3
-PLAY = {'pdf': .34, 'slides': .34, 'web': .1}  # from that rounding
+PLAY = {'pdf': .34, 'slides': .34, 'web': .01}  # from that rounding
 DPI = 144
 # Machado et al. 2009, severity 1.0, on linear RGB
 VISION = {
@@ -65,6 +65,7 @@ class Text:
     ruby: bool = False
     unsure: bool = False  # the size may be read too small
     gradient: bool = False
+    off: bool = False  # in a control that cannot be pressed
 
 
 @dataclass
@@ -187,7 +188,17 @@ def html_pages(target: str, kind: str, slides: int, tmp: Path) -> tuple[list[Pag
         # One more than asked for, to see whether there are more
         jobs = [{'width': 1600, 'height': 900, 'hash': f'#{n}', 'fixed': True} for n in range(1, slides + 2)]
     else:
-        jobs = [{'width': 1280, 'height': 900}, {'width': 390, 'height': 844}]
+        jobs = [{
+            'width': 1280,
+            'height': 900
+        }, {
+            'width': 320,
+            'height': 844
+        }, {
+            'width': 1280,
+            'height': 900,
+            'dark': True
+        }]
     run = subprocess.run(['node', HERE / 'page.mjs', url, tmp, json.dumps(jobs)],
                          capture_output=True,
                          text=True,
@@ -206,10 +217,11 @@ def html_pages(target: str, kind: str, slides: int, tmp: Path) -> tuple[list[Pag
                  tuple(t['color']),
                  t['alpha'],
                  t['ruby'],
-                 gradient=t['gradient']) for t in p['texts']
+                 gradient=t['gradient'],
+                 off=t['off']) for t in p['texts']
         ]
-        page = Page(f'{n + 1} 枚目' if kind == 'slides' else f'幅 {job["width"]}px',
-                    Image.open(tmp / f'{n}.png').convert('RGB'), texts)
+        name = f'{n + 1} 枚目' if kind == 'slides' else f'幅 {job["width"]}px'
+        page = Page(name + '、暗い表示' * bool(job.get('dark')), Image.open(tmp / f'{n}.png').convert('RGB'), texts)
         if kind == 'slides':
             if p['scrollHeight'] > 1.5 * job['height']:
                 page.problems.append('1 画面に収まっていない。スクロールするスライドは、PDF にして測る')
@@ -226,6 +238,8 @@ def html_pages(target: str, kind: str, slides: int, tmp: Path) -> tuple[list[Pag
             if same:
                 page.problems.append(f'{same}と同じ中身。-n が多いか、#番号 で開けないスライド')
         else:
+            if job.get('dark') and (texts, page.image.tobytes()) == (pages[0].texts, pages[0].image.tobytes()):
+                break  # no dark look
             page.controls = p['controls']
             if p['scrollWidth'] > job['width']:
                 page.problems.append(f'横にはみ出す: 中身の幅 {p["scrollWidth"]}px' +
@@ -252,7 +266,13 @@ def judge(page: Page, kind: str) -> tuple[list[str], list[str]]:
             ratio = contrast(ink, back)
             mark = not re.search(r'\w', t.text)  # such as ■, which covers most of its own box
             plain = plain or mark
-            why = 'グラデーションの文字' if t.gradient else '記号だけ' if mark else '' if plain else '背景が一色でない'
+            reasons = {
+                '押せない部品': t.off,
+                'グラデーションの文字': t.gradient,
+                '記号だけ': mark,
+                '背景が一色でない': not plain,
+            }
+            why = next((reason for reason, yes in reasons.items() if yes), '')
             # pdftohtml does not tell the opacity of a group. Small text never reaches its full colour in the image.
             if kind != 'web' and t.size >= 12 - PLAY[kind] and ratio >= CONTRAST > peak:
                 ratio, why = peak, '指定の色より薄く描かれている'
@@ -266,14 +286,14 @@ def judge(page: Page, kind: str) -> tuple[list[str], list[str]]:
     for (size, unsure), texts in sorted(sizes.items()):
         what = f'{size}{unit} が {len(texts)} か所「{"」「".join(list(dict.fromkeys(texts))[:3])}」'
         if size >= least - PLAY[kind]:
-            look.append(f'補足や一覧の字か: {what}')
+            look.append(f'補足の字か: {what}')
         elif unsure:
             look.append(f'文字が小さいかもしれない（この書体は小さめに読まれる）: {what}')
         else:
             bad.append(f'文字が小さい: {what}')
     for c in page.controls:
-        if min(c['w'], c['h']) < TARGET_PX - .5:
-            bad.append(f'押す所が小さい: {c["w"]:.0f}×{c["h"]:.0f}px「{c["text"][:24]}」')
+        if min(c['w'], c['h']) < TARGET_PX - .05:
+            bad.append(f'押す所が小さい: {round(c["w"], 1):g}×{round(c["h"], 1):g}px「{c["text"][:24]}」')
     return bad, look
 
 
@@ -380,10 +400,11 @@ def main() -> int:
         print('書体: ' + '、'.join(sorted({r.split()[0].split('+')[-1] for r in rows})))
     if a.views:
         a.views.mkdir(parents=True, exist_ok=True)
-        for old in a.views.glob('view-[0-9][0-9]-[0-9][0-9].png'):
+        for old in (*a.views.glob('view-[0-9][0-9]-[0-9][0-9].png'), *a.views.glob('page-[0-9][0-9].png')):
             old.unlink()
         for n, page in enumerate(pages, 1):
             full = page.image
+            full.save(a.views / f'page-{n:02d}.png')
             full.thumbnail((1000, full.height))
             for part, top in enumerate(range(0, full.height, 1500), 1):
                 im = full.crop((0, top, full.width, min(top + 1500, full.height)))
@@ -391,7 +412,8 @@ def main() -> int:
                 for i, v in enumerate((im, seen_as(im, 'grey'), seen_as(im, 'P'), seen_as(im, 'D'))):
                     sheet.paste(v, (i % 2 * (im.width + 10), i // 2 * (im.height + 10)))
                 sheet.save(a.views / f'view-{n:02d}-{part:02d}.png')
-        print(f'見え方の画像: {a.views}（左上から順に、元、白黒、P 型、D 型。番号はページと、縦に分けた何枚目か）')
+        print(f'画像: {a.views}')
+        print('  page はページそのもの。view は左上から順に、元、白黒、P 型、D 型（番号はページと、縦の何枚目か）')
     return 1 if failed else 0
 
 

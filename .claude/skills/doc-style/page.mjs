@@ -42,12 +42,25 @@ function collect() {
     }
     if (hidden) continue;
     const c = rgba(svg ? s.fill : s.webkitTextFillColor);
-    texts.push({ text: text.slice(0, 40), boxes, size: parseFloat(s.fontSize) * (Math.abs(scale - 1) < .03 ? 1 : scale), bold: +s.fontWeight >= 700, color: c.slice(0, 3), alpha: alpha * c[3] / 255, gradient, ruby: !!e.closest("rt") });
+    texts.push({ text: text.slice(0, 40), boxes, size: parseFloat(s.fontSize) * (Math.abs(scale - 1) < .03 ? 1 : scale), bold: +s.fontWeight >= 700, color: c.slice(0, 3), alpha: alpha * c[3] / 255, gradient, off: !!e.closest(":disabled,[aria-disabled=true]"), ruby: !!e.closest("rt") });
   }
-  const controls = [...document.querySelectorAll('button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=tab],[role=switch]')].filter(shown).map((e) => {
-    const rs = [e, ...(e.labels ?? [])].map((q) => q.getBoundingClientRect()).filter((r) => r.width);
-    const w = Math.max(...rs.map((r) => r.width)), h = Math.max(...rs.map((r) => r.height));
-    return rs.length && { text: (e.getAttribute("aria-label") || e.innerText || e.labels?.[0]?.innerText || e.type || e.tagName).trim().slice(0, 40), w, h };
+  const inline = (e) => getComputedStyle(e).display === "inline";
+  const inSentence = (e) => {
+    if (!e.matches("a,[role=link]") || !inline(e)) return false;
+    let block = e.parentElement; while (inline(block)) block = block.parentElement;
+    const rest = block.cloneNode(true); rest.querySelectorAll("a,[role=link],script,style").forEach((q) => q.remove());
+    return /[\p{L}\p{N}]/u.test(rest.textContent);
+  };
+  const pressed = (e) => {
+    const { width: w, height: h } = e.getBoundingClientRect();
+    // The line of a link keeps its neighbours away, even where the link itself is lower
+    return { w, h: e.matches("a") && inline(e) ? Math.max(h, parseFloat(getComputedStyle(e).lineHeight) || 0) : h };
+  };
+  const controls = [...document.querySelectorAll('button,input:not([type=hidden]),select,textarea,summary,a[href],[role=button],[role=link],[role=tab],[role=switch]')].filter((e) => shown(e) && !e.matches(":disabled") && !inSentence(e)).map((e) => {
+    // The largest of the places that can be pressed: the control or one of its labels
+    const [r] = [e, ...(e.labels ?? [])].map(pressed).filter((q) => q.w).sort((a, b) => Math.min(b.w, b.h) - Math.min(a.w, a.h));
+    const { w, h } = r ?? {};
+    return r && { text: (e.getAttribute("aria-label") || e.innerText || e.labels?.[0]?.innerText || e.type || e.tagName).trim().slice(0, 40), w, h };
   }).filter(Boolean);
   // As written too, because the browser turns a relative link into one to this computer
   const links = [...document.querySelectorAll("a")].map((a) => a.getAttribute("href") ?? a.getAttribute("xlink:href")).filter(Boolean)
@@ -89,11 +102,12 @@ try {
   };
   await send("Page.enable"); await send("Runtime.enable"); await send("Log.enable");
   // The finished state, not a frame in the middle of an animation
-  await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  const media = (dark) => send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }, { name: "prefers-color-scheme", value: dark ? "dark" : "light" }] });
   const pages = [];
   for (const [n, job] of jobs.entries()) {
     const metrics = { width: job.width, height: job.height, deviceScaleFactor: 1, mobile: job.width < 600 };
     await send("Emulation.setDeviceMetricsOverride", metrics);
+    await media(job.dark);
     // A new document each time, because a change of the hash alone does not load the page
     await send("Page.navigate", { url: "about:blank" });
     const nav = await send("Page.navigate", { url: url + (job.hash ?? "") });
