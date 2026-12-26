@@ -12,32 +12,54 @@ const jobs = JSON.parse(jobsJson);
 function collect() {
   document.querySelectorAll("details").forEach((d) => { d.open = true; });
   const cv = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true });
+  const seen = { iframe: 0, canvas: 0, "Shadow DOM": 0, "入力欄の中の文字": 0, "CSS で足した文字": 0 };
+  for (const e of document.querySelectorAll("*")) {
+    if (!e.checkVisibility()) continue;
+    if (e.matches("iframe,canvas")) seen[e.localName]++;
+    if (e.shadowRoot) seen["Shadow DOM"]++;
+    if (e.matches("input:not([type=hidden],[type=checkbox],[type=radio],[type=range],[type=color]),textarea") && (e.value || e.placeholder)) seen["入力欄の中の文字"]++;
+    if (["::before", "::after"].some((p) => /["'].*[\p{L}\p{N}].*["']/u.test(getComputedStyle(e, p).content))) seen["CSS で足した文字"]++;
+  }
   const rgba = (c) => { cv.clearRect(0, 0, 1, 1); cv.fillStyle = c; cv.fillRect(0, 0, 1, 1); return [...cv.getImageData(0, 0, 1, 1).data]; };
   const shown = (e) => e.checkVisibility({ opacityProperty: true, visibilityProperty: true });
-  const box = (r) => ({ x: r.left + scrollX, y: r.top + scrollY, w: r.width, h: r.height });
+  const box = (r) => [r.left + scrollX, r.top + scrollY, r.width, r.height];
   const texts = [], walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (walk.nextNode()) {
     const n = walk.currentNode, e = n.parentElement, text = n.textContent.trim();
     if (!text || e.closest("script,style,noscript,template,title,desc") || !shown(e)) continue;
     const range = document.createRange(); range.selectNodeContents(n);
-    const r = [...range.getClientRects()].find((q) => q.width > 1 && q.height > 1);
-    if (!r) continue;
+    const boxes = [...range.getClientRects()].filter((q) => q.width > 1 && q.height > 1).map(box);
+    if (!boxes.length) continue;
     const s = getComputedStyle(e), svg = e.closest("svg") && e.getScreenCTM?.();
-    const scale = svg ? Math.hypot(svg.b, svg.d) : e.offsetHeight ? e.getBoundingClientRect().height / e.offsetHeight : 1;
-    let alpha = 1; for (let p = e; p; p = p.parentElement) alpha *= +getComputedStyle(p).opacity;
-    const c = rgba(svg ? s.fill : s.color);
-    texts.push({ text: text.slice(0, 40), ...box(r), size: parseFloat(s.fontSize) * (Math.abs(scale - 1) < .03 ? 1 : scale), bold: +s.fontWeight >= 700, color: c.slice(0, 3), alpha: alpha * c[3] / 255, ruby: !!e.closest("rt") });
+    let alpha = svg ? +s.fillOpacity : 1, scale = svg ? Math.hypot(svg.c, svg.d) : e.currentCSSZoom ?? 1, gradient = false, hidden = false;
+    for (let p = e; p; p = p.parentElement) {
+      const q = getComputedStyle(p), m = new DOMMatrix(q.transform);
+      alpha *= +q.opacity;
+      if (!svg) scale *= Math.hypot(m.m21, m.m22, m.m23) * (q.scale === "none" ? 1 : +q.scale.split(" ").at(-1));
+      gradient ||= q.backgroundClip === "text";
+      // The usual way to leave a text to screen readers only
+      hidden ||= q.overflow !== "visible" && p.offsetWidth <= 1 && p.offsetHeight <= 1;
+    }
+    if (hidden) continue;
+    const c = rgba(svg ? s.fill : s.webkitTextFillColor);
+    texts.push({ text: text.slice(0, 40), boxes, size: parseFloat(s.fontSize) * (Math.abs(scale - 1) < .03 ? 1 : scale), bold: +s.fontWeight >= 700, color: c.slice(0, 3), alpha: alpha * c[3] / 255, gradient, ruby: !!e.closest("rt") });
   }
   const controls = [...document.querySelectorAll('button,input:not([type=hidden]),select,textarea,summary,[role=button],[role=tab],[role=switch]')].filter(shown).map((e) => {
     const rs = [e, ...(e.labels ?? [])].map((q) => q.getBoundingClientRect()).filter((r) => r.width);
     const w = Math.max(...rs.map((r) => r.width)), h = Math.max(...rs.map((r) => r.height));
-    return { text: (e.getAttribute("aria-label") || e.innerText || e.labels?.[0]?.innerText || e.type || e.tagName).trim().slice(0, 40), w, h };
-  });
-  return { viewport: !!document.querySelector("meta[name=viewport]"), texts, controls, links: [...new Set([...document.querySelectorAll("a[href]")].map((a) => a.href))], scrollWidth: document.documentElement.scrollWidth, scrollHeight: document.documentElement.scrollHeight };
+    return rs.length && { text: (e.getAttribute("aria-label") || e.innerText || e.labels?.[0]?.innerText || e.type || e.tagName).trim().slice(0, 40), w, h };
+  }).filter(Boolean);
+  // As written too, because the browser turns a relative link into one to this computer
+  const links = [...document.querySelectorAll("a")].map((a) => a.getAttribute("href") ?? a.getAttribute("xlink:href")).filter(Boolean)
+    .map((href) => [href, URL.canParse(href, document.baseURI) ? new URL(href, document.baseURI).href : null]);
+  return { viewport: !!document.querySelector("meta[name=viewport]"), texts, controls, links, seen: Object.entries(seen).filter(([, n]) => n), scrollWidth: document.documentElement.scrollWidth, scrollHeight: document.documentElement.scrollHeight };
 }
 
+process.stdout.on("error", () => {});
 const profile = mkdtempSync(path.join(tmpdir(), "doc-style-"));
-const chrome = spawn("google-chrome", ["--headless=new", "--use-angle=gl-egl", "--hide-scrollbars", "--no-first-run", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"], { stdio: "ignore" });
+// In a Wayland session, headless Chrome finds no EGL config and WebGL is off
+const { WAYLAND_DISPLAY, EGL_PLATFORM, ...env } = process.env;
+const chrome = spawn("google-chrome", ["--headless=new", "--use-angle=gl-egl", "--hide-scrollbars", "--no-first-run", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"], { stdio: "ignore", env });
 const exited = new Promise((ok) => chrome.once("exit", ok));
 try {
   const portFile = path.join(profile, "DevToolsActivePort");
@@ -50,10 +72,16 @@ try {
   ws.onmessage = ({ data }) => {
     const m = JSON.parse(data);
     if (m.id) { const [ok, ng] = waiting.get(m.id); waiting.delete(m.id); m.error ? ng(new Error(m.error.message)) : ok(m.result); }
+    else if (m.method === "Page.javascriptDialogOpening") send("Page.handleJavaScriptDialog", { accept: true }).catch(() => {});
     else if (m.method === "Runtime.exceptionThrown") errors.push(m.params.exceptionDetails.exception?.description ?? m.params.exceptionDetails.text);
     else if (m.method === "Log.entryAdded" && m.params.entry.level === "error" && !/favicon\.ico/.test(m.params.entry.url ?? "")) errors.push(`${m.params.entry.text} ${m.params.entry.url ?? ""}`);
   };
-  const send = (method, params = {}) => new Promise((ok, ng) => { waiting.set(++id, [ok, ng]); ws.send(JSON.stringify({ id, method, params })); });
+  ws.onclose = () => { for (const [, ng] of waiting.values()) ng(new Error("Chrome closed the connection")); };
+  const send = (method, params = {}) => new Promise((ok, ng) => {
+    const n = ++id, timer = setTimeout(() => ng(new Error(`no answer in 30 s: ${method}`)), 30000);
+    waiting.set(n, [(v) => { clearTimeout(timer); ok(v); }, (e) => { clearTimeout(timer); ng(e); }]);
+    ws.send(JSON.stringify({ id: n, method, params }));
+  });
   const run = async (expression) => {
     const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
     if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
@@ -71,6 +99,8 @@ try {
     const nav = await send("Page.navigate", { url: url + (job.hash ?? "") });
     if (nav.errorText) throw new Error(`${url}: ${nav.errorText}`);
     await run(`new Promise((ok) => { const t = setInterval(() => { if (location.href !== "about:blank" && document.readyState === "complete") { clearInterval(t); document.fonts.ready.then(() => setTimeout(ok, 700)); } }, 50); })`);
+    // Some texts appear only when they are scrolled to
+    if (!job.fixed) await run(`(async () => { const h = Math.max(innerHeight / 2, document.documentElement.scrollHeight / 60); for (let y = 0; y < document.documentElement.scrollHeight; y += h) { scrollTo({ top: y, behavior: "instant" }); await new Promise((ok) => setTimeout(ok, 40)); } scrollTo({ top: 0, behavior: "instant" }); })()`);
     await run(`(async () => { for (let i = 0; i < 6; i++) { for (const a of document.getAnimations()) { try { a.finish(); } catch { /* an endless one */ } } await new Promise((ok) => setTimeout(ok, 150)); } })()`);
     const page = await run(`(${collect})()`);
     const height = job.fixed ? job.height : Math.min(Math.max(page.scrollHeight, job.height), 16000);
@@ -81,6 +111,6 @@ try {
   process.stdout.write(JSON.stringify({ pages, errors: [...new Set(errors)] }));
   ws.close();
 } finally {
-  chrome.kill(); await exited;
+  chrome.kill(); const force = setTimeout(() => chrome.kill("SIGKILL"), 5000); await exited; clearTimeout(force);
   rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 }

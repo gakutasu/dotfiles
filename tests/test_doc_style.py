@@ -1,10 +1,14 @@
 import importlib.util
+import io
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+import urllib.error
 
 SCRIPT = Path(__file__).resolve().parents[1] / '.claude/skills/doc-style/measure.py'
 
@@ -26,8 +30,12 @@ PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="wi
 class JudgeTest(unittest.TestCase):
 
     def page(self, back: str = '#ffffff', **kw: object) -> 'measure.Page':
-        text = {'text': 'abc', 'box': (10, 10, 60, 20), 'size': 12, 'bold': False, 'color': (0, 0, 0), **kw}
-        return measure.Page('p', Image.new('RGB', (100, 50), back), [measure.Text(**text)])
+        text = {'text': 'abc', 'boxes': [(10, 10, 60, 20)], 'size': 12, 'bold': False, 'color': (0, 0, 0), **kw}
+        image = Image.new('RGB', (100, 50), back)
+        ink = tuple(round(255 + text.get('alpha', 1) * (c - 255)) for c in text['color'])
+        for x, y, _, _ in text['boxes']:
+            image.paste(ink, (x + 5, y + 2, x + 20, y + 8))
+        return measure.Page('p', image, [measure.Text(**text)])
 
     def test_contrast_of_black_and_white(self) -> None:
         self.assertAlmostEqual(measure.contrast((0, 0, 0), (255, 255, 255)), 21)
@@ -47,24 +55,59 @@ class JudgeTest(unittest.TestCase):
         bad, look = measure.judge(self.page(size=16), 'slides')
         self.assertEqual((len(bad), len(look)), (0, 1))
 
-    def test_faint_text_fails_and_large_text_may_be_fainter(self) -> None:
-        grey = (130, 130, 130)
-        self.assertIn('文字が薄い', measure.judge(self.page(color=grey), 'pdf')[0][0])
-        self.assertEqual(measure.judge(self.page(color=grey, size=20), 'pdf'), ([], []))
+    def test_faint_text_fails_in_every_size(self) -> None:
+        for kw in ({}, {'size': 20}, {'size': 6, 'ruby': True}):
+            self.assertIn('文字が薄い', measure.judge(self.page(color=(130, 130, 130), **kw), 'pdf')[0][0])
+
+    def test_every_line_is_looked_at(self) -> None:
+        page = self.page(boxes=[(10, 5, 60, 10), (10, 30, 60, 10)])
+        page.image.paste('#333333', (0, 25, 100, 50))
+        self.assertIn('文字が薄い', measure.judge(page, 'pdf')[0][0])
+
+    def test_only_hiragana_above_kanji_is_ruby(self) -> None:
+        small = measure.Text('はいすいこう', [(10, 10, 30, 6)], 6, False, (0, 0, 0))
+        kanji = measure.Text('排水溝', [(10, 16, 30, 14)], 12, False, (0, 0, 0))
+        self.assertTrue(measure.is_ruby(small, [small, kanji]))
+        self.assertFalse(measure.is_ruby(small, [small]))
 
     def test_invisible_text_fails(self) -> None:
-        self.assertIn('文字が薄い: 1.0:1', measure.judge(self.page(color=(255, 255, 255)), 'pdf')[0][0])
+        self.assertIn('文字が薄い: 1.00:1', measure.judge(self.page(color=(255, 255, 255)), 'pdf')[0][0])
 
     def test_transparent_text_is_blended_with_its_background(self) -> None:
         self.assertTrue(measure.judge(self.page(alpha=.3), 'pdf')[0])
 
     def test_text_outside_the_image_does_not_crash(self) -> None:
-        self.assertEqual(measure.judge(self.page(box=(500, 500, 10, 10)), 'pdf'), ([], []))
+        self.assertEqual(measure.judge(self.page(boxes=[(500, 500, 10, 10)]), 'pdf'), ([], []))
 
     def test_local_links(self) -> None:
-        for url in ('http://localhost:8765/', 'http://127.0.0.1/a', 'http://192.168.3.100/', 'http://nas/x'):
+        for url in ('file:///home/a.pdf', 'http://localhost:8765/', 'http://127.0.0.1/a', 'http://192.168.3.100/',
+                    'http://nas/x'):
             self.assertTrue(measure.is_local(url), url)
         self.assertFalse(measure.is_local('https://design.digital.go.jp/dads/'))
+
+    def test_a_background_close_to_the_text_is_a_question(self) -> None:
+        page = self.page(back='#000000', color=(255, 255, 255))
+        page.image.paste('#ffffff', (0, 0, 45, 50))
+        bad, look = measure.judge(page, 'pdf')
+        self.assertEqual(bad, [])
+        self.assertIn('背景が一色でない', look[0])
+
+    def test_links(self) -> None:
+        url = 'https://example.com/資料'
+
+        def answer(code: int) -> urllib.error.HTTPError:
+            return urllib.error.HTTPError(url, code, '', None, io.BytesIO())
+
+        with mock.patch('urllib.request.urlopen') as urlopen:
+            self.assertIsNone(measure.check_link((url, url)))
+            self.assertTrue(urlopen.call_args[0][0].full_url.isascii())
+            self.assertIsNone(measure.check_link(('help.html', 'http://localhost:1/help.html')))
+            for bad in (('http://localhost:1/', 'http://localhost:1/'), ('http://[x', None), ('http://[x',
+                                                                                              'http://[x')):
+                self.assertTrue(measure.check_link(bad)[0], bad)
+            for error, certain in ((answer(404), True), (answer(403), False), (urllib.error.URLError('no'), False)):
+                urlopen.side_effect = error
+                self.assertIs(measure.check_link((url, url))[0], certain)
 
 
 @unittest.skipIf(measure is None or not all(map(shutil.which, ('google-chrome', 'node', 'pdftohtml'))),
@@ -74,7 +117,7 @@ class CommandTest(unittest.TestCase):
     def setUp(self) -> None:
         self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
-    def run_on(self, kind: str, extra: str, *options: str) -> tuple[int, str]:
+    def run_on(self, kind: str, extra: str, *options: str, at: str = '') -> tuple[int, str]:
         html = self.dir / 'page.html'
         html.write_text(PAGE.format(extra=extra), encoding='utf-8')
         target = html
@@ -88,7 +131,7 @@ class CommandTest(unittest.TestCase):
                            check=True,
                            capture_output=True,
                            timeout=60)
-        r = subprocess.run([sys.executable, SCRIPT, kind, target, '--no-links', *options],
+        r = subprocess.run([sys.executable, SCRIPT, kind, f'{target}{at}', '--no-links', *options],
                            capture_output=True,
                            text=True,
                            timeout=90,
@@ -104,6 +147,50 @@ class CommandTest(unittest.TestCase):
         for part in ('80×30px「Go」', '11px が 1 か所', '横にはみ出す: 中身の幅 900px', 'none.png'):
             self.assertIn(part, out)
 
+    def test_a_control_without_a_size_does_not_crash(self) -> None:
+        self.assertEqual(self.run_on('web', '<button style="width:0;padding:0;border:0"></button>')[0], 0)
+
+    def test_slides(self) -> None:
+        slides = """<style>p{display:none}section{position:absolute;left:40px;font-size:40px}</style><script>
+          const k = Math.min(3, parseInt(location.hash.slice(1)) || 1);
+          document.write(["<section style='top:40px'>one</section>",
+            "<section style='top:40px;font-size:15px'>two</section>",
+            "<section style='top:840px;line-height:50px'>above<br><span>first line<br>under</span></section>"][k - 1]);
+        </script>"""
+        code, out = self.run_on('slides', slides, '-n', '4', at='#1')
+        short = self.run_on('slides', slides, '-n', '2')[1]
+        self.assertEqual(code, 1)
+        first, second, third, fourth = re.split(r'\n(?=\d 枚目)', out)
+        self.assertIn('問題なし', first)
+        self.assertIn('文字が小さい: 9.0pt', second)
+        self.assertIn('画面からはみ出す', third)
+        self.assertIn('3 枚目と同じ中身', fourth)
+        self.assertNotIn('測っていないスライド', out)
+        self.assertIn('2 枚より後にも', short)
+
+    def test_what_the_page_hides(self) -> None:
+        code, out = self.run_on(
+            'web', """<div style="height:3000px"></div><p id="late" style="opacity:0;font-size:10px">late</p>
+            <p style="transform:rotate(90deg);width:200px;font-size:9px">turned</p>
+            <div style="background:#000">
+              <span style="position:absolute;width:1px;height:1px;overflow:hidden">reader</span></div>
+            <p style="background:linear-gradient(#000,#333);background-clip:text;color:transparent">gradient</p>
+            <iframe srcdoc="x"></iframe><script>new IntersectionObserver(([e]) => {
+              if (e.isIntersecting) late.style.opacity = 1; }).observe(late); alert(1);</script>""")
+        self.assertEqual(code, 1)
+        self.assertIn('10px が 1 か所「late」', out)
+        self.assertIn('9px が 1 か所「turned」', out)
+        self.assertIn('「gradient」（グラデーションの文字）', out)
+        self.assertIn('測っていない: iframe 1 件', out)
+        self.assertNotIn('「reader」', out)
+
+    def test_faded_text_in_a_pdf(self) -> None:
+        code, out = self.run_on('pdf',
+                                '<p style="color:#0004">colour</p><p style="opacity:.25;font-size:30px">group</p>')
+        self.assertEqual(code, 1)
+        self.assertIn('「colour」', out)
+        self.assertIn('「group」（指定の色より薄く描かれている）', out)
+
     def test_pdf(self) -> None:
         self.assertEqual(self.run_on('pdf', '')[0], 0)
         code, out = self.run_on('pdf', '<p style="font-size:9pt">tiny</p><p style="color:#bbb">faint</p>', '--views',
@@ -111,7 +198,7 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertRegex(out, r'9\.\dpt が 1 か所「tiny」')
         self.assertIn('「faint」', out)
-        self.assertTrue((self.dir / 'v/01.png').exists())
+        self.assertTrue((self.dir / 'v/view-01-01.png').exists())
 
     def test_nothing_to_measure_is_not_a_pass(self) -> None:
         self.assertEqual(self.run_on('web', '<style>p{display:none}</style>')[0], 2)

@@ -16,13 +16,16 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field
+import http.client
 import ipaddress
 import json
 from pathlib import Path
 import re
+import string
 import subprocess
 import sys
 import tempfile
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -35,8 +38,9 @@ from PIL import Image
 HERE = Path(__file__).resolve().parent
 # kind: (unit, not below this, below this only for notes and lists)
 SIZES = {'pdf': ('pt', 12, 12), 'slides': ('pt', 12, 24), 'web': ('px', 14, 16)}
-SLIDE_WIDTH_PT = 960  # 13.333 in, the width of a 16:9 slide in PowerPoint
+SLIDE_HEIGHT_PT = 540  # 7.5 in, the height of both a 16:9 and a 4:3 slide in PowerPoint
 TARGET_PX = 44
+CONTRAST = 4.5
 ZOOM = 3  # pdftohtml rounds to whole numbers and goes no further than 3
 PLAY = {'pdf': .34, 'slides': .34, 'web': .1}  # from that rounding
 DPI = 144
@@ -46,17 +50,21 @@ VISION = {
     'D': [[.367322, .860646, -.227968], [.280085, .672501, .047413], [-.011820, .042940, .968881]],
 }
 
+Box = tuple[float, float, float, float]  # x, y, width, height
+Link = tuple[str, str | None]  # as written, and the full address if it is a valid one
+
 
 @dataclass
 class Text:
     text: str
-    box: tuple[float, float, float, float]  # x, y, width, height in pixels of the image
+    boxes: list[Box]  # one for each line, in pixels of the image
     size: float  # in the unit of the kind
     bold: bool
     color: tuple[int, int, int]
     alpha: float = 1
     ruby: bool = False
     unsure: bool = False  # the size may be read too small
+    gradient: bool = False
 
 
 @dataclass
@@ -87,9 +95,8 @@ def seen_as(image: Image.Image, kind: str) -> Image.Image:
         (np.where(c <= .0031308, c * 12.92, 1.055 * c**(1 / 2.4) - .055) * 255).round().astype('uint8'))
 
 
-def background(image: Image.Image, box: tuple[float, float, float, float],
-               ink: ArrayLike) -> tuple[tuple[int, int, int], float] | None:
-    """Return the commonest colour around a text and its share of the area."""
+def background(image: Image.Image, box: Box, ink: ArrayLike) -> tuple[tuple[int, int, int], bool, float] | None:
+    """Return the commonest colour around a text, whether it is all the text lies on, and the highest contrast."""
     x, y, w, h = box
     left, top, right, bottom = max(0,
                                    round(x) - 2), max(0, round(y)), min(image.width,
@@ -105,13 +112,31 @@ def background(image: Image.Image, box: tuple[float, float, float, float],
     if contrast(colours[best], ink) < 1.1:
         best = next((i for i in order[1:20] if counts[i] > .1 * counts.sum() and contrast(colours[i], ink) > 1.5),
                     best)
-    return tuple(int(v) for v in colours[best]), 1.0 if best != order[0] else counts[best] / counts.sum()
+    light, back = linear(colours) @ [.2126, .7152, .0722], float(linear(colours[best]) @ [.2126, .7152, .0722])
+    peak = max((light.max() + .05) / (back + .05), (back + .05) / (light.min() + .05))
+    share = 1.0 if best != order[0] else counts[best] / counts.sum()
+    own = float(linear(ink) @ [.2126, .7152, .0722])
+    ratios = (np.maximum(light, own) + .05) / (np.minimum(light, own) + .05)
+    near, between = (
+        counts[mask].sum() / counts.sum() for mask in (ratios < 1.2, (ratios >= 1.2) & (ratios < CONTRAST)))
+    # In readable text the glyphs took at most 37% of the area, and their soft edges 34%
+    plain = share > .4 if contrast(colours[best], ink) < CONTRAST else share > .2 and near < .45 and between < .4
+    return tuple(int(v) for v in colours[best]), bool(plain), float(peak)
 
 
 def type3_fonts(file: str) -> set[str]:
     """Names of the fonts whose sizes pdftohtml guesses from the glyphs."""
     rows = subprocess.run(['pdffonts', file], check=True, capture_output=True, text=True).stdout.splitlines()[2:]
     return {re.split(r'[-,]', r.split()[0])[0] for r in rows if ' Type 3 ' in r}
+
+
+def is_ruby(t: Text, texts: list[Text]) -> bool:
+    """Tell small hiragana right above a larger text with kanji from other small text."""
+    if t.size >= 8.5 or not re.fullmatch(r'[ぁ-ゖー\s]+', t.text):
+        return False
+    x, y, w, _ = t.boxes[0]
+    return any(o.size > 1.4 * t.size and re.search(r'[一-鿿々]', o.text) and bx < x + w and x < bx +
+               bw and 0 <= by + bh - y < 2 * bh for o in texts for bx, by, bw, bh in o.boxes)
 
 
 def pdf_pages(file: str, kind: str, tmp: Path) -> list[Page]:
@@ -128,7 +153,7 @@ def pdf_pages(file: str, kind: str, tmp: Path) -> list[Page]:
         fonts |= {f.get('id'): f for f in node.iter('fontspec')}
         page = Page(f'{node.get("number")} ページ', Image.open(image).convert('RGB'), [])
         width, height = float(node.get('width')), float(node.get('height'))
-        px, pt = page.image.width / width, (SLIDE_WIDTH_PT / width if kind == 'slides' else 1 / ZOOM)
+        px, pt = page.image.width / width, (SLIDE_HEIGHT_PT / height if kind == 'slides' else 1 / ZOOM)
         for t in node.iter('text'):
             s, font = ''.join(t.itertext()).strip(), fonts[t.get('font')]
             if not s:
@@ -139,23 +164,28 @@ def pdf_pages(file: str, kind: str, tmp: Path) -> list[Page]:
             page.texts.append(
                 Text(
                     s,
-                    (x * px, y * px, w * px, h * px),
+                    [(x * px, y * px, w * px, h * px)],
                     size,
                     'bold' in font.get('family').lower() or t.find('b') is not None,
                     tuple(int(colour[i:i + 2], 16) for i in (0, 2, 4)),
-                    ruby=size < 8.5 and re.fullmatch(r'[ぁ-ゖー\s]+', s) is not None,
+                    float(font.get('opacity', 1)),
                     # Only Japanese text comes out right in a guessed font
                     unsure=font.get('family').split('-')[0] in guessed and not re.search(r'[ぁ-ヿ一-鿿]', s)))
             if x < 0 or y < 0 or x + w > width + ZOOM or y + h > height + ZOOM:
                 page.problems.append(f'紙からはみ出す: {s[:30]}')
+        for t in page.texts:
+            t.ruby = is_ruby(t, page.texts)
         pages.append(page)
     return pages
 
 
-def html_pages(target: str, kind: str, slides: int, tmp: Path) -> tuple[list[Page], list[str], list[str]]:
+def html_pages(target: str, kind: str, slides: int, tmp: Path) -> tuple[list[Page], list[Link], list[str]]:
+    if kind == 'slides':
+        target = target.split('#')[0]
     url = target if re.match(r'https?://|file://', target) else Path(target).resolve(strict=True).as_uri()
     if kind == 'slides':
-        jobs = [{'width': 1600, 'height': 900, 'hash': f'#{n}', 'fixed': True} for n in range(1, slides + 1)]
+        # One more than asked for, to see whether there are more
+        jobs = [{'width': 1600, 'height': 900, 'hash': f'#{n}', 'fixed': True} for n in range(1, slides + 2)]
     else:
         jobs = [{'width': 1280, 'height': 900}, {'width': 390, 'height': 844}]
     run = subprocess.run(['node', HERE / 'page.mjs', url, tmp, json.dumps(jobs)],
@@ -167,18 +197,34 @@ def html_pages(target: str, kind: str, slides: int, tmp: Path) -> tuple[list[Pag
     data = json.loads(run.stdout)
     pages, links = [], []
     for n, (job, p) in enumerate(zip(jobs, data['pages'], strict=True)):
-        scale = SLIDE_WIDTH_PT / job['width'] if kind == 'slides' else 1
+        scale = SLIDE_HEIGHT_PT / job['height'] if kind == 'slides' else 1
         texts = [
-            Text(t['text'], (t['x'], t['y'], t['w'], t['h']), t['size'] * scale, t['bold'], tuple(t['color']),
-                 t['alpha'], t['ruby']) for t in p['texts']
+            Text(t['text'],
+                 t['boxes'],
+                 t['size'] * scale,
+                 t['bold'],
+                 tuple(t['color']),
+                 t['alpha'],
+                 t['ruby'],
+                 gradient=t['gradient']) for t in p['texts']
         ]
         page = Page(f'{n + 1} 枚目' if kind == 'slides' else f'幅 {job["width"]}px',
                     Image.open(tmp / f'{n}.png').convert('RGB'), texts)
         if kind == 'slides':
+            if p['scrollHeight'] > 1.5 * job['height']:
+                page.problems.append('1 画面に収まっていない。スクロールするスライドは、PDF にして測る')
+                texts = []
             page.problems += [
                 f'画面からはみ出す: {t.text[:30]}' for t in texts
-                if t.box[0] < -1 or t.box[1] < -1 or t.box[0] + t.box[2] > 1601 or t.box[1] + t.box[3] > 901
+                if any(x < -1 or y < -1 or x + w > 1601 or y + h > 901 for x, y, w, h in t.boxes)
             ]
+            same = next((q.name for q in pages if q.texts and q.texts == page.texts), None)
+            if n == slides:
+                if page.texts and not same:
+                    pages[-1].problems.append(f'{slides} 枚より後にも、測っていないスライドがある')
+                break
+            if same:
+                page.problems.append(f'{same}と同じ中身。-n が多いか、#番号 で開けないスライド')
         else:
             page.controls = p['controls']
             if p['scrollWidth'] > job['width']:
@@ -186,8 +232,9 @@ def html_pages(target: str, kind: str, slides: int, tmp: Path) -> tuple[list[Pag
                                      ('' if p['viewport'] else '（viewport の指定が無い）'))
             if p['cut']:
                 page.notes.append('長いので、濃さは上から 16000px までだけを見た')
+        page.notes += [f'測っていない: {what} {count} 件' for what, count in p['seen']]
         pages.append(page)
-        links += p['links']
+        links += map(tuple, p['links'])
     return pages, links, [e.splitlines()[0][:200] for e in data['errors']]
 
 
@@ -197,20 +244,24 @@ def judge(page: Page, kind: str) -> tuple[list[str], list[str]]:
     bad, look = list(page.problems), list(page.notes)
     sizes: dict[tuple[float, bool], list[str]] = {}
     for t in page.texts:
-        if t.ruby:
-            continue
-        if t.size < normal - PLAY[kind]:
+        if not t.ruby and t.size < normal - PLAY[kind]:
             sizes.setdefault((round(t.size, 1), t.unsure), []).append(t.text[:16])
-        found = background(page.image, t.box, t.color)
-        if not found:
-            continue
-        back, share = found
-        ink = tuple(t.alpha * c + (1 - t.alpha) * b for c, b in zip(t.color, back))
-        ratio = contrast(ink, back)
-        large = t.size >= (18 if unit == 'pt' else 24) or (t.bold and t.size >= (14 if unit == 'pt' else 18.66))
-        if ratio < (3 if large else 4.5):
-            why = '背景が一色でない' if share <= .4 else '記号だけ' if not re.search(r'\w', t.text) else ''
-            line = f'文字が薄い: {ratio:.1f}:1「{t.text[:24]}」'
+        faint = []
+        for back, plain, peak in filter(None, (background(page.image, b, t.color) for b in t.boxes)):
+            ink = tuple(t.alpha * c + (1 - t.alpha) * b for c, b in zip(t.color, back))
+            ratio = contrast(ink, back)
+            mark = not re.search(r'\w', t.text)  # such as ■, which covers most of its own box
+            plain = plain or mark
+            why = 'グラデーションの文字' if t.gradient else '記号だけ' if mark else '' if plain else '背景が一色でない'
+            # pdftohtml does not tell the opacity of a group. Small text never reaches its full colour in the image.
+            if kind != 'web' and t.size >= 12 - PLAY[kind] and ratio >= CONTRAST > peak:
+                ratio, why = peak, '指定の色より薄く描かれている'
+            if ratio < CONTRAST or not plain:
+                faint.append((bool(why), ratio, why))
+        if faint:
+            _, ratio, why = min(faint)
+            what = f'文字が薄い: {ratio:.2f}:1' if ratio < CONTRAST else '文字が読みにくいかもしれない'
+            line = f'{what}「{t.text[:24]}」'
             (look if why else bad).append(f'{line}（{why}）' if why else line)
     for (size, unsure), texts in sorted(sizes.items()):
         what = f'{size}{unit} が {len(texts)} か所「{"」「".join(list(dict.fromkeys(texts))[:3])}」'
@@ -227,24 +278,36 @@ def judge(page: Page, kind: str) -> tuple[list[str], list[str]]:
 
 
 def is_local(url: str) -> bool:
-    host = urllib.parse.urlsplit(url).hostname or ''
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ''
     try:
-        return not ipaddress.ip_address(host).is_global
+        return parts.scheme == 'file' or not ipaddress.ip_address(host).is_global
     except ValueError:
-        return host == 'localhost' or '.' not in host
+        return '.' not in host or host.endswith(('.localhost', '.local', '.lan', '.internal'))
 
 
-def open_link(url: str) -> str | None:
+def check_link(link: Link) -> tuple[bool, str] | None:
+    """Return whether the link is certainly wrong, and what is wrong with it."""
+    written, url = link
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'}), timeout=15):
+        if not url:
+            return True, f'書き方が正しくないリンク: {written}'
+        if re.match(r'(https?:)?//|file:', written, re.IGNORECASE) and is_local(url):
+            return True, f'渡した相手が開けないリンク: {written}'
+        request = urllib.request.Request(urllib.parse.quote(url, safe=string.punctuation),
+                                         headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(request, timeout=15):
             return None
     except urllib.error.HTTPError as e:
-        return f'{e.code} {url}'
-    except (OSError, ValueError) as e:
-        return f'{getattr(e, "reason", e)} {url}'
+        return e.code in (404, 410), f'開けないリンク: {e.code} {written}'
+    except (ValueError, http.client.InvalidURL):
+        return True, f'書き方が正しくないリンク: {written}'
+    except (OSError, http.client.HTTPException) as e:
+        # A relative link to a file that is not there
+        return url.startswith('file:'), f'開けないリンク: {getattr(e, "reason", e)} {written}'
 
 
-def show(title: str, lines: list[str], limit: int = 12) -> None:
+def show(title: str, lines: list[str], limit: int = 20) -> None:
     counted = list(dict.fromkeys(lines))
     print(f'  {title}: {len(counted)} 件')
     for line in counted[:limit]:
@@ -270,10 +333,10 @@ def main() -> int:
             if is_pdf:
                 pages, errors = pdf_pages(a.target, a.kind, Path(d)), []
                 urls = subprocess.run(['pdfinfo', '-url', a.target], check=True, capture_output=True, text=True).stdout
-                links = re.findall(r'https?://\S+', urls)
+                links = [(u, u) for u in re.findall(r'(?:https?:|file:)\S+', urls)]
             else:
                 pages, links, errors = html_pages(a.target, a.kind, a.slides, Path(d))
-        except (OSError, RuntimeError, subprocess.CalledProcessError, ET.ParseError) as e:
+        except (OSError, RuntimeError, subprocess.CalledProcessError, ET.ParseError, ValueError) as e:
             print(f'測れなかった: {e}', file=sys.stderr)
             return 2
         for page in pages:
@@ -285,6 +348,8 @@ def main() -> int:
     failed = bool(errors)
     for page in pages:
         bad, look = judge(page, a.kind)
+        if not page.texts:
+            look.append('文字が見つからない。白紙か、画像だけか、開けていない')
         failed |= bool(bad)
         sizes = [t.size for t in page.texts if not t.ruby]
         print(f'{page.name}: ' + (f'一番小さい字 {min(sizes):.1f}{unit}' if sizes else '文字なし') +
@@ -292,31 +357,47 @@ def main() -> int:
         if bad:
             show('NG', bad)
         if look:
-            show('要確認', look, 5)
+            show('要確認', look)
     if errors:
         show('NG ページの中のエラー（動かないので、測った結果も当てにならない）', errors)
     if not a.no_links:
-        targets = sorted({u.split('#')[0] for u in links if u.startswith('http')} - {a.target.split('#')[0]})
+        own = a.target.split('#')[0]
+        targets = sorted({(w, u and u.split('#')[0])
+                          for w, u in links
+                          if not u or (re.match('https?:|file:', u) and not w.startswith('#'))} - {(own, own)})
         with ThreadPoolExecutor(8) as pool:
-            dead = [r for r in pool.map(open_link, [u for u in targets if not is_local(u)]) if r]
-        print(f'リンク: {len(targets)} 件、開けない {len(dead)} 件（ログインが要るだけの場合もある）')
-        for r in dead:
-            print(f'  - {r}')
-        if local := [u for u in targets if is_local(u)]:
-            failed = True
-            print('  NG 渡した相手が開けないリンク: ' + '、'.join(local[:5]))
+            wrong = [r for r in pool.map(check_link, targets) if r]
+        print(f'リンク: {len(targets)} 件' + ('' if wrong else '、問題なし'))
+        for title, certain in (('NG', True), ('要確認', False)):
+            if lines := [text for bad, text in wrong if bad is certain]:
+                show(title, lines)
+                failed |= certain
+        if any('404 https://github.com/' in text for _, text in wrong):
+            print('  （GitHub の非公開リポジトリは、ログインしていないと 404 になる）')
+    if is_pdf:
+        rows = subprocess.run(['pdffonts', a.target], check=True, capture_output=True,
+                              text=True).stdout.splitlines()[2:]
+        print('書体: ' + '、'.join(sorted({r.split()[0].split('+')[-1] for r in rows})))
     if a.views:
         a.views.mkdir(parents=True, exist_ok=True)
+        for old in a.views.glob('view-[0-9][0-9]-[0-9][0-9].png'):
+            old.unlink()
         for n, page in enumerate(pages, 1):
-            im = page.image
-            im.thumbnail((1000, 4000))
-            sheet = Image.new('RGB', (im.width * 2 + 10, im.height * 2 + 10), 'grey')
-            for i, v in enumerate((im, seen_as(im, 'grey'), seen_as(im, 'P'), seen_as(im, 'D'))):
-                sheet.paste(v, (i % 2 * (im.width + 10), i // 2 * (im.height + 10)))
-            sheet.save(a.views / f'{n:02d}.png')
-        print(f'見え方の画像: {a.views}（左上から順に、元、白黒、P 型、D 型）')
+            full = page.image
+            full.thumbnail((1000, full.height))
+            for part, top in enumerate(range(0, full.height, 1500), 1):
+                im = full.crop((0, top, full.width, min(top + 1500, full.height)))
+                sheet = Image.new('RGB', (im.width * 2 + 10, im.height * 2 + 10), 'grey')
+                for i, v in enumerate((im, seen_as(im, 'grey'), seen_as(im, 'P'), seen_as(im, 'D'))):
+                    sheet.paste(v, (i % 2 * (im.width + 10), i // 2 * (im.height + 10)))
+                sheet.save(a.views / f'view-{n:02d}-{part:02d}.png')
+        print(f'見え方の画像: {a.views}（左上から順に、元、白黒、P 型、D 型。番号はページと、縦に分けた何枚目か）')
     return 1 if failed else 0
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:  # an exit code of 1 would mean that it was measured
+        traceback.print_exc()
+        sys.exit(2)
