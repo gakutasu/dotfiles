@@ -59,6 +59,7 @@ sh ~/dotfiles/setup.sh vscode ros2
 | 両方の PC | `codex-sync` | Claude Code の設定を Codex に写す | Codex の設定が古くなる |
 | 両方の PC | `claude-settings-relink` | Claude Code の設定のリンクを戻す | 設定の変更が残らないことがある |
 | 両方の PC | `claude-handoff-open` | 通知のリンクを VS Code で開く | リンクが開かない |
+| 両方の PC | `now` | Claude Code が今していることを、会話の下に 1 行で出す（[skills/now](.claude/skills/now)） | 作業中の行が英語の決まり文句に戻る |
 | 両方の PC | `vscode-pets-default-patch` | VS Code にベガとポポを出す | 別のペットになることがある |
 | 開発 PC | `claude-patrol` | GitHub を見回り、下書きを作る（1〜7 時は休み） | 下書きが自動で出ない |
 | 開発 PC | `sync_mute` ※ | スピーカーとマイクのミュートをそろえる | 別々になる |
