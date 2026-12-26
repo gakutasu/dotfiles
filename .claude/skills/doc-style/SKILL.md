@@ -9,7 +9,8 @@ description: 人に渡す PDF、スライド、Web ページ（HTML、Artifact�
 
 ## 手順
 
-1. **[rules.md](rules.md) と、[checklists.md](checklists.md) の作る種類の節を読んでから作る**
+1. **[rules.md](rules.md)（見た目）、[content.md](content.md)（中身と HTML の作り方）、[checklists.md](checklists.md) の作る種類の節を読んでから作る**
+   - HTML のスライドは、[slide/](slide/) のひな形を写して作る。見た目と動きを、最初から書かない
    - 提出先の書式やテンプレートがある時だけ、そちらに全部合わせる
    - 新しく作る時、ルールに無い値は自分で決めてよい。ほかの手引きから決まりを足さない
    - グラフの作り方で `dataviz` スキルと食い違ったら、rules.md に従う
@@ -30,7 +31,7 @@ python3 ~/.claude/skills/doc-style/measure.py slides <file.html か URL> -n <枚
 python3 ~/.claude/skills/doc-style/measure.py web    <file.html か URL>    --views <scratchpad>/views
 ```
 
-- 測るもの: 文字の大きさと濃さ、はみ出し、押す所の大きさ、開けないリンク
+- 測るもの: 文字の大きさと濃さ、はみ出し、押す所の大きさ、開けないリンク。HTML のスライドは、ほかの物に隠れた文字と図も
 - Web は、幅 1280px、幅 320px、暗い表示（あれば）を測る
 - 「要確認」は NG ではない。画像を見て判断する
 - `--views` は、ページごとの画像（`page-*.png`）と、元、白黒、P 型、D 型の見え方を並べた画像（`view-*.png`）を書く
@@ -43,7 +44,7 @@ python3 ~/.claude/skills/doc-style/measure.py web    <file.html か URL>    --vi
 依頼文に入れるもの:
 
 - 資料のパス、`--views` の画像のフォルダ、測った結果の全文
-- checklists.md の、使う節の名前（「どの種類にも共通」と、種類の節）
+- checklists.md の、使う節の名前（「どの種類にも共通」「中身」と、種類の節）
 - 読む人（誰が、どこで、何のために読むか）と、内容の元になった資料
 - 頼むこと: 各項目の ○、△、×、対象外と根拠。それとは別に、元の資料との食い違い（数値、手順、警告、実物の色）と、初めて読む人がつまずく所
 - 直さずに報告だけすること

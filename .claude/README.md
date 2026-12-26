@@ -130,7 +130,7 @@ flowchart TD
 | `issue`、`commit` | issue、コミットを作る |
 | `pr` | `/pr` と打った時と、パトロールの裏のセッションだけ（ふだんの PR は `rules/github-posts.md` で書く。試用中） |
 | `codex-consult` | Codex に相談する |
-| `doc-style` | 人に渡す PDF、スライド、Web を作り、渡す前に確かめる |
+| `doc-style` | 人に渡す PDF、スライド、Web を作り、渡す前に確かめる。HTML スライドのひな形（`slide/`）付き |
 
 ## モデルの使い分け
 

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>資料の題名</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="deck.css">
+<style>
+/* Styles used only in this deck */
+.run{animation:run 4s linear infinite}
+@keyframes run{from{transform:translateX(-720px)}to{transform:none}}
+</style>
+</head>
+<body class="deck">
+<!-- data-mark="架空の例" on main writes the words above the page number of every slide -->
+<main id="stage">
+
+<section class="cover">
+  <p class="kind">何の資料か（例: 実験の中間報告）</p>
+  <h1>資料の題名</h1>
+  <p class="lead">何のための資料かを 1 行で</p>
+  <p class="meta">2026 年 12 月　作成者<br>AI を扱う資料なら、モデル名と effort、ハーネスの版</p>
+</section>
+
+<!-- deck.js fills in the contents, chapter numbers and page numbers.
+     data-ch: on every slide of the chapter. data-name and data-lead: only on its first slide.
+     Slides of details at the end have none of them. -->
+<section>
+  <h2>今日話すこと</h2>
+  <div class="body"><nav class="toc" aria-label="目次"></nav></div>
+  <dl class="notes"><div><dt>言葉</dt><dd>最初に知っておいてほしい言葉を、1 行で説明する</dd></div></dl>
+</section>
+
+<section data-ch="1" data-name="結論" data-lead="いちばん伝えたいことを 1 行で">
+  <h2>題名の所に、伝えることを 1 つ書く</h2>
+  <div class="body">
+    <svg width="1104" height="300" viewBox="0 0 1104 300" role="img" aria-label="ロボットが左から右へ走り、目的地に着く">
+      <path d="M40 220H1064" stroke="#84919b" stroke-width="4"/>
+      <path d="M900 220V90h90l-24 26 24 26h-90" fill="#bf4300"/>
+      <text x="900" y="270" font-size="32">目的地</text>
+      <g class="run"><rect x="760" y="140" width="110" height="60" rx="10" fill="#0055ad"/><circle cx="785" cy="206" r="14" fill="#17262f"/><circle cx="845" cy="206" r="14" fill="#17262f"/></g>
+    </svg>
+    <p>動く図は、開いた瞬間に動き出し、途切れずに繰り返す</p>
+  </div>
+  <dl class="notes">
+    <div><dt>条件</dt><dd>補足は、話題ごとに 1 行。2 行になるなら、短くするか分ける</dd></div>
+    <div><dt>出典</dt><dd>出てきた所に、すぐ飛べるリンクを付ける</dd></div>
+  </dl>
+</section>
+
+<section data-ch="2" data-name="背景" data-lead="なぜやるか、何がゴールか、どこが難しいか">
+  <h2>難しい所と、そのための工夫</h2>
+  <div class="body"><p>写真や動画は、<code>&lt;img src="media/a.jpg" alt="…"&gt;</code>、<code>&lt;video src="media/a.mp4" muted loop playsinline aria-label="…"&gt;&lt;/video&gt;</code> と書く</p></div>
+</section>
+
+<section>
+  <h2>補足: 詳しい条件と数値</h2>
+  <div class="body"><table class="fine">
+    <thead><tr><th>方法</th><th class="r">かかった時間（中央値）</th><th class="r">標準偏差</th></tr></thead>
+    <tbody>
+      <tr><th>方法 1</th><td class="r top">12.0 秒（最も速い）</td><td class="r">0.8 秒</td></tr>
+      <tr><th>方法 2</th><td class="r">15.4 秒</td><td class="r">1.1 秒</td></tr>
+      <tr><th>方法 3</th><td class="r low">31.9 秒（最も遅い）</td><td class="r">6.2 秒</td></tr>
+    </tbody>
+  </table></div>
+</section>
+
+</main>
+<script src="deck.js"></script>
+</body>
+</html>

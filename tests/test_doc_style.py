@@ -195,6 +195,24 @@ class CommandTest(unittest.TestCase):
         self.assertNotIn('測っていないスライド', out)
         self.assertIn('2 枚より後にも', short)
 
+    def test_a_slide_with_something_on_top(self) -> None:
+        box = 'position:absolute;left:0;width:900px;height:120px'
+        code, out = self.run_on(
+            'slides', f"""<style>p{{display:none}}div{{font-size:40px}}</style>
+            <div style="{box};top:0">hidden words</div><div style="{box};top:30px;background:#ffc">a note</div>
+            <div style="{box};top:200px">free words</div><div style="{box};top:200px"></div>
+            <svg style="{box};top:400px" aria-label="a chart"><text y="30">upper line</text>
+              <text y="45">lower line</text></svg>
+            <div style="{box};top:500px;background:#ffc">last note</div>
+            <div style="{box};top:700px">long table</div><div style="{box};top:710px">page number</div>""", '-n', '1')
+        self.assertEqual(code, 1)
+        ng, look = out.split('要確認')
+        self.assertIn('「hidden words」が「a note」に隠れている', ng)
+        self.assertIn('「a chart」が「last note」に隠れている', look)
+        self.assertIn('「long table」が「page number」と重なっている', look)
+        for free in ('「free words」が', '「upper line」が'):
+            self.assertNotIn(free, out)
+
     def test_what_the_page_hides(self) -> None:
         code, out = self.run_on(
             'web', """<div style="height:3000px"></div><p id="late" style="opacity:0;font-size:10px">late</p>
@@ -230,6 +248,40 @@ class CommandTest(unittest.TestCase):
 
     def test_nothing_to_measure_is_not_a_pass(self) -> None:
         self.assertEqual(self.run_on('web', '<style>p{display:none}</style>')[0], 2)
+
+
+@unittest.skipIf(
+    not all(map(shutil.which, ('ffmpeg', 'google-chrome', 'node'))) or measure is None or
+    not importlib.util.find_spec('fontTools') or
+    not Path('/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc').exists(),
+    'needs Chrome, Node, ffmpeg, fontTools and Noto Sans CJK')
+class SlideTemplateTest(unittest.TestCase):
+
+    def test_the_template_becomes_one_file_that_passes(self) -> None:
+        template = SCRIPT.parent / 'slide'
+        with tempfile.TemporaryDirectory() as d:
+            deck = Path(shutil.copytree(template, Path(d) / 'deck'))
+            subprocess.run(
+                ['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=red:s=320x180:d=0.5', deck / 'a.mp4'],
+                check=True)
+            Image.new('RGB', (32, 18), 'blue').save(deck / 'b.png')
+            page = deck / 'index.html'
+            page.write_text(page.read_text().replace(
+                '</table></div>', '</table><video src="a.mp4" muted loop playsinline aria-label="movie"></video>'
+                '<img src="b.png" alt="picture"></div>'))
+            out = Path(d) / 'out.html'
+            subprocess.run([sys.executable, deck / 'build.py', page, out], check=True, capture_output=True)
+            text = out.read_text()
+            self.assertEqual(re.findall(r'(?:src|href)="(?!data:|#)[^"]*"', re.sub(r'&lt;.*?&gt;', '', text)), [])
+            self.assertIn('<img class="still" src="data:image/jpeg', text)
+            self.assertIn('font/woff2', text)
+            shutil.rmtree(deck)
+            r = subprocess.run([sys.executable, SCRIPT, 'slides', out, '-n', '5', '--no-links'],
+                               capture_output=True,
+                               text=True,
+                               timeout=90,
+                               check=False)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == '__main__':
