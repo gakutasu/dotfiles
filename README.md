@@ -61,6 +61,7 @@ sh ~/dotfiles/setup.sh vscode ros2
 | 両方の PC | `claude-handoff-open` | 通知のリンクを VS Code で開く | リンクが開かない |
 | 両方の PC | `now` | Claude Code が今していることを、会話の下に 1 行で出す（[skills/now](.claude/skills/now)） | 作業中の行が英語の決まり文句に戻る |
 | 両方の PC | `vscode-pets-default-patch` | VS Code にベガとポポを出す | 別のペットになることがある |
+| 両方の PC | `claude-usage-merge` | 2 台の Claude Code と Codex のログを開発 PC に集め、Claude Code Usage のバッジを合算する | 合算の値が古いままになる |
 | 開発 PC | `claude-patrol` | GitHub を見回り、下書きを作る（1〜7 時は休み）。平日の朝に、期日の来た作業も行う | 下書きが自動で出ず、期日の作業も始まらない |
 | 開発 PC | `sync_mute` ※ | スピーカーとマイクのミュートをそろえる | 別々になる |
 | ノート PC | `sshfs-stop-before-sleep` | スリープの直前に sshfs を終了 | スリープに失敗し、固まることがある |

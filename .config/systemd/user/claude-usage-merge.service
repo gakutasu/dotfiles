@@ -1,0 +1,8 @@
+[Unit]
+Description=Gather the Claude Code and Codex logs of both PCs for the Claude Code Usage badges
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=%h/.local/bin/claude-usage-merge

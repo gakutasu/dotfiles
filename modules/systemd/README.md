@@ -5,12 +5,17 @@
 | ユニット | 動き |
 |---|---|
 | `sshfs-auto` | つながるロボットを自動でマウントし、切れたら外す |
+| `claude-usage-merge` | 開発 PC につながる時に、ノート PC の Claude Code と Codex のログの増えた分を 1 時間に 1 回送る。開発 PC では自分のログも同じ場所にまとめる |
 | `codex-sync` | スキル、フック、プラグインが変わったら [Codex](../codex/README.md) に写す |
 | `claude-settings-relink` | `~/.claude/settings.json` のリンクが外れたら戻す |
 | `vscode-pets-default-patch` | VS Code の拡張 vscode-pets の初期値を直す |
 
 - `.config/systemd/user/` に `.timer` か `.path` を置けば、次の実行で有効になる
 - `.service` だけのもの（`claude-patrol` など）は、リンクするだけで有効にしない
+- `claude-usage-merge` の置き場は `~/.local/share/claude-usage-merged`。Claude Code Usage は開発 PC のここを読み、2 台の合計でバッジを決める
+  - 元のログが約 30 日で消えても、開発 PC のここには残る。つながらない間の分は、ノート PC に残しておき、つながった時に送る
+  - 両方の PC にある同じセッションは 1 回だけ数える
+  - すぐに送る: `claude-usage-merge --now`
 - ファイル監視の上限（inotify）を 524288 に上げる。足りないと、上の監視が止まったままになる
 - ノート PC だけ: 電源につないで蓋を閉じると、画面をロックするだけで動き続ける。電池の時はスリープする
 - ノート PC だけ: スリープの直前に sshfs を終了させる（`sshfs-stop-before-sleep`）。残っているとスリープに失敗する

@@ -5,11 +5,13 @@ Usage: vscode_settings.py [settings.json]   (default: the settings of the defaul
 
 The settings of the default profile reach the others through workbench.settings.applyToAllProfiles.
 Only what is missing is written; comments and all other settings stay as they are.
+On the PC that gathers the logs of both (claude-usage-merge), Claude Code Usage also gets pointed at them.
 """
 import json
 import os
 import pathlib
 import re
+import socket
 import sys
 import tempfile
 
@@ -20,7 +22,16 @@ PULL_LINKS = 'githubPullRequests.openPullLinks'
 OPENERS = 'workbench.externalUriOpeners'
 # Each is a start value: one that is there already, on or off, stays.
 CHAT = ('claudeCode.newLook', 'claudeCode.focusView')
+# The PC and the folder of .local/bin/claude-usage-merge.
+USAGE_HUB = 'main'
+USAGE_LOGS = pathlib.Path.home() / '.local/share/claude-usage-merged'
+USAGE = {
+    'claudeCodeUsage.dataDirectory': str(USAGE_LOGS / 'claude'),
+    'claudeCodeUsage.codex.dataDirectory': str(USAGE_LOGS / 'codex'),
+}
 SHARED = 'workbench.settings.applyToAllProfiles'
+# Settings Sync would take the folders to the other PC, which does not have them.
+NOT_SYNCED = 'settingsSync.ignoredSettings'
 # White space and line ends as VS Code's own parser takes them.
 SPACE = r' \t\v\f\xa0\u1680\u2000-\u200b\u202f\u205f\u3000\ufeff\r\n\u2028\u2029'
 BLANK = rf'[{SPACE}]+|//[^\r\n\u2028\u2029]*|/\*.*?\*/'
@@ -82,20 +93,22 @@ def put_first(text: str, at: int, added: str, others: bool) -> str:
     return text[:at + 1] + added + (',' if others else '') + text[at + 1:]
 
 
-def step(text: str) -> str:
+def step(text: str, more: dict) -> str:
     """Make one change towards the wanted settings, or return the text as it is."""
     doc = Json(text)
     have, spans = doc.value, doc.members()
     top = next(m.start() for m in doc.tokens)
     wanted = ((PULL_LINKS, False), (OPENERS, {
         '*': 'default'
-    }), *((key, True) for key in CHAT), (SHARED, [PULL_LINKS, OPENERS, *CHAT]))
+    }), *((key, True) for key in CHAT), *more.items(), *([(NOT_SYNCED, [*more])] if more else []),
+              (SHARED, [PULL_LINKS, OPENERS, *CHAT, *more]))
     for key, value in wanted:
         if key not in have:
             return put_first(text, top, f'\n  {json.dumps(key)}: {json.dumps(value)}', bool(have))
         _, start, end, _ = spans[key]
         old = have[key]
-        if type(old) is not type(value):
+        # An empty folder setting is the same as none.
+        if type(old) is not type(value) or key in more and not old:
             return text[:start] + json.dumps(value) + text[end:]
         if key == PULL_LINKS and old is not False:
             return text[:start] + 'false' + text[end:]
@@ -113,19 +126,19 @@ def step(text: str) -> str:
                     first = len(text[:first].rstrip())
                 text = text[:first] + rest
             return put_first(text, start, f'\n    {rule}', bool(old))
-        missing = [k for k in value if k not in old] if key == SHARED else []
+        missing = [k for k in value if k not in old] if key in (SHARED, NOT_SYNCED) else []
         if missing:
             return put_first(text, start, ''.join(f'\n    {json.dumps(k)},' for k in missing)[:-1], bool(old))
     return text
 
 
-def update(text: str) -> str:
-    """Return the text with the wanted settings in it."""
+def update(text: str, more: dict | None = None) -> str:
+    """Return the text with the wanted settings in it, and with more start values if there are any."""
     if not re.sub(BLANK, '', text, flags=re.S):
         end = '\r\n' if '\r\n' in text else '\n'
         text += ('' if not text or text.endswith('\n') else end) + '{' + end + '}' + end
-    for _ in range(10):
-        after = step(text)
+    for _ in range(20):
+        after = step(text, more or {})
         if after == text:
             return text
         text = after
@@ -138,7 +151,8 @@ def main() -> int:
         # As bytes: the line ends and a byte order mark stay.
         before = file.read_bytes().decode() if file.exists() else ''
         mark = '\ufeff' if before.startswith('\ufeff') else ''
-        after = mark + update(before.removeprefix(mark))
+        more = USAGE if socket.gethostname().split('.')[0] == USAGE_HUB else {}
+        after = mark + update(before.removeprefix(mark), more)
         if after == before:
             return 0
         file.parent.mkdir(parents=True, exist_ok=True)

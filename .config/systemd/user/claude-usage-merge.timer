@@ -1,0 +1,9 @@
+[Unit]
+Description=Gather the logs for the Claude Code Usage badges when the other PC can be reached
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+
+[Install]
+WantedBy=timers.target

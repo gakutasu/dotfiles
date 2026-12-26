@@ -57,6 +57,21 @@ class VscodeSettings(unittest.TestCase):
             out = out.replace(added, '')
         self.assertEqual(out, SETTINGS)
 
+    def test_more_settings(self) -> None:
+        out = vs.update(SETTINGS, vs.USAGE)
+        new = value(out)
+        self.assertLessEqual(vs.USAGE.items(), new.items())
+        self.assertLessEqual(set(vs.USAGE), set(new[vs.SHARED]))
+        self.assertEqual(set(vs.USAGE), set(new[vs.NOT_SYNCED]))
+        self.assertNotIn(vs.NOT_SYNCED, value(vs.update(SETTINGS)))
+        self.assertEqual(vs.update(out, vs.USAGE), out)
+        empty = '{"claudeCodeUsage.dataDirectory": "", "settingsSync.ignoredSettings": ["x"]}'
+        new = value(vs.update(empty, vs.USAGE))
+        self.assertLessEqual(vs.USAGE.items(), new.items())
+        self.assertIn('x', new[vs.NOT_SYNCED])
+        mine = '{"claudeCodeUsage.dataDirectory": "/mine"}'
+        self.assertEqual(value(vs.update(mine, vs.USAGE))['claudeCodeUsage.dataDirectory'], '/mine')
+
     def test_other_values(self) -> None:
         self.check('')
         self.check('{}')

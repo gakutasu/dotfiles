@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Gather the Claude Code and Codex logs of both PCs on one, for the badges of Claude Code Usage.
+
+Usage: claude-usage-merge [--now]   (--now: send even if the last time was less than an hour ago)
+
+The VS Code extension Claude Code Usage counts what it finds under one folder.
+Each PC keeps its logs as hard links in MERGED/logs/<PC>, also after Claude Code
+removes them (after 30 days). The laptop sends what is new there to HUB once an
+hour while HUB can be reached. HUB shows the logs of all PCs to the extension in
+MERGED/claude and MERGED/codex. The logs of Claude Code and Codex are only read.
+"""
+import os
+import pathlib
+import socket
+import subprocess
+import sys
+import time
+
+HUB = 'main'
+HUB_SSH = 'gakutasu-sb'
+HOME = pathlib.Path.home()
+MERGED = pathlib.Path('.local/share/claude-usage-merged')
+CLAUDE = 'claude/projects'
+CODEX = ('codex/sessions', 'codex/archived_sessions')
+AREAS = (CLAUDE, *CODEX)
+KINDS = ('*.jsonl', '*.jsonl.zst', '*.meta.json')
+# Files the extension reads next to the logs: the login, for the usage limits, and the names of the Codex sessions.
+LOGIN = 'claude/.credentials.json'
+TITLES = 'codex/session_index.jsonl'
+STAMP = HOME / '.local/state/claude-usage-merge/sent'
+INTERVAL = 3600
+SSH = 'ssh -o BatchMode=yes -o ConnectTimeout=5'
+# What rsync returns when the connection is lost.
+CUT_OFF = (10, 12, 30, 35)
+TAIL = 65536
+
+
+def hard_link(file: pathlib.Path, link: pathlib.Path) -> None:
+    """Hard-link the file: it takes no space, and what is added to it shows up in both."""
+    if link.exists() and link.samefile(file):
+        return
+    link.parent.mkdir(parents=True, exist_ok=True)
+    # Not named like a log: the extension may be reading the folder.
+    fresh = link.with_name(link.name + '.new')
+    fresh.unlink(missing_ok=True)
+    os.link(file, fresh)
+    os.replace(fresh, link)
+
+
+def link_all(links: dict) -> int:
+    """Make the links, {link: file}. Return how many failed; a log that is gone by now is no failure."""
+    failed = 0
+    for link, file in links.items():
+        try:
+            hard_link(file, link)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            print(e, file=sys.stderr)
+            failed += 1
+    return failed
+
+
+def logs_in(folder: pathlib.Path) -> list:
+    return sorted(f for kind in KINDS for f in folder.rglob(kind) if f.is_file() and not f.is_symlink())
+
+
+def keep(home: pathlib.Path, host: str) -> int:
+    """Link the logs of this PC into MERGED/logs."""
+    merged = home / MERGED
+    merged.mkdir(parents=True, exist_ok=True)
+    merged.chmod(0o700)
+    links = {}
+    for area in AREAS:
+        source = home / f'.{area}'
+        links.update({merged / 'logs' / host / area / log.relative_to(source): log for log in logs_in(source)})
+    return link_all(links)
+
+
+def reachable(ssh_host: str) -> bool:
+    config = subprocess.run(['ssh', '-G', ssh_host], capture_output=True, text=True, check=True).stdout
+    values = dict(line.split(' ', 1) for line in config.splitlines() if ' ' in line)
+    try:
+        socket.create_connection((values['hostname'], int(values['port'])), timeout=5).close()
+    except OSError:
+        return False
+    return True
+
+
+def send(home: pathlib.Path, host: str, to: str) -> int:
+    """Send what is new in MERGED/logs, then let go of the logs that only it still has. Return the status of rsync."""
+    logs = MERGED / 'logs' / host
+    gone = [log for log in logs_in(home / logs) if log.stat().st_nlink == 1]
+    status = subprocess.run(
+        ['rsync', '-az', '--mkpath', '--timeout=60', '-e', SSH, '--exclude=*.new', f'{home / logs}/',
+         f'{to}{logs}/']).returncode
+    if status == 0:
+        for log in gone:
+            log.unlink()
+    return status
+
+
+def contains(longer: pathlib.Path, shorter: pathlib.Path) -> bool:
+    """Whether the longer log starts with the shorter one, going by the end of the shorter one."""
+    size = shorter.stat().st_size
+    parts = []
+    for file in (longer, shorter):
+        with file.open('rb') as f:
+            f.seek(max(0, size - TAIL))
+            parts.append(f.read(min(size, TAIL)))
+    return parts[0] == parts[1]
+
+
+def choose(logs: pathlib.Path) -> dict:
+    """Return {place under MERGED: log} for the logs of all PCs, without a second copy of the same session.
+
+    The extension takes the Claude Code session from projects/<project>/<session>, so
+    the PC goes into the name of the project: one more level would make all one session.
+    """
+    chosen, claude, codex = {}, {}, {}
+    for pc in sorted(p for p in logs.iterdir() if p.is_dir()):
+        for log in logs_in(pc / CLAUDE):
+            name = log.relative_to(pc / CLAUDE)
+            place = f'{CLAUDE}/{pc.name}-{name}'
+            if log.name.endswith('.meta.json'):
+                chosen[place] = log
+            else:
+                claude.setdefault(name, []).append((place, log))
+        for area in CODEX:
+            for log in logs_in(pc / area):
+                place = f'{area}/{pc.name}/{log.relative_to(pc / area)}'
+                codex.setdefault(log.name.removesuffix('.zst'), []).append((place, log))
+    for copies in claude.values():
+        # A session that went on differently on each PC stays twice: the extension counts each answer once.
+        shown = []
+        for place, log in sorted(copies, key=lambda c: -c[1].stat().st_size):
+            if not any(contains(other, log) for other in shown):
+                shown.append(log)
+                chosen[place] = log
+    for copies in codex.values():
+        # The extension would add these up, and prefer an old plain log to its newer compressed one.
+        place, log = max(copies, key=lambda c: (c[1].stat().st_mtime, c[1].name.endswith('.zst')))
+        chosen[place] = log
+    return chosen
+
+
+def show(home: pathlib.Path) -> int:
+    """Link the logs of all PCs to where the extension reads them. Return how many failed."""
+    merged = home / MERGED
+    login = merged / LOGIN
+    if not login.is_symlink():
+        login.parent.mkdir(parents=True, exist_ok=True)
+        login.symlink_to(home / f'.{LOGIN}')
+    links = {merged / place: log for place, log in choose(merged / 'logs').items()}
+    failed = link_all({**links, merged / TITLES: home / f'.{TITLES}'})
+    for area in AREAS:
+        for old in logs_in(merged / area):
+            # More than one link: the log itself is still in MERGED/logs.
+            if old not in links and old.stat().st_nlink > 1:
+                old.unlink()
+    return failed
+
+
+def main() -> int:
+    host = socket.gethostname().split('.')[0]
+    failed = keep(HOME, host)
+    if host == HUB:
+        return 1 if failed + show(HOME) else 0
+    recent = STAMP.exists() and 0 <= time.time() - STAMP.stat().st_mtime < INTERVAL
+    if (recent and '--now' not in sys.argv[1:]) or not reachable(HUB_SSH):
+        return 1 if failed else 0
+    status = send(HOME, host, f'{HUB_SSH}:')
+    if status == 0:
+        STAMP.parent.mkdir(parents=True, exist_ok=True)
+        STAMP.touch()
+        print(f'sent the logs to {HUB_SSH}')
+    return 1 if failed else 0 if status in CUT_OFF else status
+
+
+if __name__ == '__main__':
+    sys.exit(main())
