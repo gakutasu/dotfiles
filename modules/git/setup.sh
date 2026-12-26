@@ -14,6 +14,32 @@ DOTFILES_DIR="$(cd "$MODULE_DIR/../.." && pwd)"
 . "$DOTFILES_DIR/lib/common.sh"
 
 SSH_KEY="$HOME/.ssh/id_ed25519"
+GH_KEYRING="/etc/apt/keyrings/githubcli-archive-keyring.gpg"
+GH_SOURCES="/etc/apt/sources.list.d/github-cli.sources"
+
+# Ubuntu 24.04 ships gh 2.45; attaching images (--attach) needs 2.99.
+add_gh_repo() {
+    section "Adding GitHub CLI apt repository (requires sudo)"
+    if [ -f "$GH_KEYRING" ] && [ -f "$GH_SOURCES" ]; then
+        log_ok "$GH_SOURCES (already exists)"
+        return
+    fi
+    ensure_apt_packages ca-certificates curl
+    key="$(mktemp)"
+    curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o "$key"
+    sudo install -D -m 644 "$key" "$GH_KEYRING"
+    rm -f "$key"
+    sudo tee "$GH_SOURCES" >/dev/null <<SRC
+Types: deb
+URIs: https://cli.github.com/packages
+Suites: stable
+Components: main
+Architectures: $(dpkg --print-architecture)
+Signed-By: $GH_KEYRING
+SRC
+    apt_get update
+    log_ok "$GH_SOURCES"
+}
 
 install_packages() {
     section "Installing git"
@@ -142,6 +168,7 @@ login() {
 }
 
 main() {
+    add_gh_repo
     install_packages
     if [ "${1:-}" = login ]; then
         login

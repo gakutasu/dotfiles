@@ -4,6 +4,7 @@ git、git-lfs、GitHub CLI（`gh`）と、SSH 鍵。
 
 | すること | 中身 |
 |---|---|
+| `gh` の導入元 | GitHub 公式の apt リポジトリ（Ubuntu の版は古く、画像を添付できない） |
 | 設定のリンク | `.gitconfig`、`.git_template` |
 | SSH 鍵 | `~/.ssh/id_ed25519` が無ければ作る |
 | GitHub | ログインし、鍵を登録する。ホスト鍵は GitHub の API から取る |
