@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -42,12 +43,14 @@ class FixWs(unittest.TestCase):
         self.git('clone', '-q', '--bare', str(seed), str(self.bare), cwd=self.home)
         self.clone.parent.mkdir(parents=True)
         self.git('clone', '-q', str(self.bare), str(self.clone), cwd=self.home)
-        self.prs, self.issue, self.created = [], 'open', []
+        self.prs, self.issue, self.created, self.readme = [], 'open', [], ''
         real = fix_ws.run
 
         def run(*cmd: str, **k: object) -> str:
             if cmd[0] == 'git':
                 return real(*cmd, **k)
+            if cmd[0] == sys.executable:
+                return self.readme or real(*cmd, **k)
             if cmd[:3] == ('gh', 'pr', 'list'):
                 return json.dumps([p for p in self.prs if p['head'] == cmd[cmd.index('--head') + 1]])
             if cmd[:3] == ('gh', 'pr', 'create'):
@@ -62,7 +65,7 @@ class FixWs(unittest.TestCase):
             patcher = mock.patch.object(fix_ws, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        patcher = mock.patch.dict('os.environ', {'BASH_GUARD_NIGHT': ''})
+        patcher = mock.patch.dict('os.environ', {'BASH_GUARD_NIGHT': '', 'HOME': str(self.home)})
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -146,6 +149,31 @@ class FixWs(unittest.TestCase):
         self.commit()
         self.refused('use another name')
         self.assertEqual(self.on_origin('bugfix/7-x'), before)
+
+    def test_readme_that_does_not_match(self) -> None:
+        self.commit()
+        self.readme = 'NG README.md: x → y'
+        self.refused('x → y')
+        self.assertEqual(self.on_origin('bugfix/7-x'), '')
+        self.readme = ''
+        self.open_draft()
+        self.assertEqual(self.on_origin('bugfix/7-x'), self.git('rev-parse', 'HEAD'))
+
+    def test_readme_check_gets_the_diff_of_the_branch(self) -> None:
+        self.git('switch', '-q', '-c', 'bugfix/7-x')
+        for name in ('README.md', 'a.py'):
+            (self.clone / name).write_text(f'text of {name}\n')
+        self.git('add', '.')
+        self.git('commit', '-q', '-m', 'fix')
+        fake = self.home / 'bin' / 'claude'
+        fake.parent.mkdir()
+        fake.write_text('#!/bin/sh\ncat > "$HOME/prompt"\necho "判定:"\necho "NG README.md: x → y"\n')
+        fake.chmod(0o755)
+        with mock.patch.dict('os.environ', {'PATH': f'{fake.parent}:{os.environ["PATH"]}'}):
+            self.refused('x → y')
+            self.open_draft()
+        self.assertIn('+text of a.py', (self.home / 'prompt').read_text())
+        self.assertEqual(self.on_origin('bugfix/7-x'), self.git('rev-parse', 'HEAD'))
 
     def test_failed_push_opens_nothing(self) -> None:
         self.commit()

@@ -8,7 +8,8 @@ ready, asks for a review, comments or merges.
 
   fix_ws.py pr --title <title> --body-file <file>
       In the clone: push the current branch, <prefix>/<N>-<name>, and open a draft on the default
-      branch. With a pull request open already, only push.
+      branch. With a pull request open already, only push. The READMEs are compared with the diff first
+      (hooks/readme_check.py, up to 150 s); what it finds refuses the same content once.
   fix_ws.py clean [--dry-run]
       Remove the workspaces that are done and hold nothing unsaved; say why the others stay.
 
@@ -25,6 +26,7 @@ import sys
 from typing import NamedTuple
 
 AUTO = Path.home() / 'work' / 'auto'
+README_CHECK = Path(__file__).resolve().parents[2] / 'hooks' / 'readme_check.py'
 OWNERS = ('gakutasu', 'sbgisen', 'sbgisen-confidential')
 WS_NAME = re.compile(r'([\w.-]+)-(\d+)')
 WS_ENTRIES = {'src', 'build', 'install', 'log'}
@@ -138,6 +140,9 @@ def open_draft(cwd: Path, title: str, body_file: Path) -> str:
     found = pull_requests(ws, branch)
     if found and not any(p['state'] == 'OPEN' for p in found):
         raise RefusedError(f'the pull request of {branch} is closed: {found[0]["url"]}')
+    readme = run(sys.executable, str(README_CHECK), str(top), branch, cwd=top)
+    if readme != 'OK':
+        raise RefusedError(readme)
     run('git', 'push', '-u', 'origin', f'refs/heads/{branch}:refs/heads/{branch}', cwd=top)
     run('git', 'config', ours, 'pushed', cwd=top)
     if remote_sha(top, branch) != run('git', 'rev-parse', 'HEAD', cwd=top):
