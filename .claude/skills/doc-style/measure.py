@@ -231,7 +231,7 @@ def html_pages(target: str, kind: str, slides: int, tmp: Path) -> tuple[list[Pag
                 if any(x < -1 or y < -1 or x + w > 1601 or y + h > 901 for x, y, w, h in t.boxes)
             ]
             for c in p['covered']:
-                how = 'と重なっている' if c['kind'] == 'texts' else 'に隠れている'
+                how = {'texts': 'と重なっている', 'maybe': 'に隠れているかもしれない'}.get(c['kind'], 'に隠れている')
                 line = f'「{c["text"]}」が「{c["by"]}」{how}'
                 (page.problems if c['kind'] == 'text' else page.notes).append(line)
             same = next((q.name for q in pages if q.texts and q.texts == page.texts), None)

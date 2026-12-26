@@ -20,10 +20,10 @@ function collect() {
     if (e.matches("input:not([type=hidden],[type=checkbox],[type=radio],[type=range],[type=color]),textarea") && (e.value || e.placeholder)) seen["入力欄の中の文字"]++;
     if (["::before", "::after"].some((p) => /["'].*[\p{L}\p{N}].*["']/u.test(getComputedStyle(e, p).content))) seen["CSS で足した文字"]++;
   }
-  const rgba = (c) => { cv.clearRect(0, 0, 1, 1); cv.fillStyle = c; cv.fillRect(0, 0, 1, 1); return [...cv.getImageData(0, 0, 1, 1).data]; };
+  const rgba = (c) => { cv.clearRect(0, 0, 1, 1); cv.fillStyle = "#0000"; cv.fillStyle = c; cv.fillRect(0, 0, 1, 1); return [...cv.getImageData(0, 0, 1, 1).data]; };
   const shown = (e) => e.checkVisibility({ opacityProperty: true, visibilityProperty: true });
   const box = (r) => [r.left + scrollX, r.top + scrollY, r.width, r.height];
-  const texts = [], walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const texts = [], owners = [], walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (walk.nextNode()) {
     const n = walk.currentNode, e = n.parentElement, text = n.textContent.trim();
     if (!text || e.closest("script,style,noscript,template,title,desc") || !shown(e)) continue;
@@ -41,6 +41,8 @@ function collect() {
       hidden ||= q.overflow !== "visible" && p.offsetWidth <= 1 && p.offsetHeight <= 1;
     }
     if (hidden) continue;
+    gradient ||= !!svg && s.fill.startsWith("url(");
+    owners.push(e);
     const c = rgba(svg ? s.fill : s.webkitTextFillColor);
     texts.push({ text: text.slice(0, 40), boxes, size: parseFloat(s.fontSize) * (Math.abs(scale - 1) < .03 ? 1 : scale), bold: +s.fontWeight >= 700, color: c.slice(0, 3), alpha: alpha * c[3] / 255, gradient, svg: !!svg, off: !!e.closest(":disabled,[aria-disabled=true]"), ruby: !!e.closest("rt") });
   }
@@ -63,45 +65,49 @@ function collect() {
     return r && { text: (e.getAttribute("aria-label") || e.innerText || e.labels?.[0]?.innerText || e.type || e.tagName).trim().slice(0, 40), w, h };
   }).filter(Boolean);
   // What lies on top of a text or a picture. The page has to fit in the window, as a slide does
-  const solid = (e) => {
-    if (e.matches("img,video,canvas")) return true;
-    if (e.closest("text")) return false;  // Boxes of neighbouring lines in a chart touch
-    const q = getComputedStyle(e), svg = e.closest("svg") && e.localName !== "svg";
-    let alpha = rgba(svg ? q.fill : q.backgroundColor)[3] / 255 * (svg ? +q.fillOpacity : 1);
+  const all = document.head.appendChild(document.createElement("style"));
+  all.textContent = "*{pointer-events:auto!important}";
+  // 2: hides what is below, 1: may be clear in places, 0: does not hide it
+  const cover = (e) => {
+    if (e.closest("text")) return 0;
+    const q = getComputedStyle(e), svg = e.closest("svg") && e.localName !== "svg", own = svg ? q.fill : q.backgroundColor;
+    let alpha = e.matches("img,video,canvas,image") || own.startsWith("url(") ? 1 : rgba(own)[3] / 255 * (svg ? +q.fillOpacity : 1);
     for (let p = e; p; p = p.parentElement) alpha *= +getComputedStyle(p).opacity;
-    return alpha > .5;
+    if (alpha <= .5) return 0;
+    return e.matches("canvas,image") || e.matches("img") && !/^data:image\/jpeg|\.jpe?g$/i.test(e.src) ? 1 : 2;
   };
-  const above = (e, x, y) => {
+  const above = (e, x, y, inside) => {
     for (const top of document.elementsFromPoint(x, y)) {
-      if (top === e || top.contains(e) || e.contains(top)) return null;
-      if (solid(top)) return top;
+      if (top === e || top.contains(e) || inside && e.contains(top)) return null;
+      if (cover(top)) return top;
     }
     return null;
   };
   const name = (e) => (e.getAttribute("aria-label") || e.getAttribute("alt") || e.textContent).replace(/\s+/g, " ").trim().slice(0, 24) || e.localName;
-  const covered = [], look = (e, r, kind, columns) => {
-    for (const fy of [.2, .5, .8, .97]) for (const fx of columns) {
-      const top = above(e, r.left + r.width * fx, r.top + r.height * fy);
-      if (top) { covered.push({ kind, text: name(e), by: name(top) }); return true; }
+  const covered = [];
+  // The ink of a line is lower than its box, which reaches into the next line
+  const ink = (t) => t.boxes.map(([x, y, w, h]) => { const H = Math.min(h, .8 * t.size); return [x - scrollX, y - scrollY + (h - H) / 2, w, H]; });
+  texts.forEach((t, i) => {
+    if (t.ruby) return;
+    for (const [x, y, w, h] of ink(t)) for (let at = Math.min(w, t.size) / 2; at < w; at += t.size) for (const fy of [.15, .5, .85]) {
+      const top = above(owners[i], x + at, y + h * fy);
+      if (top) return covered.push({ kind: cover(top) === 2 ? "text" : "maybe", text: t.text.slice(0, 24), by: name(top) });
     }
-    return false;
-  };
-  for (const e of document.querySelectorAll("body *")) {
-    if (e.closest("script,style,title,desc") || !shown(e)) continue;
-    if (e.matches("img,video,canvas,svg")) { look(e, e.getBoundingClientRect(), "picture", [.03, .25, .5, .75, .97]); continue; }
-    for (const n of e.childNodes) {
-      if (e.closest("rt,text")) break;
-      if (n.nodeType !== Node.TEXT_NODE || !n.textContent.trim()) continue;
-      const range = document.createRange(); range.selectNodeContents(n);
-      if ([...range.getClientRects()].some((r) => r.width > 1 && r.height > 1 && look(e, r, "text", [.05, .5, .95]))) break;
+  });
+  for (const e of document.querySelectorAll("img,video,canvas,svg")) {
+    if (!shown(e) || e.closest("svg") !== e && e.closest("svg")) continue;
+    const r = e.getBoundingClientRect();
+    search: for (const fy of [.03, .25, .5, .75, .97]) for (const fx of [.03, .25, .5, .75, .97]) {
+      const top = above(e, r.left + r.width * fx, r.top + r.height * fy, true);
+      if (top) { covered.push({ kind: "picture", text: name(e), by: name(top) }); break search; }
     }
   }
-  // Two texts on one place, with nothing filled between them
-  const lines = texts.filter((t) => !t.svg && !t.ruby);
+  // Two texts on one place, with nothing filled between them. The same text twice is an outline
+  const lines = texts.filter((t) => !t.ruby).map((t) => ({ text: t.text.slice(0, 24), ink: ink(t) }));
   lines.forEach((a, i) => lines.slice(i + 1).forEach((b) => {
-    const hit = a.boxes.some(([x, y, w, h]) => b.boxes.some(([X, Y, W, H]) => Math.min(x + w, X + W) - Math.max(x, X) > 4 && Math.min(y + h, Y + H) - Math.max(y, Y) > .4 * Math.min(h, H)));
-    if (hit) covered.push({ kind: "texts", text: a.text.slice(0, 24), by: b.text.slice(0, 24) });
+    if (a.text !== b.text && a.ink.some(([x, y, w, h]) => b.ink.some(([X, Y, W, H]) => Math.min(x + w, X + W) - Math.max(x, X) > 4 && Math.min(y + h, Y + H) - Math.max(y, Y) > .3 * Math.min(h, H)))) covered.push({ kind: "texts", text: a.text, by: b.text });
   }));
+  all.remove();
   // As written too, because the browser turns a relative link into one to this computer
   const links = [...document.querySelectorAll("a")].map((a) => a.getAttribute("href") ?? a.getAttribute("xlink:href")).filter(Boolean)
     .map((href) => [href, URL.canParse(href, document.baseURI) ? new URL(href, document.baseURI).href : null]);

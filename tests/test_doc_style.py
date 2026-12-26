@@ -195,23 +195,50 @@ class CommandTest(unittest.TestCase):
         self.assertNotIn('測っていないスライド', out)
         self.assertIn('2 枚より後にも', short)
 
-    def test_a_slide_with_something_on_top(self) -> None:
-        box = 'position:absolute;left:0;width:900px;height:120px'
-        code, out = self.run_on(
-            'slides', f"""<style>p{{display:none}}div{{font-size:40px}}</style>
-            <div style="{box};top:0">hidden words</div><div style="{box};top:30px;background:#ffc">a note</div>
-            <div style="{box};top:200px">free words</div><div style="{box};top:200px"></div>
-            <svg style="{box};top:400px" aria-label="a chart"><text y="30">upper line</text>
-              <text y="45">lower line</text></svg>
-            <div style="{box};top:500px;background:#ffc">last note</div>
-            <div style="{box};top:700px">long table</div><div style="{box};top:710px">page number</div>""", '-n', '1')
-        self.assertEqual(code, 1)
-        ng, look = out.split('要確認')
-        self.assertIn('「hidden words」が「a note」に隠れている', ng)
-        self.assertIn('「a chart」が「last note」に隠れている', look)
-        self.assertIn('「long table」が「page number」と重なっている', look)
-        for free in ('「free words」が', '「upper line」が'):
-            self.assertNotIn(free, out)
+    def slides(self, *bodies: str) -> list[str]:
+        """Return what the command says about each body, all in one run of Chrome."""
+        page = """<style>p{display:none}body>*{position:absolute;left:0;width:900px;font-size:40px}
+            i{position:absolute;background:#ffc}</style>"""
+        page += ''.join(f'<template>{body}</template>' for body in bodies)
+        page += """<script>const all = document.querySelectorAll("template"), n = parseInt(location.hash.slice(1));
+            document.body.append(all[Math.min(n, all.length) - 1].content.cloneNode(true));</script>"""
+        out = self.run_on('slides', page, '-n', str(len(bodies)))[1]
+        return re.split(r'\n?\d+ 枚目: ', out)[1:]
+
+    def test_hidden_text(self) -> None:
+        cases = (
+            ('<div>words</div><div style="background:#ffc">a note</div>', '「words」が「a note」に隠れている'),
+            ('<div>own words<i style="inset:0"></i></div>', '「own words」が「i」に隠れている'),
+            ('<div>words</div><i style="left:0;height:50px;pointer-events:none"></i>', '「words」が「i」に隠れている'),
+            ('<div>a long line of words</div><i style="left:110px;width:70px;height:50px"></i>', '「i」に隠れている'),
+            ('<svg><linearGradient id="g"><stop stop-color="red"/></linearGradient><text y="40">label</text>'
+             '<rect width="300" height="60" fill="url(#g)"/></svg>', '「label」が「rect」に隠れている'),
+        )
+        for (body, line), out in zip(cases, self.slides(*(body for body, _ in cases)), strict=True):
+            self.assertIn(line, out.split('要確認')[0], body)
+
+    def test_places_to_look_at(self) -> None:
+        cases = (
+            ('<div>words</div><canvas height="60"></canvas>', '「words」が「canvas」に隠れているかもしれない'),
+            ('<svg aria-label="chart"></svg><div style="background:red">tip</div>', '「chart」が「tip」に隠れている'),
+            ('<div>table</div><div style="top:10px">page</div>', '「table」が「page」と重なっている'),
+            ('<svg><text y="40">one</text><text y="42" x="9">two</text></svg>', '「one」が「two」と重なっている'),
+        )
+        for (body, line), out in zip(cases, self.slides(*(body for body, _ in cases)), strict=True):
+            self.assertIn(line, out, body)
+            self.assertNotIn('NG', out, body)
+
+    def test_free_text(self) -> None:
+        rows = ''.join(f'<div style="background:#ffc">row {n}</div>' for n in range(4))
+        bodies = (
+            f'<div style="line-height:1.2">{rows}</div>',
+            '<div>words</div><div style="height:60px"></div>',
+            '<div>words</div><canvas height="60" style="opacity:0"></canvas>',
+            '<svg><text y="40">upper</text><text y="80">lower</text></svg>',
+            '<div style="height:60px;background:#ffc"></div><div style="pointer-events:none">label</div>',
+        )
+        for body, out in zip(bodies, self.slides(*bodies), strict=True):
+            self.assertNotRegex(out, '隠れている|重なっている', body)
 
     def test_what_the_page_hides(self) -> None:
         code, out = self.run_on(
@@ -257,31 +284,51 @@ class CommandTest(unittest.TestCase):
     'needs Chrome, Node, ffmpeg, fontTools and Noto Sans CJK')
 class SlideTemplateTest(unittest.TestCase):
 
+    def setUp(self) -> None:
+        self.dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.deck = Path(shutil.copytree(SCRIPT.parent / 'slide', self.dir / 'deck'))
+        self.out = self.dir / 'out.html'
+
+    def build(self, body: str) -> subprocess.CompletedProcess:
+        page = self.deck / 'index.html'
+        page.write_text(page.read_text().replace('</table></div>', f'</table>{body}</div>'))
+        return subprocess.run([sys.executable, self.deck / 'build.py', page, self.out],
+                              capture_output=True,
+                              text=True,
+                              check=False)
+
+    def movie(self, name: str, rate: int) -> None:
+        subprocess.run([
+            'ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', f'color=red:s=640x360:d=2:r={rate}', self.deck / name
+        ],
+                       check=True)
+
     def test_the_template_becomes_one_file_that_passes(self) -> None:
-        template = SCRIPT.parent / 'slide'
-        with tempfile.TemporaryDirectory() as d:
-            deck = Path(shutil.copytree(template, Path(d) / 'deck'))
-            subprocess.run(
-                ['ffmpeg', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=red:s=320x180:d=0.5', deck / 'a.mp4'],
-                check=True)
-            Image.new('RGB', (32, 18), 'blue').save(deck / 'b.png')
-            page = deck / 'index.html'
-            page.write_text(page.read_text().replace(
-                '</table></div>', '</table><video src="a.mp4" muted loop playsinline aria-label="movie"></video>'
-                '<img src="b.png" alt="picture"></div>'))
-            out = Path(d) / 'out.html'
-            subprocess.run([sys.executable, deck / 'build.py', page, out], check=True, capture_output=True)
-            text = out.read_text()
-            self.assertEqual(re.findall(r'(?:src|href)="(?!data:|#)[^"]*"', re.sub(r'&lt;.*?&gt;', '', text)), [])
-            self.assertIn('<img class="still" src="data:image/jpeg', text)
-            self.assertIn('font/woff2', text)
-            shutil.rmtree(deck)
-            r = subprocess.run([sys.executable, SCRIPT, 'slides', out, '-n', '5', '--no-links'],
-                               capture_output=True,
-                               text=True,
-                               timeout=90,
-                               check=False)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.movie('a.mp4', 10)
+        self.movie('slow.mp4', 1)
+        Image.new('RGB', (32, 18), 'blue').save(self.deck / 'b.png')
+        r = self.build("""<video src="a.mp4" class="x" width="160" muted loop aria-label="movie"></video>
+            <video muted><source src='slow.mp4'></video><img src='b.png' alt="picture"><!-- <img src="secret.png"> -->
+            <svg width="40" height="20"><image href="b.png" width="32" height="18"/></svg>
+            <i style="background:url(b.png)"></i>""")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = self.out.read_text()
+        for outside in ('src="a.mp4', 'slow.mp4', 'b.png', 'secret', '<!--'):
+            self.assertNotIn(outside, text)
+        self.assertRegex(text, r'<img class="still x" width="160" src="data:image/jpeg[^>]* alt="movie">')
+        shutil.rmtree(self.deck)
+        r = subprocess.run([sys.executable, SCRIPT, 'slides', self.out, '-n', '5', '--no-links'],
+                           capture_output=True,
+                           text=True,
+                           timeout=90,
+                           check=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_what_stays_outside_is_an_error(self) -> None:
+        r = self.build('<img src="https://example.com/a.png"><iframe src="b.html"></iframe>')
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('https://example.com/a.png\n  b.html', r.stderr)
+        self.assertFalse(self.out.exists())
 
 
 if __name__ == '__main__':

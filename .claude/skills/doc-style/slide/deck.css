@@ -8,6 +8,7 @@ p,h1,h2,ol,ul,dl,dd,dt,figure{margin:0;padding:0}
 ol,ul{list-style:none}
 img,video,svg{display:block;max-width:100%}
 svg{overflow:visible}
+code,pre,kbd{font-family:inherit}  /* build.py embeds one font */
 svg text{font-family:inherit;fill:var(--ink)}
 a{color:var(--main);text-underline-offset:4px}
 button{font:inherit;cursor:pointer}
@@ -49,7 +50,7 @@ h2{font-size:43px;font-weight:700;line-height:1.35;white-space:nowrap;border-bot
 /* Tables: .top and .low mark the values that stand out; add a word or a sign too */
 table{border-collapse:collapse;width:100%;font-size:32px;line-height:1.35}
 th,td{border-bottom:1px solid var(--mute);padding:10px 16px 10px 0;text-align:left;vertical-align:top;font-weight:400}
-thead th{font-size:.8em;color:var(--sub);border-bottom:2px solid var(--ink)}
+thead th{font-size:24px;color:var(--sub);border-bottom:2px solid var(--ink)}
 table.fine{font-size:26px}  /* only on the pages of details at the end */
 tbody th{font-weight:700;white-space:nowrap}
 .r{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -62,7 +63,9 @@ nav.move button:last-child{right:14px}
 nav.move button:hover{background:#d6e6f8}
 nav.move button:disabled{visibility:hidden}
 #stage:has(.cover.on) nav.move button{background:none;color:#fff}
-.still,.turn{display:none}
+/* build.py puts a still picture after each movie, with the same class and style. Give a size to a class, not to "video" */
+.still{display:none!important}
+.turn{display:none}
 
 /* A phone held upright shows all slides in one column */
 html:has(body.list){overflow-x:hidden;scroll-padding-top:40px}
@@ -83,5 +86,5 @@ html,body{height:auto;overflow:visible!important;background:none}
 section{display:block;position:relative;inset:auto;width:1280px;height:720px;zoom:1!important;margin:0!important;break-after:page;overflow:hidden}
 section:last-of-type{break-after:auto}
 nav.move,.turn,video:has(+.still){display:none!important}
-.still{display:block}
+.still{display:block!important}
 }
