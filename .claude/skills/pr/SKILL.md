@@ -1,6 +1,7 @@
 ---
 name: pr
 description: 現在の作業ブランチのコミット済み変更で GitHub PR を作成する。ユーザーが「PR を作って」「プルリクを出して」と依頼した時、または `/pr` と入力した時に使用する。
+disable-model-invocation: true
 ---
 
 # PR 作成スキル

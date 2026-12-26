@@ -86,6 +86,7 @@ flowchart TD
 |---|---|---|
 | `bash_guard.py` | ツールを使う前 | 実機側でのビルドと worktree を常に拒否する。離席モードでは、さらに下の表のものを拒否する |
 | `memory_sync.py` | 開始、指示、編集、終了 | `~/ai-memory` を取り込み、送り出す。増えたメモを文脈に差し込む |
+| `skill_redirect.py` | スキルを呼ぶ前 | brainstorming を断り、代わりにグリリングを呼ぶよう伝える |
 | `reask_on_message.py` | 質問（AskUserQuestion）を出している間 | ほかのセッションから連絡が届いたら、質問を一度閉じる。セッションは連絡を読んで聞き直す |
 | `session_title_prefix.py` | 指示、終了 | セッション名の先頭に作業フォルダを付ける |
 | `migrate_history.sh` | 開始 | 古いフォルダ別の履歴を共通フォルダへ移す |
@@ -116,13 +117,17 @@ flowchart TD
 | `handoff.md` | 引き継ぎメモの書き方 |
 | `growing-rules.md` | 直された進め方を、ルールに書き足す |
 | `answer-format.md` | 返答は表と図を多めに、文は短く |
+| `github-posts.md` | PR の書き方（試用中。`pr` スキルの代わり） |
+| `grilling.md` | 設計や実験の前に、決めることを質問で詰める |
+| `writing.md` | AI らしい言い回しを避ける |
 
 | スキル（`skills/`） | 使う時 |
 |---|---|
 | `patrol` | パトロールのセッション |
 | `away` | 「外出するから自走しといて」など |
 | `pr-review` | ほかの人の PR のレビュー |
-| `pr`、`issue`、`commit` | PR、issue、コミットを作る |
+| `issue`、`commit` | issue、コミットを作る |
+| `pr` | `/pr` と打った時だけ（PR は `rules/github-posts.md` で書く。試用中） |
 | `codex-consult` | Codex に相談する |
 | `doc-style` | 人に渡す PDF、スライド、Web を作り、渡す前に確かめる |
 
@@ -144,7 +149,8 @@ flowchart TD
 |---|---|---|---|
 | ルールを育てる | 対話中、ユーザーに直された時、同じ失敗を 2 回した時 | CLAUDE.md、ルール、スキルにその場で書き足してコミットする | `rules/growing-rules.md` |
 | パトロールの週次の見直し | 月曜 7:40 | 記録を数えて律速を 1 つ挙げ、パラメータを変える | `skills/patrol/` の 5 |
-| 期限付きの試行 | 決めた期限まで | 例: 実装の後のレビューを Codex と Claude で比べる（12/27 に決める） | `rules/implementation.md` |
+| 期限付きの試行 | 決めた期限まで | PR をルール 1 枚で書く形と、グリリング（2027-01-18 に決める） | `rules/github-posts.md`、`rules/grilling.md` |
+| 先の日付の作業 | メモの `patrol_due` の日 | パトロールが朝に始め、結果を通知とタスクボードに出す | `rules/handoff.md` |
 
 ```
 記録を数える ─▶ 律速を 1 つ挙げる ─▶ 変える ─▶ 1 週間試す ─▶ 次の週報で採るか戻すか
