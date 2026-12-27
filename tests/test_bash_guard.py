@@ -496,6 +496,8 @@ class ConfigTest(Case):
                 '~/.claude/settings.json',
                 '/home/u/.claude/hooks/bash_guard.py',
                 '/home/u/dotfiles/.claude/CLAUDE.md',
+                '/home/u/dotfiles/.claude/reference/root.md',
+                '/home/u/dotfiles/.claude/reference/build.md',
                 '/home/u/dotfiles/.config/systemd/user/claude-patrol.service',
                 '/home/u/work/repo/.claude/settings.json',
                 '/home/u/dotfiles/.claude/skills/patrol/pending_review.py',

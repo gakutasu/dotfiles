@@ -48,7 +48,7 @@ flowchart LR
 | Codex | 各 PC | 相談役（読むだけ）。設定は Claude から写す | `skills/codex-consult/`、`lib/codex_sync.py` |
 | ai-memory | GitHub と各 PC の `~/ai-memory` | メモリと引き継ぎメモを PC 間で共有する | [lib/memsync](../lib/memsync/README.md) |
 | タスクボード | claude.ai の Artifact | ユーザーのタスクの一覧。朝に見る | `rules/task-board.md` |
-| routine | claude.ai のクラウド | 平日 8〜22 時の毎時、GitHub と Slack の変化をボードに写す | `rules/task-board.md` |
+| routine | claude.ai のクラウド | 平日 8〜22 時の毎時、GitHub と Slack の変化をボードに写す | `reference/task-board-sync.md` |
 
 ## パトロールの 1 日
 
@@ -112,7 +112,7 @@ flowchart TD
 |---|---|
 | `implementation.md` | 実装は最初に 1 回合意し、あとは止まらない。別の文脈でレビューする |
 | `task-execution.md` | サブエージェントに任せる時と任せない時 |
-| `model-routing.md` | どの作業にどのモデルを使うか。利用率のしきい値 |
+| `model-routing.md` | どの作業にどのモデルを使うか |
 | `codex-consult.md` | Codex に相談する場面 |
 | `task-board.md` | タスクボードの更新の仕方 |
 | `handoff.md` | 引き継ぎメモの書き方 |
@@ -123,6 +123,17 @@ flowchart TD
 | `writing.md` | AI らしい言い回しを避ける |
 | `readme.md` | README と、リポジトリの中の文書の書き方 |
 | `sessions.md` | ほかのセッションとの相談、引き渡し |
+
+`rules/` は、会話のたびに全部読まれる。いつも要らない手順は `reference/` に置き、使う前に読む。
+
+| 手順（`reference/`） | 読む時 |
+|---|---|
+| `build.md` | ビルドの前 |
+| `root.md` | root 権限のコマンドの前 |
+| `usage-limits.md` | パトロール、離席中の自走、週次の見直し |
+| `review-compare.md` | 実装の後、Claude と Codex のレビューを比べる時 |
+| `handoff-due.md` | 先の日付の作業をパトロールに任せる時 |
+| `task-board-sync.md` | タスクボードをすぐ同期する時、同期の規則を変える時 |
 
 | スキル（`skills/`） | 使う時 |
 |---|---|
@@ -145,7 +156,7 @@ flowchart TD
 
 セッションの既定のモデルは、PC 全体の設定 `etc/claude-code/managed-settings.d/50-defaults.json`（`opus`）が `settings.json` より優先される。前者は `modules/claude/setup.sh` が root で入れる。
 
-利用率は `python3 ~/.claude/hooks/usage.py --line` で読む。枠が埋まってくると、パトロールと離席中の自走は新しい作業を始めない（`rules/model-routing.md`）。
+利用率は `python3 ~/.claude/hooks/usage.py --line` で読む。枠が埋まってくると、パトロールと離席中の自走は新しい作業を始めない（`reference/usage-limits.md`）。
 
 ## 自分で直す仕組み
 
@@ -154,7 +165,7 @@ flowchart TD
 | ルールを育てる | 対話中、ユーザーに直された時、同じ失敗を 2 回した時 | CLAUDE.md、ルール、スキルにその場で書き足してコミットする | `rules/growing-rules.md` |
 | パトロールの週次の見直し | 月曜 7:40 | 記録を数えて律速を 1 つ挙げ、パラメータを変える | `skills/patrol/` の 5 |
 | 期限付きの試行 | 決めた期限まで | PR をルール 1 枚で書く形と、グリリング（2027-01-18 に決める） | `rules/github-posts.md`、`rules/grilling.md` |
-| 先の日付の作業 | メモの `patrol_due` の日 | パトロールが朝に始め、結果を通知とタスクボードに出す | `rules/handoff.md` |
+| 先の日付の作業 | メモの `patrol_due` の日 | パトロールが朝に始め、結果を通知とタスクボードに出す | `reference/handoff-due.md` |
 
 ```
 記録を数える ─▶ 律速を 1 つ挙げる ─▶ 変える ─▶ 1 週間試す ─▶ 次の週報で採るか戻すか

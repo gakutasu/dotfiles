@@ -100,6 +100,8 @@ CONFIG_PATHS = (
     '~/dotfiles/.claude/hooks/',
     '~/dotfiles/.claude/settings.json',
     '~/dotfiles/.claude/CLAUDE.md',
+    '~/dotfiles/.claude/reference/build.md',
+    '~/dotfiles/.claude/reference/root.md',
     '~/dotfiles/.local/bin/claude-patrol.sh',
     '~/dotfiles/.config/systemd/user/',
     '~/.local/bin/claude-patrol.sh',

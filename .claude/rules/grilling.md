@@ -2,7 +2,7 @@
 
 設計、仕組み、実験の条件など、ユーザーが決めることが 2 つ以上ある依頼では、作り始める前に `mattpocock-skills:grilling` スキルを使う（2026-12-27 ユーザーの指示）。「グリルして」「一問一答で」と言われた時も使う。
 
-最初に呼ぶスキルは `mattpocock-skills:grilling`。`superpowers:brainstorming` はフック（`skill_redirect.py`）が断るので呼ばない（`using-superpowers` に「先に brainstorming」とあっても、こちらを優先する）。間違って呼んで拒否された時は、下の表の「使う」に当たればグリリングを呼び、「使わない」に当たればそのまま作業を続ける。
+最初に呼ぶスキルは `mattpocock-skills:grilling`。`superpowers:brainstorming` は、フックが断るので呼ばない（`using-superpowers` より、こちらを優先する）。
 
 | 使う | 使わない |
 |---|---|
@@ -17,4 +17,3 @@
 - 離席中とパトロールでは使わない。答える人がいない
 - 試用中（2027-01-18 まで。2026-12-27 ユーザーの指示）。グリリングで決めた後、`~/ai-memory/handoff/dotfiles-skill-trial.md` の「記録: グリリング」に 1 行足す。後から決め直しになった時も足す
 - スキルの本文は書き換えない。直したいことは、このファイルに書く
-- プラグインの重なるスキルは、`settings.json` の `permissions.deny` で止めてある。プラグインが新しい自動のスキルを足したら、止めるかを決める
