@@ -32,4 +32,6 @@ ROS_DISTRO=<名前> sh ~/dotfiles/setup.sh ros2
 | `rtop` | ROS のノード名が出る htop |
 | `roskill` | 自分の ROS と Gazebo のプロセスをすべて止める。3 秒待っても残るものは強制終了 |
 
+新しい端末は、最後に `cb`、`cbt`、`rossource` を使ったワークスペースを読み込む（記録は `~/.local/state/ros_ws`。無ければ `~/ros`）。実機を sshfs でマウントした場所は記録しない。
+
 パッケージ名は Tab で補完できる（`cb`、`rosclean`、`colcon_cd`、`rosdep keys`）。

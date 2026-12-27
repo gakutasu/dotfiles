@@ -1,7 +1,10 @@
 #!/usr/bin/sh
 
-# ROS2 default workspace path
-ROS_WS=~/ros
+# Workspace for new terminals: the last one used with cb, cbt or rossource
+_ros_ws_file=${XDG_STATE_HOME:-$HOME/.local/state}/ros_ws
+ROS_WS=
+[ -f "$_ros_ws_file" ] && read -r ROS_WS <"$_ros_ws_file"
+[ -d "$ROS_WS" ] || ROS_WS=~/ros
 export _colcon_cd_root=$ROS_WS
 # A built workspace loads /opt/ros by itself.
 [ -f "$ROS_WS/install/setup.bash" ] && source "$ROS_WS/install/setup.bash"
@@ -63,6 +66,14 @@ find_ros_workspace_root() {
     return 1
 }
 
+# Only from a terminal, so that builds by scripts and Claude change nothing, and
+# not over sshfs, where new terminals would hang while the robot is away.
+_remember_ros_ws() {
+    [[ $- == *i* ]] || return 0
+    [ "$(findmnt -no FSTYPE -T "$1")" = fuse.sshfs ] && return 0
+    mkdir -p "${_ros_ws_file%/*}" && printf '%s\n' "$1" >"$_ros_ws_file"
+}
+
 # rossource: source install/setup.bash of the current workspace
 rossource() {
     local ws
@@ -70,6 +81,7 @@ rossource() {
     if [ -f "$ws/install/setup.bash" ]; then
         source "$ws/install/setup.bash"
         echo "Sourced $ws/install/setup.bash"
+        _remember_ros_ws "$ws"
     else
         echo -e "\e[31m$ws/install/setup.bash not found.\e[0m"
     fi
