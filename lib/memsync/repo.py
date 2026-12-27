@@ -25,9 +25,13 @@ from .config import GIT_TIMEOUT
 
 ENTRY = Path(__file__).resolve().parents[2] / '.claude' / 'hooks' / 'memory_sync.py'
 UPSTREAM = f'origin/{BRANCH}'
-INDEX = 'memory/MEMORY.md'
 SCP_LIKE = re.compile(r'^([\w.-]+@)?[\w.-]+(?=:(?!//))')
 LINK_TARGET = re.compile(r'^\s*[-*]\s*\[[^\]]*\]\(([^)]+)\)')
+
+
+def _is_index(rel: str) -> bool:
+    folder, _, name = rel.rpartition('/')
+    return folder == 'memory' and index.is_index(name)
 
 
 class SyncError(Exception):
@@ -281,7 +285,7 @@ def resolve_conflicts(ctx: Ctx, keep_worktree: bool = False) -> list[str]:
         if ours is None and theirs is None:
             git(ctx, 'rm', '-q', '--cached', '--ignore-unmatch', '--', rel)
             continue
-        if ours is not None and theirs is not None and rel == INDEX:
+        if ours is not None and theirs is not None and _is_index(rel):
             lines = dict.fromkeys((ours + b'\n' + theirs).decode('utf-8', 'replace').splitlines())
             path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
         elif ours is not None and theirs is not None:
@@ -332,21 +336,27 @@ def _merge(ctx: Ctx, result: SyncResult) -> None:
     state.log(ctx, f"conflict: kept local versions as {', '.join(result.conflicts) or '(none)'}")
 
 
-def _tidy_index(ctx: Ctx, base: str | None) -> None:
-    path = ctx.repo / INDEX
+def _tidy_indexes(ctx: Ctx, base: str | None) -> None:
+    on_disk = {p.name for p in ctx.memory.iterdir()} if ctx.memory.is_dir() else set()
+    gone = set()
+    if base:
+        tracked = git(ctx, 'ls-tree', '--name-only', '-z', base, 'memory/', check=False).stdout
+        gone = {Path(name).name for name in tracked.split('\0') if name} - on_disk
+    for name in sorted(filter(index.is_index, on_disk)):
+        _tidy_index(ctx, f'memory/{name}', base, on_disk, gone)
+
+
+def _tidy_index(ctx: Ctx, rel: str, base: str | None, on_disk: set[str], gone: set[str]) -> None:
+    path = ctx.repo / rel
     try:
         read_at = path.stat().st_mtime_ns
         text = path.read_text(encoding='utf-8')
     except OSError:
         return
-    on_disk = {p.name for p in ctx.memory.iterdir()}
     base_text = None
-    gone = set()
     if base:
-        shown = git(ctx, 'show', f'{base}:{INDEX}', check=False)
+        shown = git(ctx, 'show', f'{base}:{rel}', check=False)
         base_text = shown.stdout if shown.returncode == 0 else None
-        tracked = git(ctx, 'ls-tree', '--name-only', '-z', base, 'memory/', check=False).stdout
-        gone = {Path(name).name for name in tracked.split('\0') if name} - on_disk
     # Only a file git has seen deleted counts as missing: the line of a memory
     # that is being written right now may be ahead of its file.
     targets = {m.group(1) for m in map(LINK_TARGET.match, text.splitlines()) if m}
@@ -356,7 +366,7 @@ def _tidy_index(ctx: Ctx, base: str | None) -> None:
         if path.stat().st_mtime_ns != read_at:
             return
         path.write_text(tidy, encoding='utf-8')
-        git(ctx, 'add', '--', INDEX)
+        git(ctx, 'add', '--', rel)
         git(ctx, 'commit', '-q', '-m', 'sync: tidy index')
 
 
@@ -376,7 +386,7 @@ def _sync_locked(ctx: Ctx, result: SyncResult) -> None:
                 base = git(ctx, 'merge-base', 'HEAD', UPSTREAM, check=False).stdout.strip()
                 _merge(ctx, result)
                 result.pulled = True
-                _tidy_index(ctx, base)
+                _tidy_indexes(ctx, base)
         elif has_upstream(ctx):
             git(ctx, 'checkout', '-q', '-B', BRANCH, UPSTREAM)
             result.pulled = True

@@ -88,9 +88,29 @@ class NotesTest(LocalCase):
 
     def test_index_and_done_are_not_in_the_snapshot(self) -> None:
         write(self.ctx, 'memory/MEMORY.md', 'x\n')
+        write(self.ctx, 'memory/index-albion.md', 'x\n')
         write(self.ctx, 'handoff/done/old.md', HO)
         write(self.ctx, 'memory/notes.txt', 'x\n')
         self.assertEqual(notes.snapshot(self.ctx), {})
+
+    def test_project_index_is_read_only_in_its_folders(self) -> None:
+        for name, paths in (('albion', 'albion, albion_robot'), ('pochi', 'pochi')):
+            write(self.ctx, f'memory/index-{name}.md',
+                  f'<!-- paths: {paths} -->\n\n## {name}\n- [x]({name}-x.md) — x\n')
+        write(self.ctx, 'memory/index-none.md', '## none\n- [x](none-x.md) — x\n')
+        for cwd in ('albion/src/door', 'albion_robot'):
+            out = '\n'.join(notes.project_index(self.ctx, self.ctx.home / cwd))
+            self.assertIn('memory/index-albion.md', out)
+            self.assertIn('(albion-x.md)', out)
+            self.assertNotIn('paths:', out)
+            self.assertNotIn('pochi', out)
+            self.assertNotIn('none', out)
+        for cwd in ('', 'dotfiles'):
+            self.assertEqual(notes.project_index(self.ctx, self.ctx.home / cwd), [])
+
+    def test_a_conflict_copy_of_an_index_shows_up(self) -> None:
+        write(self.ctx, 'memory/index-albion.conflict-main.md', 'x\n')
+        self.assertEqual(notes.conflict_copies(self.ctx), ['memory/index-albion.conflict-main.md'])
 
     def test_handoff_list_filters_by_cwd(self) -> None:
         write(self.ctx, 'handoff/albion-door.md', HO)

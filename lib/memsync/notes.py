@@ -8,8 +8,11 @@ import re
 
 from .config import Ctx
 from .config import MAX_LINES
+from .index import is_index
 
 CONFLICT = re.compile(r'\.conflict-[^/]+?(?=\.[^./]+$)')
+# One line, not front matter: merging two versions of an index drops repeated lines such as "---".
+INDEX_PATHS = re.compile(r'<!-- paths: (.+?) -->\n*')
 LIST_HEADER = '未完了の引き継ぎメモ（~/ai-memory/handoff/）。作業を続ける時は、該当するメモを先に読む:'
 CHANGES_HEADER = '前回から増えた・変わったメモ（~/ai-memory/）:'
 
@@ -56,14 +59,15 @@ def _read_meta(path: Path) -> dict:
         return {}
 
 
-def _scan(folder: Path, prefix: str, skip: tuple[str, ...] = ()) -> dict[str, list[int]]:
+def _scan(folder: Path, prefix: str) -> dict[str, list[int]]:
     out = {}
     try:
         entries = list(os.scandir(folder))
     except OSError:
         return out
     for entry in entries:
-        if not entry.name.endswith('.md') or entry.name in skip:
+        if not entry.name.endswith('.md') or prefix == 'memory' and is_index(
+                entry.name) and not CONFLICT.search(entry.name):
             continue
         try:
             if not entry.is_file():
@@ -76,7 +80,7 @@ def _scan(folder: Path, prefix: str, skip: tuple[str, ...] = ()) -> dict[str, li
 
 
 def snapshot(ctx: Ctx) -> dict[str, list[int]]:
-    return {**_scan(ctx.memory, 'memory', skip=('MEMORY.md',)), **_scan(ctx.handoff, 'handoff')}
+    return {**_scan(ctx.memory, 'memory'), **_scan(ctx.handoff, 'handoff')}
 
 
 def conflict_line(rel: str) -> str:
@@ -160,6 +164,23 @@ def matches(paths: list[str], cwd: Path, home: Path) -> bool:
         if path == cwd or path in cwd.parents or cwd in path.parents:
             return True
     return False
+
+
+def project_index(ctx: Ctx, cwd: Path) -> list[str]:
+    """Return each index-<project>.md whose first line, <!-- paths: a, b -->, matches the working folder."""
+    lines = []
+    if cwd == ctx.home:
+        return lines
+    for path in sorted(ctx.memory.glob('index-*.md')):
+        try:
+            text = path.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        paths = INDEX_PATHS.match(text)
+        if paths and not CONFLICT.search(path.name) and matches(re.split(r',\s*', paths[1]), cwd, ctx.home):
+            body = text[paths.end():].strip()
+            lines += [f'このフォルダのメモリの索引（~/ai-memory/memory/{path.name}）:', *body.split('\n'), '']
+    return lines
 
 
 def handoff_list(ctx: Ctx, cwd: Path) -> list[str]:

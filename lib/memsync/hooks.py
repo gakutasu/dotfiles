@@ -25,8 +25,8 @@ REWAKE_MESSAGE = """自動追記: 返答から 10 分、次の指示が無い。
 CODEX_INTRO = ('AI のメモリ（~/ai-memory/memory/、Claude Code と共有）。下は索引 MEMORY.md。'
                '今の作業に関係する行があれば、そのファイルを読んでから始める。')
 CODEX_RULES = """メモリを書く時: ~/ai-memory/memory/<短い名前>.md に 1 ファイル 1 事実で書き、\
-MEMORY.md の該当するプロジェクトの見出しの下に 1 行（`- [題](ファイル名.md) — 要点`、約 40 文字まで）を足す\
-（合う見出しが無ければ作る）。\
+索引に 1 行（`- [題](ファイル名.md) — 要点`、約 40 文字まで）を足す。\
+index-<プロジェクト>.md があるプロジェクトはそこへ、ほかは MEMORY.md の合う見出しの下へ（無ければ作る）。\
 ファイルの先頭は既存のファイルと同じ frontmatter\
 （name、description、metadata.type は user / feedback / project / reference）。\
 次のセッションでも効く事実だけを書く。\
@@ -92,14 +92,20 @@ def _failure_lines(ctx: Ctx, session: dict, g: dict, now: float) -> list[str]:
 def _index_lines(ctx: Ctx) -> list[str]:
     from . import index
 
-    try:
-        text = (ctx.memory / 'MEMORY.md').read_text(encoding='utf-8')
-    except OSError:
-        return []
-    size, count = index.index_size(text)
-    if size <= config.INDEX_WARN_BYTES and count <= config.INDEX_WARN_LINES:
-        return []
-    return [f'- MEMORY.md が {size} バイト、{count} 行（読まれるのは先頭 200 行または 25KB まで）。長い行を短くする']
+    out = []
+    for path in [ctx.memory / 'MEMORY.md', *sorted(ctx.memory.glob('index-*.md'))]:
+        try:
+            size, count = index.index_size(path.read_text(encoding='utf-8'))
+        except (OSError, UnicodeDecodeError):
+            continue
+        if path.name != 'MEMORY.md':
+            limit = config.PROJECT_INDEX_WARN_BYTES
+            if size > limit:
+                out.append(f'- {path.name} が {size} バイト（{limit} まで）。長い行を短くする')
+        elif size > config.INDEX_WARN_BYTES or count > config.INDEX_WARN_LINES:
+            out.append(f'- MEMORY.md が {size} バイト、{count} 行（読まれるのは先頭 200 行または 25KB まで）。'
+                       '長い行を短くする')
+    return out
 
 
 def _codex_lines(ctx: Ctx) -> list[str]:
@@ -116,6 +122,20 @@ def _codex_lines(ctx: Ctx) -> list[str]:
     return [CODEX_INTRO, '', *kept, '', CODEX_RULES, '']
 
 
+def _fit(lines: list[str]) -> list[str]:
+    """Shorten long lines, then drop the last ones, so that Claude Code shows all of the output."""
+    if len('\n'.join(lines)) <= config.HOOK_OUTPUT_CHARS:
+        return lines
+    width, kept, size = config.HOOK_LINE_CHARS, [], 0
+    for i, line in enumerate(lines):
+        line = line if len(line) <= width else line[:width - 1] + '…'
+        size += len(line) + 1
+        if size > config.HOOK_OUTPUT_CHARS - 100:
+            return [*kept, f'- 長いので、残り {len(lines) - i} 行を省いた。続きは ~/ai-memory/ を読む']
+        kept.append(line)
+    return kept
+
+
 def session_start(ctx: Ctx, data: dict, now: float, harness: str = 'claude') -> str | None:
     from . import repo
 
@@ -125,7 +145,9 @@ def session_start(ctx: Ctx, data: dict, now: float, harness: str = 'claude') -> 
     repo.request_sync(ctx, wait=config.WAIT_CAP)
     g = state.load_global(ctx)
     out = _codex_lines(ctx) if harness == 'codex' else []
-    out.extend(notes.handoff_list(ctx, Path(data.get('cwd') or ctx.home)))
+    cwd = Path(data.get('cwd') or ctx.home)
+    out.extend(notes.project_index(ctx, cwd))
+    out.extend(notes.handoff_list(ctx, cwd))
 
     def update(session: dict) -> None:
         resumed = data.get('source') in ('resume', 'compact') and isinstance(session.get('seen'), dict)
@@ -142,7 +164,8 @@ def session_start(ctx: Ctx, data: dict, now: float, harness: str = 'claude') -> 
         out.extend(_failure_lines(ctx, session, g, now))
 
     state.update_session(ctx, sid, update)
-    return '\n'.join(out) or None
+    # The whole output reaches Codex (additionalContextLimit: 0).
+    return '\n'.join(out if harness == 'codex' else _fit(out)) or None
 
 
 def prompt(ctx: Ctx, data: dict, now: float, harness: str = 'claude') -> str | None:

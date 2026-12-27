@@ -182,6 +182,24 @@ class PromptTest(HookCase):
         repo.sync(self.b)
         self.assertIn('memory/new.md', self.start(self.a, source='resume'))
 
+    def test_session_start_output_stays_under_the_limit(self) -> None:
+        for count in (60, 200):
+            items = ''.join(f'- [{i}]({i}.md) — ' + 'あ' * 200 + '\n' for i in range(count))
+            write(self.a, 'memory/index-albion.md', '<!-- paths: albion -->\n\n' + items)
+            out = self.start(self.a, sid=f's{count}', cwd=self.a.home / 'albion') or ''
+            self.assertLessEqual(len(out), config.HOOK_OUTPUT_CHARS)
+            self.assertIn('- [0](0.md)', out)
+            self.assertIn('行を省いた', out)
+
+    def test_session_start_gives_the_index_of_the_folder(self) -> None:
+        big = 'あ' * 6000
+        write(self.a, 'memory/index-albion.md', f'<!-- paths: albion -->\n\n## albion\n- [x](x.md) — {big}\n')
+        repo.sync(self.a)
+        self.assertNotIn('(x.md)', self.start(self.a) or '')
+        out = self.start(self.a, sid='s2', cwd=self.a.home / 'albion') or ''
+        self.assertIn('- [x](x.md)', out)
+        self.assertIn('- index-albion.md が 18', out)
+
     def test_session_start_mentions_conflict_copies_and_a_big_index(self) -> None:
         write(self.a, 'memory/a.conflict-desktop.md', MEM)
         write(self.a, 'memory/MEMORY.md', '- [x](x.md) — ' + 'あ' * 8000 + '\n')

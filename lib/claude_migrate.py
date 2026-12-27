@@ -334,7 +334,8 @@ def merge_memory(old_dir: Path, old_dirs: list[Path]) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     index = dest / 'MEMORY.md'
     names, left_out = copy_memories(old_dir, dest, old_dirs)
-    entries = index_entries(read_lines(src / 'MEMORY.md'), read_lines(index), names, left_out)
+    listed = [line for path in [index, *sorted(dest.glob('index-*.md'))] for line in read_lines(path)]
+    entries = index_entries(read_lines(src / 'MEMORY.md'), listed, names, left_out)
     if entries:
         add_index_entries(index, UNSORTED_HEADING, entries)
         log('ok', f"merged {len(entries)} memory entries from {old_dir.name} under '{UNSORTED_HEADING}'")

@@ -5,6 +5,11 @@ _ITEM = re.compile(r'- \[.*?\]\(([^)]*)\)')
 _HEADING = '## '
 
 
+def is_index(name: str) -> bool:
+    """MEMORY.md is read in every session, index-<project>.md only in the folders it lists."""
+    return name == 'MEMORY.md' or name.startswith('index-') and name.endswith('.md')
+
+
 def _blank(line: str) -> bool:
     return not line.strip()
 

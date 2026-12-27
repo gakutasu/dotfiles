@@ -36,6 +36,27 @@ class SyncTest(PairCase):
             self.assertIn('(one.md)', text)
             self.assertIn('(two.md)', text)
 
+    def test_project_index_merges_like_the_main_one(self) -> None:
+        rel = 'memory/index-albion.md'
+        front = '<!-- paths: albion, albion_robot -->\n\n## albion\n'
+        for name in ('one', 'two', 'three'):
+            write(self.a, f'memory/{name}.md', 'x\n')
+        write(self.a, rel, front + '- [one](one.md) — one\n')
+        repo.sync(self.a)
+        repo.sync(self.b)
+        (self.a.memory / 'one.md').unlink()
+        write(self.a, rel, front + '- [two](two.md) — two\n')
+        write(self.b, rel, front + '- [one](one.md) — reworded\n- [three](three.md) — three\n')
+        for ctx in (self.a, self.b, self.a):
+            self.assertTrue(repo.sync(ctx).ok)
+        for ctx in (self.a, self.b):
+            text = (ctx.repo / rel).read_text()
+            self.assertTrue(text.startswith(front), text)
+            self.assertIn('(two.md)', text)
+            self.assertIn('(three.md)', text)
+            self.assertNotIn('(one.md)', text)
+            self.assertEqual([p.name for p in ctx.memory.glob('*.conflict-*')], [])
+
     def test_index_line_for_a_deleted_file_does_not_come_back(self) -> None:
         write(self.a, 'memory/one.md', 'x\n')
         write(self.a, 'memory/two.md', 'x\n')
