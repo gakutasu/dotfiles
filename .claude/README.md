@@ -137,7 +137,7 @@ flowchart TD
 
 | スキル（`skills/`） | 使う時 |
 |---|---|
-| `patrol` | パトロールのセッション |
+| `patrol` | パトロールのセッション。朝（`morning.md`）、週次（`weekly.md`）、下書き（`draft-session.md`、`draft-fix.md`）の手順は、その時だけ読む |
 | `away` | 「外出するから自走しといて」など |
 | `pr-review` | ほかの人の PR のレビュー |
 | `issue`、`commit` | issue、コミットを作る |
