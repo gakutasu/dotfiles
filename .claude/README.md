@@ -118,7 +118,7 @@ flowchart TD
 | `task-board.md` | タスクボードの更新の仕方 |
 | `handoff.md` | 引き継ぎメモの書き方 |
 | `growing-rules.md` | 直された進め方を、ルールに書き足す |
-| `answer-format.md` | 返答は表と図を多めに、文は短く |
+| `answer-format.md` | 返答は表と図を多めに、文は短く、原始人の口調で |
 | `github-posts.md` | PR の書き方（試用中。`pr` スキルの代わり） |
 | `grilling.md` | 設計や実験の前に、決めることを質問で詰める |
 | `writing.md` | AI らしい言い回しを避ける |

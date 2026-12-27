@@ -230,7 +230,7 @@
   },
   "enabledPlugins": {
     "codex@openai-codex": true,
-    "genshijin@genshijin": true,
+    "genshijin@genshijin": false,
     "superpowers@superpowers-marketplace": true,
     "mattpocock-skills@claude-plugins-official": true
   },
