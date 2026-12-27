@@ -8,6 +8,7 @@ from tests.memsync.helpers import write
 
 # helpers puts lib/ on sys.path, so it is imported first.
 # isort: split
+from memsync import notes
 from memsync import repo
 from memsync import state
 
@@ -56,6 +57,40 @@ class SyncTest(PairCase):
             self.assertIn('(three.md)', text)
             self.assertNotIn('(one.md)', text)
             self.assertEqual([p.name for p in ctx.memory.glob('*.conflict-*')], [])
+
+    def test_project_index_keeps_paths_and_sections_of_both_sides(self) -> None:
+        rel = 'memory/index-albion.md'
+        text = '<!-- paths: {} -->\n\n## one\n- [a](a.md) — a\n{}\n## two\n- [b](b.md) — b\n'
+        for name in 'abcd':
+            write(self.a, f'memory/{name}.md', 'x\n')
+        write(self.a, rel, text.format('albion', ''))
+        repo.sync(self.a)
+        repo.sync(self.b)
+        write(self.a, rel, text.format('albion, ws1', '- [c](c.md) — c\n'))
+        write(self.b, rel, text.format('albion, ws2', '- [d](d.md) — d\n'))
+        for ctx in (self.a, self.b, self.a):
+            self.assertTrue(repo.sync(ctx).ok)
+        for ctx in (self.a, self.b):
+            merged = (ctx.repo / rel).read_text()
+            for name in 'cd':
+                self.assertLess(merged.index(f'({name}.md)'), merged.index('## two'))
+            for ws in ('albion', 'ws1', 'ws2'):
+                self.assertIn('- [b](b.md) — b', notes.project_index(ctx, ctx.home / ws))
+            self.assertEqual(list(ctx.memory.glob('*.conflict-*')), [])
+
+    def test_blocked_index_is_not_committed_by_the_tidy(self) -> None:
+        rel = 'memory/index-albion.md'
+        write(self.a, rel, '## albion\n- [a](a.md) — a\n')
+        repo.sync(self.a)
+        repo.sync(self.b)
+        write(self.b, rel, f'## albion\n- [a](a.md) — a\n{KEY}\n\n\n')
+        write(self.a, 'memory/other.md', 'x\n')
+        repo.sync(self.a)
+        self.assertIn(rel, repo.sync(self.b).blocked)
+        write(self.b, rel, '## albion\n- [a](a.md) — a, fixed\n')
+        self.assertTrue(repo.sync(self.b).ok)
+        repo.sync(self.a)
+        self.assertIn('fixed', (self.a.repo / rel).read_text())
 
     def test_index_line_for_a_deleted_file_does_not_come_back(self) -> None:
         write(self.a, 'memory/one.md', 'x\n')

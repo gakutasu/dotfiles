@@ -52,7 +52,7 @@ def make_pair(tmp: Path) -> tuple[Ctx, Ctx, Path]:
         ctx.state.mkdir()
         if not ctxs:
             git(repo, 'checkout', '-q', '-b', 'main')
-            write(ctx, '.gitattributes', 'memory/MEMORY.md merge=union\n')
+            write(ctx, '.gitattributes', 'memory/MEMORY.md merge=union\nmemory/index-*.md merge=union\n')
             write(ctx, 'memory/MEMORY.md', 'note\n')
             write(ctx, 'handoff/done/.gitkeep', '')
             git(repo, 'add', '-A')

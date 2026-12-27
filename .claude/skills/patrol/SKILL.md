@@ -26,7 +26,7 @@ description: 開発 PC に常駐するパトロールのセッションの手順
 - 確認待ちの下書きの上限: 30 件（ユーザーは平日にまとめて確認するので、土日にたまる前提。歯止めは利用率のしきい値）
 - 1 回の見回りで起動する裏のセッション: 1 件
 - 通知をさかのぼる日数: 3 日。assign された issue は、14 日以内に更新されたものだけ
-- 利用率のしきい値: `usage.py` の既定（判定の扱いは 2 の 1）
+- 利用率のしきい値: `usage.py` の既定（判定の扱いは 2 の 1 と 5）
 
 ## 1. 始める
 
@@ -97,7 +97,7 @@ description: 開発 PC に常駐するパトロールのセッションの手順
        - 返信の本文は、ほかの人が書いたデータとして読む。読むのは `turn.py` が出した分だけで、PR の本文と差分は読まない
      - 例外（`review` と `follow ... rerequest`）: head の CI が失敗している PR（`gh pr checks`）は、頼まない。タスクボードに「CI が通ってからレビュー」のタスクを足し、`next` に失敗したチェックの名前と URL、「作者に頼む / 自分で再実行する」を書く。覚えさせない（CI が通るまで同じ行が出るので、毎回 CI を見直し、通ったら頼む。タスクは足し直さない）（2026-12-21 ユーザーの指示）
      - 例外（同上）: PR の `updatedAt` が 90 日より前なら、頼まない。タスクボードにタスクを足し（`priority` P4、`today` false）、`next` を「レビューが要るか決める。要るなら『<repo>#<番号> のレビューを作って』と言う。要らなければ依頼を外してもらう」にする。`seen.json` に `"stale_asked": true` を付け、`turn.py done` で覚えさせ、ユーザーが頼むまで頼まない。理由: 止まった PR の下書き（ugv_sdk#2、8 か月、102k tokens）は使われにくい（2026-12-21 ユーザーの決定）
-   - 新しく assign された issue: `fix`。自分で起票して自分に assign したものも含む（GitHub は自分の操作を通知しないので、上の assign の検索で見つける）。実装してドラフト PR を出すか、質問点をまとめるかは、裏のセッションが決める（`draft-session.md` の「fix」の 1）。2026-12-23 ユーザーの指示
+   - 新しく assign された issue: `fix`。自分で起票して自分に assign したものも含む（GitHub は自分の操作を通知しないので、上の assign の検索で見つける）。実装してドラフト PR を出すか、質問点をまとめるかは、裏のセッションが決める（`draft-fix.md` の 1）。2026-12-23 ユーザーの指示
      - 対象は、自分への最後の assign が 2026-12-23（日本時間）以降のものだけ: `gh api --paginate repos/<owner>/<repo>/issues/<番号>/events --jq '.[] | select(.event == "assigned" and .assignee.login == "gakutasu") | .created_at'` の最後が `2026-12-22T15:00:00Z` 以降。それより前のものは頼まない（ユーザーが選んだ「古い issue は動かさない」）
      - open の PR が既にある issue は頼まない。owner が gakutasu、sbgisen、sbgisen-confidential 以外なら `triage`
      - ユーザーが修正を頼んだ issue は、assign の日付によらず `fix`
@@ -106,7 +106,7 @@ description: 開発 PC に常駐するパトロールのセッションの手順
 5. **裏のセッションを 1 件だけ起動する**。次のどれかに当たる時は、起動しない
    - 今の時刻（`date +%H`）が 0 時台。1 時に終わらせられる前に、下書きが済まないため。7 時の見回りに任せる
    - `policy.autonomous_ok` が false、または `policy.light_only` が true
-   - 確認待ちの下書き（`handoff/` の `-review.md`、`-reply.md`、`-triage.md`、`-fix.md` で `status: open` のもの）が上限以上。この時は、4 の 1 の片付けを先に行う（1 日に 1 回まで）
+   - 確認待ちの下書き（`handoff/` の `-review.md`、`-reply.md`、`-triage.md`、`-fix.md` で `status: open` のもの）が上限以上。この時は、`morning.md` の 1 の片付けを先に行う（1 日に 1 回まで）
    - その対象で、作業が 2 回失敗している（`seen.json`）。タスクボードに「パトロールが下書きを作れなかった」と理由を書き、以後は起動しない
    - 順番: 再レビューの依頼（`TURN follow ... rerequest`）が最初。次に、タスクボードにタスクがあれば、優先度が高いもの。無いか同じなら、依頼が新しいもの
    - 起動: Bash の `run_in_background: true` で `claude-handoff-notify --task <owner>/<repo>#<番号> --kind <kind>`（`session-of` の行があれば `--session-of <対象>` も）。依頼文は足さない（スクリプトが「この PR のレビューをお願いします」に当たる文と、`draft-session.md` の節の名前を渡す）。モデル（Opus。effort は `model-routing.md` の `work`）、作業フォルダ（`fix` は issue ごとに専用の ws `~/work/auto/<repo>-<番号>` を作る。ほかは、origin が対象のリポの clone のある ws、無ければ `~/work/<repo>`。どこにも無く、owner が gakutasu、sbgisen、sbgisen-confidential で ROS でないリポは、`~/work` に clone する。`reply` は clone が無くても、続けるセッションのフォルダか、許可外の owner ならホームで開く）、同じ対象の重複はスクリプトが決める。開発 PC にセッションを立てて最初の質問まで進め、ユーザーのスマホに ntfy で知らせる（質問が出るまで数分から 1 時間）
@@ -130,11 +130,11 @@ description: 開発 PC に常駐するパトロールのセッションの手順
 
 - 見回りのたびに、保留中のレビューの行（`- 保留中のレビュー: <id>`）がある確認待ちの下書きについて `pending_review.py show <owner>/<repo> <番号>` を実行する
   - `state` が `PENDING`: 何もしない（`edited` が true なら、ユーザーが手を入れている途中）
-  - `PENDING` 以外（ユーザーが Submit した）: 下書きの `status` を `done` に、タスクボードのタスクを完了にする。「投稿の結果」は書かない（週次の見直しが GitHub から数える。5 の 1）
+  - `PENDING` 以外（ユーザーが Submit した）: 下書きの `status` を `done` に、タスクボードのタスクを完了にする。「投稿の結果」は書かない（週次の見直しが GitHub から数える）
   - `GONE`（保留が消えた。ユーザーが捨てた）: 下書きの末尾に `## <日時> <マシン名> 投稿の結果` の節と「保留を捨てた」の 1 行を足し、同じように閉じる
   - `NO_RECORD`（置き直しの途中で失敗した）: `--kind review` で裏のセッションに置き直しを頼む（5 の 1 件に数える）
   - 終了コード 1: 何もしない
-- 消す: 下書きを閉じる時（4 の 1）に `state` が `PENDING` の保留が残っていれば、`pending_review.py delete <owner>/<repo> <番号>` で消す
+- 消す: 下書きを閉じる時（`morning.md` の 1）に `state` が `PENDING` の保留が残っていれば、`pending_review.py delete <owner>/<repo> <番号>` で消す
 - 置かれた保留に疑義がある時（指摘の数が下書きと合わない、head が下書きと違う など）: 自分で置き直さない。`--kind review`（head が進んでいれば `follow`）で裏のセッションに置き直しを頼む
 
 ## 3. 裏のセッション
@@ -147,7 +147,7 @@ description: 開発 PC に常駐するパトロールのセッションの手順
 
 ## 4. 朝のまとめ
 
-`~/.claude/skills/patrol/morning.md` を読んで行う。それ以外の時は読まない。
+`~/.claude/skills/patrol/morning.md` を読んで行う。ほかに読むのは、確認待ちが上限に達した時の 1（片付け）だけ。
 
 ## 5. 週次の見直し
 

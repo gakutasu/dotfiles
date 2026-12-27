@@ -336,14 +336,15 @@ def _merge(ctx: Ctx, result: SyncResult) -> None:
     state.log(ctx, f"conflict: kept local versions as {', '.join(result.conflicts) or '(none)'}")
 
 
-def _tidy_indexes(ctx: Ctx, base: str | None) -> None:
+def _tidy_indexes(ctx: Ctx, base: str | None, blocked: dict[str, str]) -> None:
     on_disk = {p.name for p in ctx.memory.iterdir()} if ctx.memory.is_dir() else set()
     gone = set()
     if base:
         tracked = git(ctx, 'ls-tree', '--name-only', '-z', base, 'memory/', check=False).stdout
         gone = {Path(name).name for name in tracked.split('\0') if name} - on_disk
     for name in sorted(filter(index.is_index, on_disk)):
-        _tidy_index(ctx, f'memory/{name}', base, on_disk, gone)
+        if f'memory/{name}' not in blocked:
+            _tidy_index(ctx, f'memory/{name}', base, on_disk, gone)
 
 
 def _tidy_index(ctx: Ctx, rel: str, base: str | None, on_disk: set[str], gone: set[str]) -> None:
@@ -386,7 +387,7 @@ def _sync_locked(ctx: Ctx, result: SyncResult) -> None:
                 base = git(ctx, 'merge-base', 'HEAD', UPSTREAM, check=False).stdout.strip()
                 _merge(ctx, result)
                 result.pulled = True
-                _tidy_indexes(ctx, base)
+                _tidy_indexes(ctx, base, result.blocked)
         elif has_upstream(ctx):
             git(ctx, 'checkout', '-q', '-B', BRANCH, UPSTREAM)
             result.pulled = True

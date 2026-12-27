@@ -11,8 +11,8 @@ from .config import MAX_LINES
 from .index import is_index
 
 CONFLICT = re.compile(r'\.conflict-[^/]+?(?=\.[^./]+$)')
-# One line, not front matter: merging two versions of an index drops repeated lines such as "---".
-INDEX_PATHS = re.compile(r'<!-- paths: (.+?) -->\n*')
+# A comment line, not front matter: a merge may keep the line of both sides or drop repeated lines such as "---".
+INDEX_PATHS = re.compile(r'^<!-- paths: (.+?) -->\n*', re.M)
 LIST_HEADER = '未完了の引き継ぎメモ（~/ai-memory/handoff/）。作業を続ける時は、該当するメモを先に読む:'
 CHANGES_HEADER = '前回から増えた・変わったメモ（~/ai-memory/）:'
 
@@ -167,7 +167,7 @@ def matches(paths: list[str], cwd: Path, home: Path) -> bool:
 
 
 def project_index(ctx: Ctx, cwd: Path) -> list[str]:
-    """Return each index-<project>.md whose first line, <!-- paths: a, b -->, matches the working folder."""
+    """Return each index-<project>.md whose line <!-- paths: a, b --> matches the working folder."""
     lines = []
     if cwd == ctx.home:
         return lines
@@ -176,9 +176,9 @@ def project_index(ctx: Ctx, cwd: Path) -> list[str]:
             text = path.read_text(encoding='utf-8', errors='replace')
         except OSError:
             continue
-        paths = INDEX_PATHS.match(text)
-        if paths and not CONFLICT.search(path.name) and matches(re.split(r',\s*', paths[1]), cwd, ctx.home):
-            body = text[paths.end():].strip()
+        paths = re.split(r',\s*', ', '.join(INDEX_PATHS.findall(text)))
+        if any(paths) and not CONFLICT.search(path.name) and matches(paths, cwd, ctx.home):
+            body = INDEX_PATHS.sub('', text).strip()
             lines += [f'このフォルダのメモリの索引（~/ai-memory/memory/{path.name}）:', *body.split('\n'), '']
     return lines
 

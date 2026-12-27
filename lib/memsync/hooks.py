@@ -95,13 +95,14 @@ def _index_lines(ctx: Ctx) -> list[str]:
     out = []
     for path in [ctx.memory / 'MEMORY.md', *sorted(ctx.memory.glob('index-*.md'))]:
         try:
-            size, count = index.index_size(path.read_text(encoding='utf-8'))
+            text = path.read_text(encoding='utf-8')
         except (OSError, UnicodeDecodeError):
             continue
+        size, count = index.index_size(text)
         if path.name != 'MEMORY.md':
-            limit = config.PROJECT_INDEX_WARN_BYTES
-            if size > limit:
-                out.append(f'- {path.name} が {size} バイト（{limit} まで）。長い行を短くする')
+            limit = config.PROJECT_INDEX_WARN_CHARS
+            if len(text) > limit:
+                out.append(f'- {path.name} が {len(text)} 文字（{limit} まで）。長い行を短くする')
         elif size > config.INDEX_WARN_BYTES or count > config.INDEX_WARN_LINES:
             out.append(f'- MEMORY.md が {size} バイト、{count} 行（読まれるのは先頭 200 行または 25KB まで）。'
                        '長い行を短くする')
@@ -122,18 +123,18 @@ def _codex_lines(ctx: Ctx) -> list[str]:
     return [CODEX_INTRO, '', *kept, '', CODEX_RULES, '']
 
 
-def _fit(lines: list[str]) -> list[str]:
-    """Shorten long lines, then drop the last ones, so that Claude Code shows all of the output."""
-    if len('\n'.join(lines)) <= config.HOOK_OUTPUT_CHARS:
-        return lines
-    width, kept, size = config.HOOK_LINE_CHARS, [], 0
-    for i, line in enumerate(lines):
-        line = line if len(line) <= width else line[:width - 1] + '…'
+def _fit(lines: list[str], index_lines: list[str] = ()) -> list[str]:
+    """Shorten the output so that Claude Code shows all of it. The index gives way to the other lines."""
+    if len('\n'.join([*lines, *index_lines])) <= config.HOOK_OUTPUT_CHARS:
+        return [*lines, *index_lines]
+    width = config.HOOK_LINE_CHARS
+    every = [line if len(line) <= width else line[:width - 1] + '…' for line in [*lines, *index_lines]]
+    size = 0
+    for i, line in enumerate(every):
         size += len(line) + 1
         if size > config.HOOK_OUTPUT_CHARS - 100:
-            return [*kept, f'- 長いので、残り {len(lines) - i} 行を省いた。続きは ~/ai-memory/ を読む']
-        kept.append(line)
-    return kept
+            return [*every[:i], f'- 長いので、残り {len(every) - i} 行を省いた。続きは ~/ai-memory/ を読む']
+    return every
 
 
 def session_start(ctx: Ctx, data: dict, now: float, harness: str = 'claude') -> str | None:
@@ -144,10 +145,8 @@ def session_start(ctx: Ctx, data: dict, now: float, harness: str = 'claude') -> 
     before = notes.snapshot(ctx)
     repo.request_sync(ctx, wait=config.WAIT_CAP)
     g = state.load_global(ctx)
-    out = _codex_lines(ctx) if harness == 'codex' else []
     cwd = Path(data.get('cwd') or ctx.home)
-    out.extend(notes.project_index(ctx, cwd))
-    out.extend(notes.handoff_list(ctx, cwd))
+    warnings, changed = [], []
 
     def update(session: dict) -> None:
         resumed = data.get('source') in ('resume', 'compact') and isinstance(session.get('seen'), dict)
@@ -156,16 +155,18 @@ def session_start(ctx: Ctx, data: dict, now: float, harness: str = 'claude') -> 
             # not known, so report everything the pull brought.
             session['seen'], session['own'] = before, {}
         session['prompt_id'] = ''
-        lines = _change_lines(ctx, session)
-        out.extend(lines)
-        out.extend(line for line in map(notes.conflict_line, notes.conflict_copies(ctx)) if line not in lines)
-        out.extend(_blocked_lines(ctx, session, g.get('blocked') or {}))
-        out.extend(_index_lines(ctx))
-        out.extend(_failure_lines(ctx, session, g, now))
+        changed.extend(_change_lines(ctx, session))
+        warnings.extend(line for line in map(notes.conflict_line, notes.conflict_copies(ctx)) if line not in changed)
+        warnings.extend(_blocked_lines(ctx, session, g.get('blocked') or {}))
+        warnings.extend(_index_lines(ctx))
+        warnings.extend(_failure_lines(ctx, session, g, now))
 
     state.update_session(ctx, sid, update)
+    lines = [*warnings, *changed, *notes.handoff_list(ctx, cwd)]
+    project = notes.project_index(ctx, cwd)
     # The whole output reaches Codex (additionalContextLimit: 0).
-    return '\n'.join(out if harness == 'codex' else _fit(out)) or None
+    out = [*_codex_lines(ctx), *lines, *project] if harness == 'codex' else _fit(lines, project)
+    return '\n'.join(out) or None
 
 
 def prompt(ctx: Ctx, data: dict, now: float, harness: str = 'claude') -> str | None:
@@ -198,7 +199,7 @@ def prompt(ctx: Ctx, data: dict, now: float, harness: str = 'claude') -> str | N
         out.extend(_failure_lines(ctx, session, g, now))
 
     state.update_session(ctx, sid, update)
-    return '\n'.join(out) or None
+    return '\n'.join(out if harness == 'codex' else _fit(out)) or None
 
 
 def _tool_paths(data: dict) -> list[str]:

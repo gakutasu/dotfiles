@@ -15,7 +15,7 @@
 
 ## コマンド
 
-詳しい手順は `~/dotfiles/.claude/reference/` にある。ビルドの承認を求める前とテストの前に `build.md`、root のコマンドの前に `root.md` を必ず読む。
+詳しい手順は `~/dotfiles/.claude/reference/` にある。その会話で最初のビルドかテストの前（承認を求めるなら、その前）に `build.md`、root のコマンドの前に `root.md` を必ず読む。
 
 - **ビルド**（colcon build、make、cmake --build など）は、次をすべて満たす時だけ実行する
   - 場所: このマシンのローカルディスクのワークスペース（`~/albion` など）

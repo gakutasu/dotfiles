@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 from tests.memsync.helpers import ENTRY
 from tests.memsync.helpers import git
@@ -191,14 +192,35 @@ class PromptTest(HookCase):
             self.assertIn('- [0](0.md)', out)
             self.assertIn('行を省いた', out)
 
+    def test_the_index_gives_way_to_warnings_and_handoffs(self) -> None:
+        items = ''.join(f'- [{i}]({i}.md) — ' + 'あ' * 60 + '\n' for i in range(200))
+        write(self.a, 'memory/index-albion.md', '<!-- paths: albion -->\n\n' + items)
+        write(self.a, 'memory/a.conflict-desktop.md', MEM)
+        write(self.a, 'handoff/albion-door.md', HO)
+        state.update_global(self.a, lambda g: g.update(blocked={'memory/key.md': 'x'}, fail_count=5))
+        with mock.patch.object(repo, 'request_sync'):
+            out = self.start(self.a, cwd=self.a.home / 'albion') or ''
+        self.assertLessEqual(len(out), config.HOOK_OUTPUT_CHARS)
+        for part in ('- 衝突:', '秘密らしき文字列', '続けて失敗', 'albion-door.md', 'index-albion.md が', '(0.md)'):
+            self.assertIn(part, out)
+
+    def test_many_long_changes_do_not_hide_the_prompt_output(self) -> None:
+        self.start(self.a)
+        for i in range(10):
+            write(self.a, f'memory/m{i}.md', MEM.replace('description: ', 'description: ' + 'あ' * 1200))
+        with mock.patch.object(repo, 'request_sync'):
+            out = hooks.prompt(self.a, {'session_id': 's'}, time.time()) or ''
+        self.assertIn('memory/m9.md', out)
+        self.assertLessEqual(len(out), config.HOOK_OUTPUT_CHARS)
+
     def test_session_start_gives_the_index_of_the_folder(self) -> None:
-        big = 'あ' * 6000
+        big = 'あ' * 7000
         write(self.a, 'memory/index-albion.md', f'<!-- paths: albion -->\n\n## albion\n- [x](x.md) — {big}\n')
         repo.sync(self.a)
         self.assertNotIn('(x.md)', self.start(self.a) or '')
         out = self.start(self.a, sid='s2', cwd=self.a.home / 'albion') or ''
         self.assertIn('- [x](x.md)', out)
-        self.assertIn('- index-albion.md が 18', out)
+        self.assertIn('- index-albion.md が 70', out)
 
     def test_session_start_mentions_conflict_copies_and_a_big_index(self) -> None:
         write(self.a, 'memory/a.conflict-desktop.md', MEM)

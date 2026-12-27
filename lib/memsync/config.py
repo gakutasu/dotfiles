@@ -26,7 +26,7 @@ INDEX_WARN_LINES = 180
 # Claude Code shows only the first 2KB of a hook output over 10,000 characters.
 HOOK_OUTPUT_CHARS = 9500
 HOOK_LINE_CHARS = 160
-PROJECT_INDEX_WARN_BYTES = 15000
+PROJECT_INDEX_WARN_CHARS = 6500
 BRANCH = 'main'
 
 
