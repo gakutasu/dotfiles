@@ -86,7 +86,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -f ~/.claude/hooks/readme_check.py ] && python3 ~/.claude/hooks/readme_check.py || true",
+            "command": "[ -f ~/.claude/hooks/readme_check.py ] || exit 0; i=$(cat); case $i in *push*) printf '%s' \"$i\" | python3 ~/.claude/hooks/readme_check.py || true;; esac",
             "timeout": 180
           }
         ]
