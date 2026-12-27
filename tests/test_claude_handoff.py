@@ -158,7 +158,7 @@ class TempHome(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         # The sessions the PC remembers and runs are never looked at from here.
         for module in (notify, daemon.notify_mod):
-            for name in ('TARGETS', 'INBOX', 'MOVED', 'SESSIONS', 'STATE', 'LOCKS', 'UNTIL_USER'):
+            for name in ('TARGETS', 'INBOX', 'MOVED', 'SESSIONS', 'STATE', 'REQUESTED', 'LOCKS', 'UNTIL_USER'):
                 self.patch(module, name, self.home / name.lower())
 
     def patch(self, target: object, name: str, value: object) -> None:
@@ -435,7 +435,6 @@ class Status(TempHome):
         super().setUp()
         self.patch(daemon, 'STATE', self.home / 'sessions')
         self.patch(daemon, 'PATROL', self.home / 'patrol')
-        self.patch(daemon, 'REQUESTED', self.home / 'requested')
         self.patch(daemon.notify_mod, 'MEMOS', self.home / 'memos')
         self.patch(daemon, 'patrol_blocked', lambda: None)
         # Never look at the real clones or GitHub from here.
@@ -1150,10 +1149,10 @@ class Questions(TempHome):
         use = {'type': 'tool_use', 'name': 'AskUserQuestion', 'id': 'a'}
         other = {'type': 'tool_use', 'name': 'Bash', 'id': 'b'}
         f.write_text('\n'.join([self.line(other), self.line(use), 'garbage']))
-        self.assertEqual(notify.questions(f), (True, False))
+        self.assertEqual(notify.read_transcript(f)[:2], (True, False))
         f.write_text('\n'.join([self.line(use), self.line({'type': 'tool_result', 'tool_use_id': 'a'}, role='user')]))
-        self.assertEqual(notify.questions(f), (False, True))
-        self.assertEqual(notify.questions(None), (False, False))
+        self.assertEqual(notify.read_transcript(f)[:2], (False, True))
+        self.assertEqual(notify.read_transcript(None)[:2], (False, False))
 
     def result(self, text: str) -> str:
         return json.dumps({
@@ -2378,7 +2377,7 @@ class TwoPcs(TempHome):
         with mock.patch.object(link, 'HOST', host), \
                 mock.patch.object(daemon, 'sync', self.syncs[host]), \
                 mock.patch.object(daemon, 'PATROL', self.home / f'patrol-{host}'), \
-                mock.patch.object(daemon, 'REQUESTED', self.home / f'requested-{host}'), \
+                mock.patch.object(daemon.notify_mod, 'REQUESTED', self.home / f'requested-{host}'), \
                 mock.patch.object(daemon, 'STATE', self.home / f'state-{host}'):
             (self.home / f'patrol-{host}').mkdir(exist_ok=True)
             yield
@@ -2640,16 +2639,17 @@ class TwoPcs(TempHome):
 class LiveHere(TempHome):
 
     def test_every_kind_of_session_is_told(self) -> None:
-        for name in ('STATE', 'REQUESTED', 'PATROL'):
+        for name in ('STATE', 'PATROL'):
             self.patch(daemon, name, self.home / f'd-{name.lower()}')
             (self.home / f'd-{name.lower()}').mkdir()
+        daemon.notify_mod.REQUESTED.mkdir()
         (daemon.STATE / 'a.json').write_text(json.dumps({'github': 'O/r#1', 'pid': 1, 'name': 'a', 'url': 'ua'}))
         (daemon.STATE / 'b.json').write_text(json.dumps({'github': 'o/r#2', 'pid': 2, 'name': 'b', 'url': 'ub'}))
         (daemon.STATE / 'broken.json').write_text('[')
         self.patch(daemon.notify_mod, 'session_info', lambda pid: {'status': 'busy'} if pid == 1 else None)
         daemon.notify_mod.remember('o/r#3', {'github': 'o/r#3', 'session': 's3', 'name': 'c', 'url': 'uc'})
         self.patch(daemon.notify_mod, 'live_session', lambda s: {'status': 'idle'})
-        (daemon.REQUESTED / 'd.json').write_text(json.dumps({'target': 'o/r#4', 'at': time.time()}))
+        (daemon.notify_mod.REQUESTED / 'd.json').write_text(json.dumps({'target': 'o/r#4', 'at': time.time()}))
         started = {'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'started': {'target': 'o/r#5'}}
         (daemon.PATROL / 'log.jsonl').write_text(json.dumps(started) + '\n')
         found = {t: e['state'] for t, e in daemon.live_here().items()}

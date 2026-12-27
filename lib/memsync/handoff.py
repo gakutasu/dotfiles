@@ -203,11 +203,6 @@ def write_machine_part(ctx: Ctx, sid: str, lines: list[str], now: float) -> bool
     return True
 
 
-def update_machine_part(ctx: Ctx, sid: str, now: float) -> bool:
-    lines = collect(ctx, sid)
-    return bool(lines) and write_machine_part(ctx, sid, lines, now)
-
-
 def move_done(ctx: Ctx) -> list[str]:
     """Move notes marked done into handoff/done. Return where they went."""
     moved = []

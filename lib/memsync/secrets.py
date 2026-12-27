@@ -1,5 +1,4 @@
 # ruff: noqa: A005
-from pathlib import Path
 import re
 
 PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -23,11 +22,3 @@ def scan_text(text: str) -> list[tuple[int, str]]:
             if pattern.search(line):
                 found.append((lineno, kind))
     return found
-
-
-def scan_file(path: Path) -> list[tuple[int, str]]:
-    try:
-        data = Path(path).read_bytes()
-    except OSError:
-        return []
-    return scan_text(data.decode('utf-8', errors='replace'))

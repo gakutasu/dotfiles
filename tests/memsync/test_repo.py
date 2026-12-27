@@ -86,6 +86,10 @@ class SyncTest(PairCase):
         self.assertEqual((self.b.memory / 'note.md').read_text(), 'v1\n')
         self.assertEqual((self.a.memory / 'note.md').read_text(), 'v1\n' + KEY)
 
+    def test_secret_in_a_file_that_is_not_utf8_is_blocked(self) -> None:
+        (self.a.memory / 'x.bin').write_bytes(b'\xff\xfe' + KEY.encode())
+        self.assertEqual(repo.sync(self.a).blocked, {'memory/x.bin': 'private-key'})
+
     def test_secret_committed_by_hand_is_not_pushed(self) -> None:
         write(self.a, 'memory/manual.md', KEY)
         git(self.a.repo, 'add', '-A')

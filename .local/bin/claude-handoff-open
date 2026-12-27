@@ -60,7 +60,6 @@ HOME = pathlib.Path.home()
 PATROL = HOME / '.claude' / 'patrol'
 TARGET = re.compile(r'[\w.-]+/[\w.-]+#\d+')
 WORKING_MAX = 3 * 3600
-REQUESTED = HOME / '.claude' / 'handoff' / 'requested'
 GITHUB_TTL = 14  # Just under three of the page's 5 s polls.
 DIALOG_TIMEOUT = 8
 OPEN_TIMEOUT = 8
@@ -236,12 +235,8 @@ def open_memos() -> dict:
     return notify_mod.open_memos(notify_mod.MEMOS)
 
 
-def requested_path(target: str) -> pathlib.Path:
-    return REQUESTED / (re.sub(r'[^\w-]', '_', target.lower()) + '.json')
-
-
 def requested_recently(target: str) -> bool:
-    req = load_json(requested_path(target), {})
+    req = load_json(notify_mod.requested_path(target), {})
     return isinstance(req, dict) and time.time() - req.get('at', 0) < WORKING_MAX
 
 
@@ -570,8 +565,8 @@ def clone_state(target: str, marked: bool = False) -> str | None:
 
 def spawn_session(target: str, *args: str) -> None:
     """Start claude-handoff-notify in the background; its session shows up as working."""
-    REQUESTED.mkdir(parents=True, exist_ok=True)
-    marker = requested_path(target)
+    notify_mod.REQUESTED.mkdir(parents=True, exist_ok=True)
+    marker = notify_mod.requested_path(target)
     marker.write_text(json.dumps({'target': target, 'at': time.time()}))
     log = (HOME / '.claude' / 'handoff' / 'notify.log').open('a')
     try:
@@ -656,7 +651,7 @@ def live_here() -> dict:
         live = notify_mod.live_session(rec['session'])
         if live:
             put(rec.get('github'), rec, live, tmux=False)
-    for f in REQUESTED.glob('*.json') if REQUESTED.exists() else []:
+    for f in notify_mod.REQUESTED.glob('*.json') if notify_mod.REQUESTED.exists() else []:
         req = load_json(f, {})
         if isinstance(req, dict) and req.get('target') and time.time() - req.get('at', 0) < WORKING_MAX:
             found.setdefault(req['target'].lower(), {'state': 'working'})
@@ -847,7 +842,7 @@ def status(wanted: list[str] = ()) -> dict:
     for entry in from_github.values():
         for key in ('reviewed', 'pending_reviews', 'assigned', 'auto', 'issues'):
             entry.pop(key, None)
-    for f in REQUESTED.glob('*.json') if REQUESTED.exists() else []:
+    for f in notify_mod.REQUESTED.glob('*.json') if notify_mod.REQUESTED.exists() else []:
         req = load_json(f, {})
         if isinstance(req, dict) and now - req.get('at', 0) < WORKING_MAX:
             put(req.get('target'), 'working', reason='セッションを起動中')

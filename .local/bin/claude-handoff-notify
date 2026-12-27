@@ -887,12 +887,6 @@ def read_transcript(path: pathlib.Path | None, since: float = 0) -> Transcript:
     return Transcript(bool(open_ids), answered, frozenset(running))
 
 
-def questions(path: pathlib.Path | None) -> tuple[bool, bool]:
-    """Return (an AskUserQuestion waits for an answer, one has been answered) from a transcript."""
-    state = read_transcript(path)
-    return state.waiting, state.answered
-
-
 def entry_time(entry: dict) -> float:
     try:
         return datetime.datetime.fromisoformat(entry['timestamp']).timestamp()

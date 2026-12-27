@@ -64,8 +64,7 @@
       "/home/gakutasu/ros",
       "/home/gakutasu/soar",
       "/home/gakutasu/albion",
-      "/home/gakutasu/pochi",
-      "/home/gakutasu/panda"
+      "/home/gakutasu/pochi"
     ]
   },
   "model": "opus",
@@ -235,12 +234,6 @@
       "source": {
         "source": "github",
         "repo": "InterfaceX-co-jp/genshijin"
-      }
-    },
-    "kuu-marketplace": {
-      "source": {
-        "source": "github",
-        "repo": "fumiya-kume/claude-code"
       }
     },
     "openai-codex": {

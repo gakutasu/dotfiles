@@ -132,7 +132,7 @@ class MachinePartTest(LocalCase):
         state.add_touched(self.ctx, 's1', str(self.work / 'src' / 'a.py'), 1.0)
 
     def test_machine_block_is_written_and_only_rewritten_on_change(self) -> None:
-        self.assertTrue(handoff.update_machine_part(self.ctx, 's1', now=1000.0))
+        self.assertTrue(handoff.write_machine_part(self.ctx, 's1', handoff.collect(self.ctx, 's1'), now=1000.0))
         text = (self.ctx.handoff / 'x.md').read_text()
         self.assertIn('<!-- machine:laptop:begin -->', text)
         self.assertIn('- `proj` ブランチ `main`、直近 `', text)
@@ -140,10 +140,10 @@ class MachinePartTest(LocalCase):
         self.assertIn('## 2026-12-19 02:30 main\n意図', text)
         self.assertTrue(text.startswith('---\nproject: albion\n'))
         self.assertEqual(notes.parse_frontmatter(text)[0]['paths'], ['albion/src/door', 'albion_robot/ros'])
-        self.assertFalse(handoff.update_machine_part(self.ctx, 's1', now=2000.0))
+        self.assertFalse(handoff.write_machine_part(self.ctx, 's1', handoff.collect(self.ctx, 's1'), now=2000.0))
         self.assertEqual((self.ctx.handoff / 'x.md').read_text(), text)
         git(self.work, 'commit', '-q', '-am', 'fix: second')
-        self.assertTrue(handoff.update_machine_part(self.ctx, 's1', now=3000.0))
+        self.assertTrue(handoff.write_machine_part(self.ctx, 's1', handoff.collect(self.ctx, 's1'), now=3000.0))
         text = (self.ctx.handoff / 'x.md').read_text()
         self.assertIn('fix: second`、未コミットなし', text)
         self.assertEqual(text.count('machine:laptop:begin'), 1)
@@ -176,9 +176,9 @@ class MachinePartTest(LocalCase):
         self.assertTrue(text.endswith('\n\njust text\n'))
 
     def test_no_handoff_or_done_handoff_is_skipped(self) -> None:
-        self.assertFalse(handoff.update_machine_part(self.ctx, 'none', now=1.0))
+        self.assertIsNone(handoff.collect(self.ctx, 'none'))
         write(self.ctx, 'handoff/x.md', HO.replace('status: open', 'status: done'))
-        self.assertFalse(handoff.update_machine_part(self.ctx, 's1', now=1.0))
+        self.assertIsNone(handoff.collect(self.ctx, 's1'))
 
     def test_files_outside_any_repo_and_inside_the_memory_repo_are_ignored(self) -> None:
         cache = {}
@@ -193,7 +193,7 @@ class MachinePartTest(LocalCase):
         self.addCleanup(setattr, config, 'REPO_GIT_CAP', cap)
         config.REPO_GIT_CAP = 0.0
         self.assertEqual(handoff.collect(self.ctx, 's1'), [])
-        self.assertFalse(handoff.update_machine_part(self.ctx, 's1', now=1.0))
+        self.assertFalse(handoff.write_machine_part(self.ctx, 's1', [], now=1.0))
         self.assertNotIn('machine:', (self.ctx.handoff / 'x.md').read_text())
 
     def test_note_edited_during_the_rewrite_is_left_alone(self) -> None:
