@@ -224,10 +224,6 @@
       }
     ]
   },
-  "statusLine": {
-    "type": "command",
-    "command": "[ -f ~/.claude/hooks/statusline.py ] && python3 ~/.claude/hooks/statusline.py || true"
-  },
   "enabledPlugins": {
     "codex@openai-codex": true,
     "genshijin@genshijin": false,

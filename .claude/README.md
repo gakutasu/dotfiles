@@ -92,7 +92,6 @@ flowchart TD
 | `handoff_reask.py` | 再開、終了 | 下書きのセッションが VS Code に移った時や、同じ対象の次の依頼が来た時に、セッションを起こして聞き直させる |
 | `session_title_prefix.py` | 指示、終了 | セッション名の先頭に作業フォルダを付ける |
 | `migrate_history.sh` | 開始 | 古いフォルダ別の履歴を共通フォルダへ移す |
-| `statusline.py` | 常に | ステータス行にモデル、文脈、利用率を出す |
 
 ### 離席モード
 
