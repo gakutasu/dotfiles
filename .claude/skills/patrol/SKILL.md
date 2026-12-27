@@ -117,10 +117,11 @@ description: 開発 PC に常駐するパトロールのセッションの手順
    - 5（出力に `claimed <owner>/<repo>#<番号> <ホスト名>`）: ほかの PC がその対象で作業中。セッションは起動していない。失敗に数えない。`queued` を付けて残し、次の見回りでまた頼む
    - タスクボードの `meta/patrol` に生存の印を書く（無ければ `set` で作る。あれば読んで `ifVersion` を付けて `merge`）: `{"last_seen_at": "<`date -u +%Y-%m-%dT%H:%M:%SZ` の出力>", "host": "<`hostname` の出力>", "state": "idle か working か blocked", "note": "<blocked の時の理由>"}`。ほかの `meta` の文書には触らない。クラウドの routine「タスクボード同期」が、この時刻が 2 時間より古いとスマホに知らせる
 7. **記録する**: `~/.claude/patrol/log.jsonl` に 1 行足す。週次の見直しで数えるので、キーの名前を毎回そろえる
-   - `{"ts": "<UTC の ISO 時刻>", "usage": {"session": 40, "weekly": 48, "fable": 92}, "new": {"notifications": 9, "review_requests": 12, "assigned": 3}, "started": {"kind": "review", "target": "<owner>/<repo>#<番号>"}, "skipped": null, "finished": null}`
+   - `{"ts": "<UTC の ISO 時刻>", "usage": {"session": 40, "weekly": 48, "fable": 92}, "new": {"notifications": 9, "review_requests": 12, "assigned": 3}, "started": {"kind": "review", "target": "<owner>/<repo>#<番号>"}, "skipped": null, "finished": null, "trigger": "schedule"}`
+   - `trigger` は、予約の見回りが `schedule`、監視役の知らせが `event`。何もしない回も 1 行書く
    - 仕分けで対象になったのに、この回で起動しなかったもの（1 回 1 件のため、など）は、`seen.json` に `"queued": true` を付けて残す（`turn.py` の行は除く。次の回にまた出るため）。次の回は、新着が 0 件でも `queued` のものから 5 を行う（新着の数え方で、待っているものを落とさないため）。起動したら `queued` を消す
    - 起動しなかった回は `started` を null にし、`skipped` に理由を短く書く（`usage` / `draft_limit` / `nothing_new` / `busy` / `dry_run` / `failed_twice` のどれかと、補足）
-   - `claude-handoff-notify` が終わった回は `finished` に `{"target", "result": "ok" か "failed", "minutes"}` を書く
+   - `claude-handoff-notify` が終わった回は `finished` に `{"target", "result": "ok" か "handed" か "failed", "minutes"}` を書く。`handed` は回答待ちのセッションへの預かり。`failed` は試した回ごとに 1 行書く
 
 何もしなかった回は、1 行だけ答えて終わる（利用枠の消費を抑えるため）。
 
