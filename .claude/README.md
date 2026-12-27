@@ -73,7 +73,7 @@ flowchart TD
 | 月曜 7:40 | 週次の見直し（パラメータの調整、週報） |
 | 1〜7 時 | 休み。セッションを終わらせる |
 
-パトロールは、見回り、作業の割り振り、結果の記録（メモ、タスクボード）と通知を行う。期日の来た作業はサブエージェントに任せる。下書きと保留中のレビューは裏のセッション（`skills/patrol/draft-session.md`）。投稿（レビューの Submit、PR の作成）は、ユーザーが見て決める。
+パトロールは、見回り、作業の割り振り、結果の記録（メモ、タスクボード）と通知を行う。期日の来た作業はサブエージェントに任せる。下書きと保留中のレビューは裏のセッション（`skills/patrol/draft-session.md`）。投稿（レビューの Submit、ドラフトでない PR の作成）は、ユーザーが見て決める。
 
 - パラメータ（間隔、上限）と週報は、運用メモ `~/ai-memory/handoff/dotfiles-patrol.md` にある。パトロールの動きを追う時は、ここを最初に読む
 - `claude-patrol.service` は `setup.sh` では有効にならない。常に電源の入っている 1 台（開発 PC）でだけ、手で `systemctl --user enable --now claude-patrol` する
@@ -89,6 +89,7 @@ flowchart TD
 | `readme_check.py` | `git push` の前 | Haiku が README と差分を見比べる（約 1 分）。食い違いと確認の失敗は 1 回だけ止め、元のセッションが確かめて直す。コミットと同じコマンドの push と、変数で場所を書いた push は、書き直すまで止める。パトロールの裏のセッションの push は、`fix_ws.py` が同じように確かめる |
 | `skill_redirect.py` | スキルを呼ぶ前 | brainstorming を断り、設計の相談ならグリリングを呼ぶよう伝える（離席モードでは、どちらも使わない） |
 | `reask_on_message.py` | 質問（AskUserQuestion）を出している間 | ほかのセッションから連絡が届いたら、質問を一度閉じる。セッションは連絡を読んで聞き直す |
+| `handoff_reask.py` | 再開、終了 | 下書きのセッションが VS Code に移った時や、同じ対象の次の依頼が来た時に、セッションを起こして聞き直させる |
 | `session_title_prefix.py` | 指示、終了 | セッション名の先頭に作業フォルダを付ける |
 | `migrate_history.sh` | 開始 | 古いフォルダ別の履歴を共通フォルダへ移す |
 | `statusline.py` | 常に | ステータス行にモデル、文脈、利用率を出す |
@@ -121,6 +122,8 @@ flowchart TD
 | `github-posts.md` | PR の書き方（試用中。`pr` スキルの代わり） |
 | `grilling.md` | 設計や実験の前に、決めることを質問で詰める |
 | `writing.md` | AI らしい言い回しを避ける |
+| `readme.md` | README と、リポジトリの中の文書の書き方 |
+| `sessions.md` | ほかのセッションとの相談、引き渡し |
 
 | スキル（`skills/`） | 使う時 |
 |---|---|
@@ -131,6 +134,7 @@ flowchart TD
 | `pr` | `/pr` と打った時と、パトロールの裏のセッションだけ（ふだんの PR は `rules/github-posts.md` で書く。試用中） |
 | `codex-consult` | Codex に相談する |
 | `doc-style` | 人に渡す PDF、スライド、Web を作り、渡す前に確かめる。HTML スライドのひな形（`slide/`）付き |
+| `now` | 呼び出すものではない。作業中の内容を、会話の下に 1 行で出す部品 |
 
 ## モデルの使い分け
 
