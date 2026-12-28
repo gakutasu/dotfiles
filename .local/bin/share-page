@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Show finished HTML pages to the people on the office network, from the PC that stays on.
+
+  share-page put FILE NAME   put or update a page, and print its link (FILE is one self-contained HTML file)
+  share-page rm NAME         take a page down
+  share-page list            print the pages that are up
+  share-page serve           run the server (share-page.service)
+
+A page has no password: anyone on the network who has the link can open it. An open page reloads by itself
+when its file changes. There is no list of the pages on the web, so a link shows one page only.
+"""
+import functools
+import http.server
+import pathlib
+import re
+import shlex
+import socket
+import subprocess
+import sys
+
+HOST = 'gakutasu-sb'  # The ssh name of the PC that stays on.
+HOSTNAME = 'main'
+PORT = 8770
+ROOT = pathlib.Path.home() / '.local/share/share-page'
+NAME = re.compile(r'[a-z0-9][a-z0-9-]*')
+
+# The slide number is in the hash, which a reload keeps.
+RELOAD = b"""
+<script>(() => {
+  let seen;
+  const check = async () => {
+    try {
+      const r = await fetch(location.pathname, {method: 'HEAD', cache: 'no-store'});
+      const now = r.ok && r.headers.get('Last-Modified');
+      if (now && seen && now !== seen) location.reload();
+      seen = now || seen;
+    } catch {}
+  };
+  check();
+  setInterval(() => document.hidden || check(), 3000);
+})()</script>
+"""
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    """Serve ROOT/NAME/index.html at /NAME/ and nothing else."""
+
+    protocol_version = 'HTTP/1.1'
+    timeout = 60
+
+    def do_GET(self) -> None:  # noqa: N802
+        self.answer(body=True)
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self.answer(body=False)
+
+    def answer(self, body: bool) -> None:
+        path = self.path.split('?')[0]
+        name = path.strip('/')
+        file = pathlib.Path(self.directory) / name / 'index.html'
+        try:
+            if not NAME.fullmatch(name):
+                raise FileNotFoundError
+            modified = self.date_time_string(file.stat().st_mtime)
+            page = file.read_bytes() + RELOAD if body else b''
+        except OSError:
+            self.send_error(404)
+            return
+        if path != f'/{name}/':
+            self.send_response(301)
+            self.send_header('Location', f'/{name}/')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if body and self.headers.get('If-Modified-Since') == modified:
+            self.send_response(304)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(page) if body else file.stat().st_size + len(RELOAD)))
+        self.send_header('Last-Modified', modified)
+        self.send_header('Cache-Control', 'no-cache')
+        self.end_headers()
+        self.wfile.write(page)
+
+
+def serve(root: pathlib.Path = ROOT, port: int = PORT) -> http.server.ThreadingHTTPServer:
+    root.mkdir(parents=True, exist_ok=True)
+    return http.server.ThreadingHTTPServer(('', port), functools.partial(Handler, directory=str(root)))
+
+
+def on_host(command: str, **kwargs) -> subprocess.CompletedProcess:
+    here = socket.gethostname() == HOSTNAME
+    argv = ['sh', '-c', command] if here else ['ssh', '-o', 'ConnectTimeout=8', HOST, command]
+    return subprocess.run(argv, check=True, **kwargs)
+
+
+def link(name: str) -> str:
+    config = subprocess.run(['ssh', '-G', HOST], check=True, capture_output=True, text=True).stdout
+    return f"http://{re.search(r'^hostname (.+)$', config, re.M)[1]}:{PORT}/{name}/"
+
+
+def put(file: str, name: str) -> None:
+    folder = f'.local/share/share-page/{name}'
+    # Renamed into place, so that nobody gets half a page.
+    with open(file, 'rb') as page:
+        on_host(f'cd && mkdir -p {folder} && cat > {folder}/new && mv {folder}/new {folder}/index.html', stdin=page)
+    print(link(name))
+
+
+def main(argv: list[str]) -> int:
+    match argv:
+        case ['serve']:
+            serve().serve_forever()
+        case ['put', file, name] if NAME.fullmatch(name):
+            put(file, name)
+        case ['rm', name] if NAME.fullmatch(name):
+            on_host(f'cd ~/.local/share/share-page && rm {shlex.quote(name)}/index.html && rmdir {shlex.quote(name)}')
+        case ['list']:
+            command = 'cd ~/.local/share/share-page && ls -d */ | tr -d /'
+            for name in on_host(command, capture_output=True, text=True).stdout.split():
+                print(link(name))
+        case _:
+            print(__doc__.strip(), file=sys.stderr)
+            return 2
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, subprocess.CalledProcessError) as e:
+        sys.exit(f'share-page: {e}')

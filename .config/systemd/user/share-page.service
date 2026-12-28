@@ -1,0 +1,12 @@
+[Unit]
+Description=Show finished HTML pages on the office network (share-page)
+
+# Not enabled by modules/systemd/setup.sh: enable it by hand on the one machine that
+# stays on.
+[Service]
+ExecStart=%h/.local/bin/share-page serve
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
