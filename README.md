@@ -63,7 +63,7 @@ sh ~/dotfiles/setup.sh vscode ros2
 | 両方の PC | `vscode-pets-default-patch` | VS Code にベガとポポを出す | 別のペットになることがある |
 | 両方の PC | `claude-usage-merge` | 2 台の Claude Code と Codex のログを開発 PC に集め、Claude Code Usage のバッジを合算する | 合算の値が古いままになる |
 | 開発 PC | `claude-patrol` | GitHub を見回り、下書きを作る（1〜7 時は休み）。平日の朝に、期日の来た作業も行う | 下書きが自動で出ず、期日の作業も始まらない |
-| 開発 PC | `share-page` | 完成したページを、職場のネットワークの中でリンクで見せる（[使い方](modules/systemd/README.md)） | 配ったリンクが開かない |
+| 開発 PC | `share-page` | 完成したページを、職場のネットワークの中でリンクで見せる（使い方は `modules/systemd` の説明） | 配ったリンクが開かない |
 | 開発 PC | `sync_mute` ※ | スピーカーとマイクのミュートをそろえる | 別々になる |
 | ノート PC | `sshfs-stop-before-sleep` | スリープの直前に sshfs を終了 | スリープに失敗し、固まることがある |
 | ノート PC | `resume-watchdog` ※ | スリープからの復帰の失敗を記録 | 記録が残らない |
