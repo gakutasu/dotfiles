@@ -12,3 +12,6 @@ __pycache__/
 
 # superpowers specs and plans stay local
 docs/superpowers/
+
+# VS Code settings of one PC (written by its extensions)
+.vscode/
