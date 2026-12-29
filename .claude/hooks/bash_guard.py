@@ -5,7 +5,8 @@ It also watches PostToolUse (AskUserQuestion) and UserPromptSubmit, to see the
 user answer a session that waits for them (below).
 
 Always:
-  deny  a build on the robot side: inside an ssh command line, on a remote
+  deny  a build on the robot side: inside an ssh command line (but for
+        BUILD_PC), on a remote
         mount (sshfs and the like), or under a robot mount point (~/*_robot,
         mounted or not); and every way to make a git worktree
 
@@ -87,6 +88,9 @@ COMMAND_TEXT = ''
 # coarse check runs, so the hook stays inside its timeout.
 MAX_PARSE = 100_000
 NIGHT_SSH_ALLOW = {'gakutasu-sb', 'localhost', '127.0.0.1', 'github.com'}
+
+# The PC that builds for the laptop. Builds over ssh pass there and on no other host.
+BUILD_PC = 'gakutasu-sb'
 CONTROL = re.compile(r'^\s*:\s+bash_guard\s+(away-on|away-off|night-on|night-off|status)\s*$')
 LOCK_ENV = 'BASH_GUARD_NIGHT'
 UNTIL_USER = 'until-user'
@@ -1068,7 +1072,10 @@ def inspect(text: str,
                     host,
                     ', '.join(sorted(NIGHT_SSH_ALLOW)),
                 )
-            if command:
+            if command and host == BUILD_PC and not night:
+                # As if typed there, in its home: mounts of robots are still told by their names.
+                yield from inspect(command, home, home, [], night, None, depth + 1)
+            elif command:
                 yield from inspect(command, walk.cwd, home, mounts, night, 'ssh 先', depth + 1)
         elif program in ('scp', 'rsync', 'sftp'):
             hosts = {m.group(1) for m in map(REMOTE_PATH.match, args) if m}

@@ -51,6 +51,11 @@ class Case(unittest.TestCase):
 
 class BuildTest(Case):
 
+    def test_build_on_the_build_pc(self) -> None:
+        build = "ssh gakutasu-sb 'cd ~/work/x_ws/src && cb x'"
+        self.passes((build, 'ssh -o ConnectTimeout=6 gakutasu-sb colcon build'))
+        self.denied((build, 'ssh gakutasu-sb colcon build'), night=True)
+
     def test_local_build_passes(self) -> None:
         self.passes((
             'source ~/dotfiles/ros2_alias.sh && cd ~/albion && cb albion_bringup',
@@ -96,7 +101,8 @@ class BuildTest(Case):
             "ssh albion 'cd ~/ros && colcon build'",
             'ssh -p 2222 -o BatchMode=yes albion "source ~/ros2_alias.sh; cb pkg"',
             "ssh albion bash -lc 'cd ros && make'",
-            'ssh gakutasu-sb colcon build',
+            "ssh gakutasu-sb 'cd ~/albion_robot/ros && colcon build'",
+            "ssh gakutasu-sb 'ssh albion \"cd ros && make\"'",
             "ssh pochi 'docker exec jazzy bash -c \"cd /ws && colcon build\"'",
             'ssh pochi docker exec -it -w /ws jazzy colcon build',
             "ssh albion bash -s <<'EOF'\ncd ~/ros && colcon build\nEOF",
