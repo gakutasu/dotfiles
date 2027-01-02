@@ -92,6 +92,11 @@ install_launcher() {
         rm -f "$tmp"
         log_ok "$entry"
     else
+        if [ -f "$entry" ] && [ ! -L "$entry" ] && ! grep -q "^Exec=$HOME/.local/bin/steam" "$entry"; then
+            ts="$(date +%Y%m%d-%H%M%S)"
+            log_move "existing $entry => $entry.backup.$ts"
+            mv "$entry" "$entry.backup.$ts"
+        fi
         # A rename replaces a symlink itself, not the file of Steam it points to.
         mv -f "$tmp" "$entry"
         log_ok "wrote $entry"
