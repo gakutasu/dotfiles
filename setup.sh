@@ -14,7 +14,7 @@ DOTFILES_DIR="$(cd "$(dirname "$0")" && pwd)"
 # claude links it, plugin hooks run node, and the Claude Code codex plugin
 # calls the codex binary. solidcraft comes last: it registers its MCP server
 # with the claude and codex CLIs.
-DEFAULT_MODULES="rtc grub network git cli-tools terminator chrome vscode slack gitkraken vlc simplescreenrecorder ros2 japanese audio systemd nodejs claude claude-handoff codex solidcraft"
+DEFAULT_MODULES="rtc grub network git cli-tools terminator chrome vscode slack gitkraken vlc simplescreenrecorder steam ros2 japanese audio systemd nodejs claude claude-handoff codex solidcraft"
 # Modules with a "login" step, which holds everything they ask for.
 LOGIN_MODULES="git claude codex"
 

@@ -46,6 +46,7 @@ sh ~/dotfiles/setup.sh vscode ros2
 |  | [gitkraken](modules/gitkraken/README.md) | GitKraken |
 |  | [vlc](modules/vlc/README.md) | VLC、ffmpeg |
 |  | [simplescreenrecorder](modules/simplescreenrecorder/README.md) | 画面の録画 |
+|  | [steam](modules/steam/README.md) | Steam（ゲーム） |
 |  | [solidcraft](modules/solidcraft/README.md) | 3D CAD。AI から操作できる |
 | **AI** | [claude](modules/claude/README.md) | Claude Code、プラグイン、メモリ |
 |  | [claude-handoff](modules/claude-handoff/README.md) | 下書きの通知、GitHub の札 |
