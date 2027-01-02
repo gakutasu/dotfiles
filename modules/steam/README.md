@@ -11,5 +11,5 @@ Steam。Ubuntu の apt（`steam-installer`）で入れる。本体は、初回�
 - NVIDIA のライブラリは、今のドライバと同じ版を入れる。ドライバの版は変えない
 - Valve の .deb（`steam-launcher`）が入っている PC では、`steam-installer` を入れない
 - Windows 用のゲームは、Steam の設定の「互換性」で Proton を有効にする
-- GPU が 2 つある PC で NVIDIA を使う時は、アプリ一覧の Steam を右クリックし、「Launch using Discrete Graphics Card」を選ぶ
+- GPU が 2 つある PC では、2 回目の起動から自動で NVIDIA を使う。初回は、本体のダウンロードが終わったら Steam を一度終了し、アプリ一覧から開き直す
 - 消す時は `sudo apt remove steam-installer`。ゲームとセーブデータは `~/.steam` と `~/.local/share/Steam` に残る
