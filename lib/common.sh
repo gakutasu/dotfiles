@@ -188,10 +188,16 @@ install_deb_from_url() {
     ensure_apt_packages ca-certificates curl
     tmpdir="$(mktemp -d)"
     chmod 755 "$tmpdir"
-    curl -fsSL "$deb_url" -o "$tmpdir/$deb_pkg.deb"
-    chmod 644 "$tmpdir/$deb_pkg.deb"
-    apt_get install -y "$tmpdir/$deb_pkg.deb"
+    # apt silently ignores a path with a colon, as in pkg:i386.
+    deb_file="$tmpdir/${deb_pkg%%:*}.deb"
+    curl -fsSL "$deb_url" -o "$deb_file"
+    chmod 644 "$deb_file"
+    apt_get install -y "$deb_file"
     rm -rf "$tmpdir"
+    if [ -z "$(pkg_version "$deb_pkg")" ]; then
+        log_warn "$deb_pkg was not installed from $deb_url"
+        return 1
+    fi
     log_ok "$deb_pkg $(pkg_version "$deb_pkg")${deb_installed:+ (was $deb_installed)}"
 }
 

@@ -51,6 +51,31 @@ class LayoutTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class InstallDebTest(unittest.TestCase):
+
+    def run_install(self, installed: bool) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            script = f"""
+                set -eu
+                . {ROOT}/lib/common.sh
+                ensure_apt_packages() {{ :; }}
+                curl() {{ : >"$4"; }}
+                apt_get() {{ echo "$3" >{tmp}/path; {'touch ' + tmp + '/done' if installed else ':'}; }}
+                pkg_version() {{ [ ! -e {tmp}/done ] || echo 1.0; }}
+                install_deb_from_url foo:i386 https://example.com/foo.deb
+            """
+            result = subprocess.run(['sh', '-c', script], capture_output=True, text=True)
+            return result.returncode, Path(tmp, 'path').read_text().strip()
+
+    def test_path_given_to_apt_has_no_colon(self) -> None:
+        status, path = self.run_install(installed=True)
+        self.assertEqual(status, 0)
+        self.assertTrue(path.endswith('/foo.deb'), path)
+
+    def test_fails_when_apt_installed_nothing(self) -> None:
+        self.assertNotEqual(self.run_install(installed=False)[0], 0)
+
+
 class SetupRunTest(unittest.TestCase):
 
     def setUp(self) -> None:
