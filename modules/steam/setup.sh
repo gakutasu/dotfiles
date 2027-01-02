@@ -66,11 +66,44 @@ install_steam() {
     log_ok "steam-installer $(pkg_version steam-installer)"
 }
 
+# Menu entry that starts the wrapper (see ./steam). Valve's entry appears with
+# the first start of Steam, so the archive's entry is the base until then. Steam
+# keeps an entry here that is not a symlink.
+install_launcher() {
+    section "Setting up the Steam launcher"
+    mkdir -p "$HOME/.local/bin"
+    link "$MODULE_DIR/steam" "$HOME/.local/bin/steam"
+
+    base="$HOME/.steam/debian-installation/deb-installer/steam.desktop"
+    [ -f "$base" ] || base=/usr/share/applications/steam.desktop
+    if [ ! -f "$base" ]; then
+        log_warn "no menu entry to start from: $base"
+        return
+    fi
+    entry="${XDG_DATA_HOME:-$HOME/.local/share}/applications/steam.desktop"
+    mkdir -p "${entry%/*}"
+    tmp="$(mktemp "$entry.XXXXXX")"
+    sed -e "s|^Exec=[^ ]*steam\b|Exec=$HOME/.local/bin/steam|" \
+        -e 's/^Name=Install Steam$/Name=Steam/' \
+        -e '/^PrefersNonDefaultGPU=/d' \
+        -e '/^\[Desktop Entry\]/a PrefersNonDefaultGPU=true' "$base" >"$tmp"
+    chmod 755 "$tmp"
+    if [ ! -L "$entry" ] && cmp -s "$tmp" "$entry"; then
+        rm -f "$tmp"
+        log_ok "$entry"
+    else
+        # A rename replaces a symlink itself, not the file of Steam it points to.
+        mv -f "$tmp" "$entry"
+        log_ok "wrote $entry"
+    fi
+}
+
 main() {
     section "Installing Steam (requires sudo)"
     enable_i386
     install_nvidia_i386
     install_steam
+    install_launcher
 }
 
 main "$@"

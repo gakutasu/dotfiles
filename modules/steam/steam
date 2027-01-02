@@ -1,0 +1,26 @@
+#!/bin/sh
+# Start Steam with workarounds for two problems of its client.
+
+set -eu
+
+# Steam's container has no ibus module for GTK, only xim. ibus serves xim too.
+# https://github.com/ValveSoftware/steam-for-linux/issues/781
+export GTK_IM_MODULE=xim
+
+# While a suspended NVIDIA GPU wakes up (about 2 s), Steam takes its own
+# updater for a running client and exits. Wake the GPU first.
+# https://github.com/ValveSoftware/steam-for-linux/issues/13893
+for status in /sys/bus/pci/drivers/nvidia/0000:*/power/runtime_status; do
+    if [ -r "$status" ] && [ "$(cat "$status")" != active ]; then
+        nvidia-smi -L >/dev/null 2>&1 || true
+        break
+    fi
+done
+
+for steam in /usr/games/steam /usr/bin/steam; do
+    if [ -x "$steam" ]; then
+        exec "$steam" "$@"
+    fi
+done
+echo "steam: not installed" >&2
+exit 127
